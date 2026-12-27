@@ -22,6 +22,18 @@ _LAUNCHER = (
 )
 
 
+def host_path(path: str | None) -> str:
+    """PATH for a host child: only absolute, non-empty entries, in order.
+
+    A relative entry such as ``.`` or ``node_modules/.bin`` would resolve inside
+    the (model-written) working directory. ``None`` means the current PATH.
+    """
+    raw = os.environ.get("PATH", "") if path is None else path
+    return os.pathsep.join(
+        entry for entry in raw.split(os.pathsep) if entry and os.path.isabs(entry)
+    )
+
+
 @dataclass(frozen=True)
 class ProcResult:
     exit_code: int | None       # None when it was killed on timeout

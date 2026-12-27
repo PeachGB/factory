@@ -192,10 +192,21 @@ What is enforced by code:
   `[sandbox] mode = "off"`.
 - API keys are never passed to a command or a harness process, and are redacted from logs, sessions and
   checkpoints.
-- Git calls outside the sandbox ignore hooks, filters, merge drivers and `textconv`, because the files they
-  touch were written by a model. Nothing is fetched or pushed.
-- A `.git` that a model creates inside the worktree is moved to `quarantine/` in the state directory. Its
-  configuration could otherwise start a program when you type `git status` there.
+- Git calls outside the sandbox ignore hook files, config-defined `hook.*` hooks, filters, merge drivers,
+  `textconv` and `rerere`, because the files they touch were written by a model. They use only absolute
+  PATH entries and a `git` resolved to an absolute path at startup, so a model cannot put a fake `git`
+  earlier in PATH. Nothing is fetched or pushed.
+- A `.git` that a model creates inside the worktree is moved to `quarantine/` in the state directory.
+  Each `secure()` call gets one numbered folder, with each entry under its own numbered folder as
+  `entry` (next to `log`) and mode 000 on that folder, so it is not a working repository and
+  quarantining stays linear. To inspect it:
+  `chmod 700 <state>/quarantine/<ticket>/<call>/<entry>`, then read `log` and `entry`; do not run git
+  against it. If quarantine itself cannot be used, the `.git` entry is renamed in place to a neutral
+  `quarantined-entry-*` name instead.
+- If securing a worktree fails, the ticket keeps its state and its error (or its question's
+  `context.warning`) says `The worktree may not be safe for git: <reason>. Do not run git there.`
+  Exported sources for checks live under `<state>/exports/` with lock files; leftovers of killed workers
+  are removed at worker start only when no live process owns them.
 
 What this does **not** protect you from:
 
@@ -219,7 +230,8 @@ What this does **not** protect you from:
 
 ## Limitations
 
-- Linux only. Repositories that use Git LFS or other `filter=` attributes are refused.
+- Linux only. Repositories that use Git LFS or other `filter=` attributes are refused, decided by git's
+  own `check-attr` rules.
 - `git` does not work inside commands and checks: the main repository is hidden from them.
 - If you add a `filter=` attribute to the integration branch while a ticket is in progress, build is told to
   remove it. Look for that in the ticket's diff.

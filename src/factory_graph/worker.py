@@ -137,23 +137,110 @@ class Worker:
 
     # --- helpers ---------------------------------------------------------
 
-    def _secure_active(self, ticket_id: str) -> None:
-        ws = self._active_ws
-        if ws is None:
+    def _unsafe_sentence(self, exc: BaseException) -> str:
+        reason = self._short_error(exc).rstrip(".") or "unknown error"
+        return f"The worktree may not be safe for git: {reason}. Do not run git there."
+
+    @staticmethod
+    def _with_warning(error: str, warning: str | None) -> str:
+        if not warning or warning in error:
+            return error
+        return f"{error} {warning}".strip()
+
+    @staticmethod
+    def _warning_question(question: Any, warning: str | None) -> Any:
+        if not warning or not isinstance(question, dict):
+            return question
+        updated = dict(question)
+        context = dict(updated.get("context") or {})
+        existing = context.get("warning")
+        if isinstance(existing, str) and existing:
+            if warning not in existing:
+                context["warning"] = f"{existing} {warning}"
+        else:
+            context["warning"] = warning
+        updated["context"] = context
+        return updated
+
+    def _apply_warning(self, ticket_id: str, warning: str | None) -> None:
+        if not warning:
             return
-        try:
-            moved = self.app.workspace.secure(ws)
-        except Exception as exc:
-            self._record_event(
-                ticket_id, "secure_error", {"error": self._short_error(exc)},
-            )
-            return
+        add_warning = getattr(self.queue, "add_warning", None)
+        if callable(add_warning):
+            try:
+                add_warning(ticket_id, warning)
+            except Exception:
+                pass
+
+    def _record_secured(self, ticket_id: str, moved: Any) -> None:
         if isinstance(moved, str):
             moved_list = [moved]
         else:
             moved_list = [str(item) for item in (moved or ())]
         if moved_list:
             self._record_event(ticket_id, "secured", {"moved": moved_list})
+
+    def _secure_active(self, ticket_id: str) -> str | None:
+        ws = self._active_ws
+        try:
+            if ws is not None:
+                moved = self.app.workspace.secure(ws)
+            else:
+                secure_ticket = getattr(self.app.workspace, "secure_ticket", None)
+                if not callable(secure_ticket):
+                    return None
+                moved = secure_ticket(ticket_id)
+        except Exception as exc:
+            self._record_event(
+                ticket_id, "secure_error", {"error": self._short_error(exc)},
+            )
+            return self._unsafe_sentence(exc)
+        self._record_secured(ticket_id, moved)
+        return None
+
+    def _secure_ticket(self, ticket_id: str) -> str | None:
+        secure_ticket = getattr(self.app.workspace, "secure_ticket", None)
+        if not callable(secure_ticket):
+            return None
+        try:
+            moved = secure_ticket(ticket_id)
+        except Exception as exc:
+            self._record_event(
+                ticket_id, "secure_error", {"error": self._short_error(exc)},
+            )
+            return self._unsafe_sentence(exc)
+        self._record_secured(ticket_id, moved)
+        return None
+
+    def _secure_crashed(self) -> None:
+        take = getattr(self.queue, "take_crashed", None)
+        if not callable(take):
+            return
+        try:
+            crashed = list(take())
+        except Exception:
+            return
+        for ticket_id in crashed:
+            warning = self._secure_ticket(ticket_id)
+            if warning:
+                self._apply_warning(ticket_id, warning)
+
+    def _cleanup_exports(self) -> None:
+        cleanup = getattr(self.app.workspace, "cleanup_exports", None)
+        if not callable(cleanup):
+            return
+        try:
+            errors = cleanup() or ()
+        except Exception as exc:
+            errors = (self._short_error(exc),)
+        for error in errors:
+            try:
+                print(
+                    f"[worker] leftover export cleanup failed: {_safe_line(str(error))}",
+                    flush=True,
+                )
+            except Exception:
+                pass
 
     def _active_result(self) -> Any:
         if self._active_result_value is not None:
@@ -241,11 +328,12 @@ class Worker:
             self._write_log(claim.ticket.id, tb)
         except Exception:
             pass
-        self._secure_active(claim.ticket.id)
         try:
             error = self._short_error(exc)
         except Exception:
             error = type(exc).__name__
+        warning = self._secure_active(claim.ticket.id)
+        error = self._with_warning(error, warning)
         try:
             claim.failed(error)
         except Exception:
@@ -253,12 +341,13 @@ class Worker:
 
     def _handle_unavailable(self, claim: Claim, exc: BaseException) -> None:
         current = self.queue.get(claim.ticket.id)
-        self._secure_active(claim.ticket.id)
+        warning = self._secure_active(claim.ticket.id)
         if current is not None and current.cancel_requested:
             try:
                 claim.cancelled()
             except StateError:
                 pass
+            self._apply_warning(claim.ticket.id, warning)
             return
         raw_reason = getattr(exc, "reason", None)
         if not isinstance(raw_reason, str) or not raw_reason.strip():
@@ -299,6 +388,7 @@ class Worker:
                 },
             }
             state_result = self._active_result()
+            question = self._warning_question(question, warning)
             try:
                 claim.needs_you(
                     self.app.redact_obj(question),
@@ -317,13 +407,15 @@ class Worker:
             )
         except StateError:
             pass
+        self._apply_warning(claim.ticket.id, warning)
 
     def _release_interrupted(self, claim: Claim, reason: str) -> None:
-        self._secure_active(claim.ticket.id)
+        warning = self._secure_active(claim.ticket.id)
         try:
             claim.release(reason)
         except StateError:
             pass
+        self._apply_warning(claim.ticket.id, warning)
 
     # --- graph execution -------------------------------------------------
 
@@ -387,8 +479,9 @@ class Worker:
                     )
                     if current_outcome is not None and current_outcome[0] == "integrated":
                         continue
-                    self._secure_active(claim.ticket.id)
+                    warning = self._secure_active(claim.ticket.id)
                     claim.cancelled()
+                    self._apply_warning(claim.ticket.id, warning)
                     return True
         except ProvidersUnavailable:
             try:
@@ -414,16 +507,19 @@ class Worker:
     ) -> None:
         finished = outcome(values)
         if finished is None:
-            self._secure_active(claim.ticket.id)
+            warning = self._secure_active(claim.ticket.id)
             try:
-                claim.failed("graph finished without an outcome")
+                claim.failed(self._with_warning(
+                    "graph finished without an outcome", warning,
+                ))
             except StateError:
                 pass
             return
         kind, detail = finished
         if kind != "integrated":
-            self._secure_active(claim.ticket.id)
+            warning = self._secure_active(claim.ticket.id)
             reason = _safe_line(self.app.redact(str(detail)))
+            reason = self._with_warning(reason, warning)
             state_result = self._result_from_values(values)
             try:
                 claim.failed(
@@ -437,9 +533,11 @@ class Worker:
 
         sha = str(detail)
         if not self.app.workspace.is_integrated(ws, sha):
-            self._secure_active(claim.ticket.id)
+            warning = self._secure_active(claim.ticket.id)
             try:
-                claim.failed(f"integration not confirmed for {sha}")
+                claim.failed(self._with_warning(
+                    f"integration not confirmed for {sha}", warning,
+                ))
             except StateError:
                 pass
             return
@@ -463,8 +561,9 @@ class Worker:
         if generation > 0:
             self.app.workspace.abort_merge(ws)
         if self._cancel_requested(ticket.id):
-            self._secure_active(ticket.id)
+            warning = self._secure_active(ticket.id)
             claim.cancelled()
+            self._apply_warning(ticket.id, warning)
             return
         config = thread_config(ticket.id, generation)
         self._active_config = config
@@ -494,14 +593,16 @@ class Worker:
                 and current.cancel_requested
                 and not (current_outcome is not None and current_outcome[0] == "integrated")
             ):
-                self._secure_active(claim.ticket.id)
+                warning = self._secure_active(claim.ticket.id)
                 try:
                     claim.cancelled()
                 except StateError:
                     pass
+                self._apply_warning(claim.ticket.id, warning)
                 return
-            self._secure_active(claim.ticket.id)
+            warning = self._secure_active(claim.ticket.id)
             state_result = self._result_from_values(values)
+            pending = self._warning_question(pending, warning)
             try:
                 claim.needs_you(
                     self.app.redact_obj(pending),
@@ -518,11 +619,12 @@ class Worker:
             and current.cancel_requested
             and not (current_outcome is not None and current_outcome[0] == "integrated")
         ):
-            self._secure_active(claim.ticket.id)
+            warning = self._secure_active(claim.ticket.id)
             try:
                 claim.cancelled()
             except StateError:
                 pass
+            self._apply_warning(claim.ticket.id, warning)
             return
         next_nodes = tuple(getattr(snapshot, "next", None) or ())
         if current_outcome is None and not next_nodes:
@@ -554,8 +656,9 @@ class Worker:
             pending = pending_question(snapshot)
             if pending is not None:
                 if self._cancel_requested(ticket.id):
-                    self._secure_active(ticket.id)
+                    warning = self._secure_active(ticket.id)
                     claim.cancelled()
+                    self._apply_warning(ticket.id, warning)
                     return
                 current = self.queue.get(ticket.id) or ticket
                 answer = current.answer
@@ -571,7 +674,8 @@ class Worker:
                         return
                     self._finish_from_snapshot(compiled, config, claim, ws)
                     return
-                self._secure_active(ticket.id)
+                warning = self._secure_active(ticket.id)
+                pending = self._warning_question(pending, warning)
                 state_result = self._result_from_values(values)
                 claim.needs_you(
                     self.app.redact_obj(pending),
@@ -605,21 +709,23 @@ class Worker:
                 return
 
             if self._cancel_requested(ticket.id):
-                self._secure_active(ticket.id)
+                warning = self._secure_active(ticket.id)
                 claim.cancelled()
+                self._apply_warning(ticket.id, warning)
                 return
             if self._run_graph(compiled, None, config, claim):
                 return
             self._finish_from_snapshot(compiled, config, claim, ws)
 
     def _run_one(self) -> bool:
-        claim = self.queue.claim()
-        if claim is None:
-            return False
         self._active_ws = None
         self._active_compiled = None
         self._active_config = None
         self._active_result_value = None
+        claim = self.queue.claim()
+        self._secure_crashed()
+        if claim is None:
+            return False
         try:
             with claim:
                 try:
@@ -651,6 +757,7 @@ class Worker:
         if delay < 0:
             raise ValueError("poll interval must be non-negative")
         self._stop = False
+        self._cleanup_exports()
         preflight = getattr(self.app, "preflight", None)
         if callable(preflight):
             preflight()

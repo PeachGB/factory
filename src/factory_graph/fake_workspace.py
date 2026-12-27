@@ -325,6 +325,12 @@ class FakeWorkspace:
     def secure(self, ws: WorkspaceInfo) -> tuple[str, ...]:
         return self._secure_ticket(self._ticket(ws))
 
+    def secure_ticket(self, ticket_id: str) -> tuple[str, ...]:
+        ticket = self._by_id.get(ticket_id)
+        if ticket is None:
+            return ()
+        return self._secure_ticket(ticket)
+
     @staticmethod
     def _filter_attribute_path(ticket: _Ticket) -> str | None:
         for path in sorted(ticket.changes):

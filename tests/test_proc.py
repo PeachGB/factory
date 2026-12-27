@@ -67,3 +67,10 @@ def test_child_dies_when_the_caller_is_killed(tmp_path):
     parent.send_signal(signal.SIGKILL)
     parent.wait()
     assert _gone(int(pidfile.read_text()))
+
+
+def test_host_path_keeps_only_absolute_non_empty_entries(monkeypatch):
+    monkeypatch.setenv("PATH", "/usr/bin::.:node_modules/.bin:/bin:relative")
+    assert proc.host_path(None) == "/usr/bin:/bin"
+    assert proc.host_path(":/opt/tools:.:/usr/bin:") == "/opt/tools:/usr/bin"
+    assert proc.host_path("") == ""

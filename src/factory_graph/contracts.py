@@ -223,6 +223,10 @@ class Workspace(Protocol):
         that running git at the worktree's root by hand cannot start a program a model left behind. Returns what was moved,
         relative to the worktree. The other methods do this themselves before they run git."""
         ...
+    def secure_ticket(self, ticket_id: str) -> tuple[str, ...]:
+        """Like secure, from the stored workspace record without prepare; for a crashed ticket or a
+        failed prepare. Returns () when this state directory has no prepared worktree for the ticket."""
+        ...
     def abort_merge(self, ws: WorkspaceInfo) -> None:
         """Drop a pending merge and return to the ticket branch's last commit. No pending merge: do nothing."""
         ...

@@ -6,6 +6,7 @@ import json
 import os
 import secrets
 import sqlite3
+import threading
 from collections.abc import Iterable, Sequence
 from contextlib import contextmanager
 from dataclasses import dataclass
@@ -178,6 +179,8 @@ class TicketQueue:
         self.followups_per_ticket = followups_per_ticket
         self.followup_depth = followup_depth
         self.crash_claims = crash_claims
+        self._crashed: list[str] = []
+        self._crashed_lock = threading.Lock()
         self._init_db()
 
     def _prepare_db_file(self) -> None:
@@ -385,6 +388,8 @@ class TicketQueue:
                                     conn, row["id"], "failed",
                                     {"error": "worker crash limit exceeded", "crashes": crashes},
                                 )
+                                with self._crashed_lock:
+                                    self._crashed.append(row["id"])
                             except BaseException:
                                 os.close(lock_fd)
                                 lock_fd = None
@@ -588,6 +593,47 @@ class TicketQueue:
             _ticket_id(ticket_id), ("queued",), "queued", "priority", {"priority": priority},
             priority=priority,
         )
+
+    def take_crashed(self) -> list[str]:
+        """Ticket ids that claim() just failed because the worker crash limit was reached."""
+        with self._crashed_lock:
+            items = list(self._crashed)
+            self._crashed.clear()
+            return items
+
+    def add_warning(self, ticket_id: str | Ticket, warning: str) -> Ticket | None:
+        """Add a warning to the ticket without changing its state: question context or error."""
+        ticket_id = _ticket_id(ticket_id)
+        with self._connect(immediate=True) as conn:
+            ticket = self._get_on(conn, ticket_id)
+            if ticket is None:
+                return None
+            if ticket.state == "needs_you" and isinstance(ticket.question, dict):
+                question = dict(ticket.question)
+                context = dict(question.get("context") or {})
+                existing = context.get("warning")
+                if isinstance(existing, str) and existing:
+                    if warning not in existing:
+                        context["warning"] = f"{existing} {warning}"
+                else:
+                    context["warning"] = warning
+                question["context"] = context
+                conn.execute(
+                    "UPDATE tickets SET question_json = ?, updated_at = ? WHERE id = ?",
+                    (_dumps(question), _now(), ticket_id),
+                )
+            else:
+                existing = ticket.error or ""
+                new_error = (
+                    existing if warning in existing
+                    else f"{existing} {warning}".strip()
+                )
+                conn.execute(
+                    "UPDATE tickets SET error = ?, updated_at = ? WHERE id = ?",
+                    (new_error, _now(), ticket_id),
+                )
+            updated = self._get_on(conn, ticket_id)
+        return updated
 
     def get(self, ticket_id: str | Ticket) -> Ticket | None:
         with self._connect() as conn:

@@ -145,6 +145,18 @@ class _TrackingWorkspace:
             return tuple(secure(ws) or ())
         return ()
 
+    def secure_ticket(self, ticket_id: str) -> tuple[str, ...]:
+        secure = getattr(self.inner, "secure_ticket", None)
+        if callable(secure):
+            return tuple(secure(ticket_id) or ())
+        return ()
+
+    def cleanup_exports(self) -> tuple[str, ...]:
+        cleanup = getattr(self.inner, "cleanup_exports", None)
+        if callable(cleanup):
+            return tuple(cleanup() or ())
+        return ()
+
     def merge_integration(self, ws: WorkspaceInfo):
         return self.inner.merge_integration(ws)
 

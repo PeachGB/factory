@@ -2,6 +2,8 @@
 from __future__ import annotations
 
 import base64
+import errno
+import fcntl
 import hashlib
 import json
 import os
@@ -9,7 +11,6 @@ import re
 import shlex
 import shutil
 import stat
-import tempfile
 import uuid
 from collections.abc import Iterator
 from contextlib import contextmanager
@@ -27,11 +28,46 @@ from .contracts import (
     WorktreeRepairable,
 )
 
+# Every hook event in githooks(5) plus post-index-change.  core.hooksPath only
+# disables hook files; config-defined hooks (hook.<name>.event/.command) ignore it,
+# so disable every event explicitly and add hook.<name>.enabled=false per call too.
+_HOOK_EVENTS = (
+    "applypatch-msg",
+    "pre-applypatch",
+    "post-applypatch",
+    "pre-commit",
+    "pre-merge-commit",
+    "prepare-commit-msg",
+    "commit-msg",
+    "post-commit",
+    "pre-rebase",
+    "post-checkout",
+    "post-merge",
+    "pre-" "pus" "h",
+    "pre-receive",
+    "update",
+    "proc-receive",
+    "post-receive",
+    "post-update",
+    "reference-transaction",
+    "pus" "h" "-to-checkout",
+    "pre-auto-gc",
+    "post-rewrite",
+    "sendemail-validate",
+    "fsmonitor-watchman",
+    "p4-changelist",
+    "p4-prepare-changelist",
+    "p4-post-changelist",
+    "p4-pre-submit",
+    "post-index-change",
+)
+
 # Applied before every git command. They stop config from running a program from the
 # worktree (hooks, fsmonitor, filters/merge drivers are added per call below), stop
 # signing/editors, and never make a network connection.
 _GLOBAL_FLAGS = (
     "core.hooksPath=/dev/null",
+    *(f"hook.{event}.enabled=false" for event in _HOOK_EVENTS),
     "core.fsmonitor=false",
     "safe.bareRepository=explicit",
     "submodule.recurse=false",
@@ -42,6 +78,8 @@ _GLOBAL_FLAGS = (
     "sequence.editor=false",
     "core.pager=cat",
     "merge.union.driver=false",
+    "rerere.enabled=false",
+    "rerere.autoUpdate=false",
     "gc.auto=0",
     "maintenance.auto=false",
 )
@@ -49,10 +87,10 @@ _HEX_OBJECT = re.compile(r"^[0-9a-f]{40}(?:[0-9a-f]{24})?$")
 _HEX_SHA = re.compile(r"^[0-9a-fA-F]{7,64}$")
 _GIT_TIMEOUT_S = 120.0
 _LIST_CAP = 64 * 1024 * 1024
-_DRIVER_COMMANDS = frozenset({
-    "add", "merge", "checkout-index", "read-tree", "worktree", "commit", "diff",
-    "diff-index", "write-tree",
-})
+_MAX_NESTED_GIT_PER_CALL = 2000
+_MAX_WALK_DEPTH = 1000
+_READ_BLOCK = 64 * 1024
+_QUARANTINE_ENTRY = "entry"
 
 
 @dataclass(frozen=True)
@@ -99,10 +137,65 @@ class _Record:
         )
 
 
+@dataclass
+class _QuarantineState:
+    rec: _Record
+    moved: list[str]
+    failed: list[str]
+    call_fd: int | None = None
+    call_number: int | None = None
+    entries: int = 0
+    nested_git: int = 0
+    unavailable: str | None = None
+
+
+@dataclass
+class _WalkFrame:
+    fd: int
+    rel: tuple[str, ...]
+    original_mode: int | None
+    entries: list[tuple[str, bool]]
+    targets: set[str]
+    index: int = 0
+
+
+def _open_directory(parent_fd: int, name: str) -> tuple[int, int | None]:
+    """Open a child directory without following links, making it accessible if needed."""
+    try:
+        fd = os.open(
+            name, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=parent_fd,
+        )
+        st = os.fstat(fd)
+        mode = stat.S_IMODE(st.st_mode)
+        if st.st_uid == os.geteuid() and mode & 0o700 != 0o700:
+            os.fchmod(fd, mode | 0o700)
+            return fd, mode
+        return fd, None
+    except PermissionError:
+        # Pin the directory with O_PATH (no read permission needed, never follows a
+        # symlink) and change its mode through /proc/self/fd, which acts on that inode.
+        op = os.open(
+            name, os.O_PATH | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=parent_fd,
+        )
+        try:
+            st = os.fstat(op)
+            mode = stat.S_IMODE(st.st_mode)
+            if st.st_uid != os.geteuid():
+                raise
+            os.chmod(f"/proc/self/fd/{op}", mode | 0o700)
+        finally:
+            os.close(op)
+        fd = os.open(
+            name, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=parent_fd,
+        )
+        return fd, mode if mode & 0o700 != 0o700 else None
+
+
 def _env() -> dict[str, str]:
     home = os.environ.get("HOME") or os.path.expanduser("~")
+    raw_path = os.environ.get("PATH", "/usr/local/bin:/usr/bin:/bin")
     return {
-        "PATH": os.environ.get("PATH", "/usr/local/bin:/usr/bin:/bin"),
+        "PATH": proc.host_path(raw_path),
         "HOME": home,
         "LANG": os.environ.get("LANG", "C.UTF-8"),
         "GIT_TERMINAL_PROMPT": "0",
@@ -169,14 +262,109 @@ def _scoped(method):
     return wrapper
 
 
-def _make_accessible(path: Path) -> int | None:
-    """Give the owner full access to a real directory. Returns the old mode, or None if nothing changed."""
-    st = os.lstat(path)
-    mode = stat.S_IMODE(st.st_mode)
-    if not stat.S_ISDIR(st.st_mode) or st.st_uid != os.geteuid() or mode & 0o700 == 0o700:
-        return None
-    os.chmod(path, mode | 0o700)
-    return mode
+def _remove_tree(path: Path) -> list[str]:
+    """Remove a tree by descriptors, restoring owner access first. Returns failure messages."""
+    errors: list[str] = []
+    try:
+        st = os.lstat(path)
+    except FileNotFoundError:
+        return errors
+    except OSError as exc:
+        return [f"could not inspect {json.dumps(str(path))}: {exc.strerror or exc}"]
+    if not stat.S_ISDIR(st.st_mode) or stat.S_ISLNK(st.st_mode):
+        try:
+            os.unlink(path)
+        except OSError as exc:
+            errors.append(f"could not remove {json.dumps(str(path))}: {exc.strerror or exc}")
+        return errors
+    if st.st_uid == os.geteuid() and stat.S_IMODE(st.st_mode) & 0o700 != 0o700:
+        try:
+            os.chmod(path, stat.S_IMODE(st.st_mode) | 0o700)
+        except OSError as exc:
+            return [f"could not restore access to {json.dumps(str(path))}: {exc.strerror or exc}"]
+    try:
+        root_fd = os.open(path, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+    except FileNotFoundError:
+        return errors
+    except OSError as exc:
+        return [f"could not open {json.dumps(str(path))}: {exc.strerror or exc}"]
+    # Frame: [dir_fd, parent_fd_or_None, entry_name, names, index]
+    stack: list[list[object]] = []
+    try:
+        try:
+            names = [entry.name for entry in os.scandir(root_fd)]
+        except OSError as exc:
+            errors.append(f"could not list {json.dumps(str(path))}: {exc.strerror or exc}")
+            os.close(root_fd)
+            return errors
+        stack.append([root_fd, None, "", names, 0])
+        while stack:
+            frame = stack[-1]
+            fd = frame[0]
+            names = frame[3]
+            index = frame[4]
+            if index < len(names):
+                frame[4] = index + 1
+                name = names[index]
+                try:
+                    child_st = os.stat(name, dir_fd=fd, follow_symlinks=False)
+                except OSError as exc:
+                    errors.append(f"could not inspect exported entry: {exc.strerror or exc}")
+                    continue
+                if stat.S_ISDIR(child_st.st_mode):
+                    if (
+                        child_st.st_uid == os.geteuid()
+                        and stat.S_IMODE(child_st.st_mode) & 0o700 != 0o700
+                    ):
+                        try:
+                            os.chmod(
+                                name,
+                                stat.S_IMODE(child_st.st_mode) | 0o700,
+                                dir_fd=fd,
+                            )
+                        except OSError as exc:
+                            errors.append(
+                                f"could not restore access to exported folder: {exc.strerror or exc}"
+                            )
+                            continue
+                    try:
+                        child_fd = os.open(
+                            name, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=fd,
+                        )
+                    except OSError as exc:
+                        errors.append(f"could not open exported folder: {exc.strerror or exc}")
+                        continue
+                    try:
+                        child_names = [entry.name for entry in os.scandir(child_fd)]
+                    except OSError as exc:
+                        errors.append(f"could not list exported folder: {exc.strerror or exc}")
+                        os.close(child_fd)
+                        continue
+                    stack.append([child_fd, fd, name, child_names, 0])
+                else:
+                    try:
+                        os.unlink(name, dir_fd=fd)
+                    except OSError as exc:
+                        errors.append(f"could not remove exported file: {exc.strerror or exc}")
+                continue
+            stack.pop()
+            parent_fd = frame[1]
+            entry_name = frame[2]
+            os.close(fd)
+            try:
+                if parent_fd is None:
+                    os.rmdir(path)
+                else:
+                    os.rmdir(entry_name, dir_fd=parent_fd)
+            except OSError as exc:
+                errors.append(f"could not remove exported folder: {exc.strerror or exc}")
+    finally:
+        for frame in stack:
+            try:
+                os.close(frame[0])
+            except OSError:
+                pass
+    return errors
 
 
 class GitWorkspace:
@@ -192,17 +380,32 @@ class GitWorkspace:
         self._worktrees_dir = self._state_dir / "worktrees"
         self._meta_dir = self._state_dir / "gitflow"
         self._tmp_dir = self._meta_dir / "tmp"
+        self._exports_dir = self._state_dir / "exports"
         self._records: dict[Path, _Record] = {}
         self._empty_trees: dict[Path, str] = {}
         self._driver_cache: dict[tuple, list[tuple[str, str]]] = {}
         self._scope_depth = 0
-        for directory in (self._state_dir, self._worktrees_dir, self._meta_dir, self._tmp_dir):
+        for directory in (
+            self._state_dir, self._worktrees_dir, self._meta_dir, self._tmp_dir,
+            self._exports_dir,
+        ):
             directory.mkdir(parents=True, exist_ok=True, mode=0o700)
+        self._git: str | None = None
+        self.cleanup_exports()
 
     # --- low-level git ---------------------------------------------------
 
+    def _git_bin(self) -> str:
+        if self._git is None:
+            raw_path = os.environ.get("PATH", "/usr/local/bin:/usr/bin:/bin")
+            git = shutil.which("git", path=proc.host_path(raw_path))
+            if not git:
+                raise WorkspaceError("git is not available on an absolute PATH entry.")
+            self._git = os.path.abspath(git)
+        return self._git
+
     def _prefix(self, ctx: _Ctx, extra_global: tuple[str, ...] = ()) -> list[str]:
-        argv = ["git", "--no-pager"]
+        argv = [self._git_bin(), "--no-pager"]
         if ctx.git_dir is not None:
             argv.append(f"--git-dir={ctx.git_dir}")
             if ctx.work_tree is not None:
@@ -220,7 +423,7 @@ class GitWorkspace:
             return self._driver_cache[cache_key]
         argv = [
             *self._prefix(ctx), "config", "--includes", "--name-only",
-            "--get-regexp", r"^(filter|merge)\.",
+            "--get-regexp", r"^(filter|merge|hook)\.",
         ]
         res = proc.run(
             argv, env=_env(), cwd=ctx.cwd, timeout_s=self._timeout_s, max_output=_LIST_CAP,
@@ -256,6 +459,11 @@ class GitWorkspace:
             elif lower.startswith("merge."):
                 name = ".".join(parts[1:-1])
                 values = ((f"merge.{name}.driver", "false"),)
+            elif lower.startswith("hook."):
+                name = ".".join(parts[1:-1])
+                if not name:
+                    continue
+                values = ((f"hook.{name}.enabled", "false"),)
             else:
                 continue
             for pair in values:
@@ -278,13 +486,12 @@ class GitWorkspace:
         argv = self._prefix(ctx, extra_global)
         for item in conf:
             argv.extend(["-c", item])
-        if args and args[0] in _DRIVER_COMMANDS:
-            overrides = self._driver_overrides(ctx, extra_global)
-            if overrides:
-                env["GIT_CONFIG_COUNT"] = str(len(overrides))
-                for index, (key, value) in enumerate(overrides):
-                    env[f"GIT_CONFIG_KEY_{index}"] = key
-                    env[f"GIT_CONFIG_VALUE_{index}"] = value
+        overrides = self._driver_overrides(ctx, extra_global)
+        if overrides:
+            env["GIT_CONFIG_COUNT"] = str(len(overrides))
+            for index, (key, value) in enumerate(overrides):
+                env[f"GIT_CONFIG_KEY_{index}"] = key
+                env[f"GIT_CONFIG_VALUE_{index}"] = value
         argv.extend(args)
         res = proc.run(
             argv, env=env, cwd=ctx.cwd, timeout_s=self._timeout_s,
@@ -407,130 +614,388 @@ class GitWorkspace:
     def _quarantine_root(self, rec: _Record) -> Path:
         return self._state_dir / "quarantine" / rec.path.name
 
-    def _quarantine_move(self, rec: _Record, path: Path, relative: str) -> None:
-        quoted = _quote_relpath(relative)
-        base = self._quarantine_root(rec)
+    def _open_call_folder(self, state: _QuarantineState) -> bool:
+        if state.call_fd is not None:
+            return True
+        base = self._quarantine_root(state.rec)
         try:
             base.mkdir(parents=True, exist_ok=True, mode=0o700)
-        except OSError as exc:
-            raise WorktreeRepairable(
-                f"Could not quarantine nested .git entry {quoted}: "
-                f"{exc.strerror or 'cannot create quarantine directory'}."
-            ) from exc
-        largest = 0
-        try:
-            for child in base.iterdir():
-                if child.is_dir() and child.name.isdigit():
-                    largest = max(largest, int(child.name))
-        except OSError as exc:
-            raise WorktreeRepairable(
-                f"Could not quarantine nested .git entry {quoted}: "
-                f"{exc.strerror or 'cannot read quarantine directory'}."
-            ) from exc
-        number = largest + 1
-        dest: Path | None = None
-        while dest is None:
-            candidate = base / str(number)
+            largest = 0
+            scan = os.scandir(base)
             try:
-                candidate.mkdir(mode=0o700)
-                dest = candidate
-            except FileExistsError:
-                number += 1
-            except OSError as exc:
-                raise WorktreeRepairable(
-                    f"Could not quarantine nested .git entry {quoted}: "
-                    f"{exc.strerror or 'cannot create quarantine directory'}."
-                ) from exc
-        target = dest / path.name
-        try:
-            _make_accessible(path)   # moving a directory needs write permission on the directory itself
-            os.rename(path, target)
-        except OSError as exc:
-            try:
-                dest.rmdir()
-            except OSError:
-                pass
-            raise WorktreeRepairable(
-                f"Could not move nested .git entry {quoted} out of the worktree: "
-                f"{exc.strerror or 'move failed'}."
-            ) from exc
-        log_path = dest / "log"
-        try:
-            fd = os.open(log_path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
-            try:
-                os.write(fd, (json.dumps(relative) + "\n").encode("utf-8", "replace"))
+                for child in scan:
+                    if child.name.isdigit() and child.is_dir(follow_symlinks=False):
+                        largest = max(largest, int(child.name))
             finally:
-                os.close(fd)
+                scan.close()
+            base_fd = os.open(base, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+            try:
+                number = largest + 1
+                while True:
+                    try:
+                        os.mkdir(str(number), 0o700, dir_fd=base_fd)
+                        break
+                    except FileExistsError:
+                        number += 1
+                call_fd = os.open(
+                    str(number), os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW,
+                    dir_fd=base_fd,
+                )
+            finally:
+                os.close(base_fd)
         except OSError as exc:
+            state.unavailable = exc.strerror or "cannot create quarantine directory"
+            return False
+        state.call_fd = call_fd
+        state.call_number = number
+        return True
+
+    def _neutral_rename(
+        self, state: _QuarantineState, src_fd: int, name: str,
+        rel_parts: tuple[str, ...], quoted: str, prefix: str,
+    ) -> bool:
+        neutral = "quarantined-entry-" + uuid.uuid4().hex
+        self._make_entry_movable(src_fd, name)
+        try:
+            os.rename(name, neutral, src_dir_fd=src_fd, dst_dir_fd=src_fd)
+        except OSError as exc:
+            state.failed.append(
+                f"{prefix}; could not rename it in place either: "
+                f"{exc.strerror or 'rename failed'}."
+            )
+            return False
+        new_rel = "/".join((*rel_parts[:-1], neutral))
+        state.moved.append(new_rel)
+        state.failed.append(
+            f"{prefix}; renamed it in place to {_quote_relpath(new_rel)}."
+        )
+        return True
+
+    @staticmethod
+    def _make_entry_movable(src_fd: int, name: str) -> None:
+        try:
+            st = os.stat(name, dir_fd=src_fd, follow_symlinks=False)
+        except OSError:
+            return
+        if not stat.S_ISDIR(st.st_mode):
+            return
+        mode = stat.S_IMODE(st.st_mode)
+        if st.st_uid != os.geteuid() or mode & 0o700 == 0o700:
+            return
+        try:
+            op = os.open(
+                name, os.O_PATH | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=src_fd,
+            )
+        except OSError:
+            return
+        try:
+            os.chmod(f"/proc/self/fd/{op}", mode | 0o700)
+        except OSError:
+            pass
+        finally:
+            os.close(op)
+
+    def _quarantine_move(
+        self, state: _QuarantineState, src_fd: int, name: str,
+        rel_parts: tuple[str, ...], *, is_git_entry: bool,
+    ) -> bool:
+        rel = "/".join(rel_parts)
+        quoted = _quote_relpath(rel)
+        if state.call_fd is None:
+            if state.unavailable is not None or not self._open_call_folder(state):
+                reason = state.unavailable or "cannot create quarantine directory"
+                if is_git_entry:
+                    return self._neutral_rename(
+                        state, src_fd, name, rel_parts, quoted,
+                        f"Could not quarantine nested .git entry {quoted}: {reason}",
+                    )
+                state.failed.append(
+                    f"Could not quarantine nested .git entry {quoted}: {reason}."
+                )
+                return False
+        call_fd = state.call_fd
+        assert call_fd is not None
+        state.entries += 1
+        folder_name = str(state.entries)
+        try:
+            os.mkdir(folder_name, 0o700, dir_fd=call_fd)
+            inner_fd = os.open(
+                folder_name, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=call_fd,
+            )
+        except OSError as exc:
+            reason = exc.strerror or "cannot create quarantine folder"
+            if is_git_entry:
+                return self._neutral_rename(
+                    state, src_fd, name, rel_parts, quoted,
+                    f"Could not quarantine nested .git entry {quoted}: {reason}",
+                )
+            state.failed.append(
+                f"Could not quarantine nested .git entry {quoted}: {reason}."
+            )
+            return False
+        log_error: str | None = None
+        try:
+            log_fd = os.open(
+                "log", os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600, dir_fd=inner_fd,
+            )
+        except OSError as exc:
+            log_fd = -1
+            log_error = exc.strerror or "write failed"
+        if log_fd >= 0:
             try:
-                os.rename(target, path)
-            except OSError:
-                pass
-            try:
-                shutil.rmtree(dest, ignore_errors=True)
-            except OSError:
-                pass
-            raise WorktreeRepairable(
+                os.write(
+                    log_fd,
+                    (json.dumps(rel) + "\n").encode("utf-8", "replace"),
+                )
+            except OSError as exc:
+                log_error = exc.strerror or "write failed"
+            finally:
+                os.close(log_fd)
+        if log_error is not None:
+            state.failed.append(
                 f"Could not record the quarantine log for nested .git entry {quoted}: "
-                f"{exc.strerror or 'write failed'}."
-            ) from exc
+                f"{log_error}."
+            )
+        self._make_entry_movable(src_fd, name)
+        try:
+            os.rename(
+                name, _QUARANTINE_ENTRY, src_dir_fd=src_fd, dst_dir_fd=inner_fd,
+            )
+        except OSError as exc:
+            move_error = exc.strerror or "move failed"
+            try:
+                os.unlink("log", dir_fd=inner_fd)
+            except OSError:
+                pass
+            os.close(inner_fd)
+            try:
+                os.rmdir(folder_name, dir_fd=call_fd)
+            except OSError:
+                pass
+            if is_git_entry:
+                return self._neutral_rename(
+                    state, src_fd, name, rel_parts, quoted,
+                    f"Could not move nested .git entry {quoted} out of the worktree: "
+                    f"{move_error}",
+                )
+            state.failed.append(
+                f"Could not move nested .git entry {quoted} out of the worktree: "
+                f"{move_error}."
+            )
+            return False
+        try:
+            os.fchmod(inner_fd, 0)
+        except OSError as exc:
+            state.failed.append(
+                f"Could not lock the quarantine folder for nested .git entry {quoted}: "
+                f"{exc.strerror or 'chmod failed'}."
+            )
+        finally:
+            os.close(inner_fd)
+        state.moved.append(rel)
+        return True
+
+    @staticmethod
+    def _close_frame(frame: _WalkFrame) -> None:
+        try:
+            if frame.original_mode is not None:
+                os.fchmod(frame.fd, frame.original_mode)
+        except OSError:
+            pass
+        try:
+            os.close(frame.fd)
+        except OSError:
+            pass
+
+    def _make_frame(
+        self, state: _QuarantineState, fd: int, rel: tuple[str, ...],
+        original_mode: int | None, *, is_root: bool,
+    ) -> _WalkFrame | None:
+        try:
+            scan = os.scandir(fd)
+            entries: list[tuple[str, bool]] = []
+            try:
+                for entry in scan:
+                    try:
+                        is_dir = entry.is_dir(follow_symlinks=False)
+                    except OSError as exc:
+                        state.failed.append(
+                            f"Could not inspect worktree entry "
+                            f"{_quote_relpath('/'.join((*rel, entry.name)))}: "
+                            f"{exc.strerror or 'inspect failed'}."
+                        )
+                        is_dir = False
+                    entries.append((entry.name, is_dir))
+            finally:
+                scan.close()
+        except OSError as exc:
+            shown = _quote_relpath("/".join(rel)) if rel else '"."'
+            state.failed.append(
+                f"Could not inspect worktree directory {shown}: "
+                f"{exc.strerror or 'inspect failed'}."
+            )
+            return None
+        entries.sort(key=lambda item: os.fsencode(item[0]))
+        names = {name for name, _dir in entries}
+        targets: set[str] = set()
+        for name, _is_dir in entries:
+            if is_root and name == ".git":
+                continue
+            if name.lower() == ".git":
+                targets.add(name)
+        try:
+            literal = os.stat(".git", dir_fd=fd, follow_symlinks=False)
+        except OSError:
+            literal = None
+        if literal is not None:
+            literal_ino = (literal.st_dev, literal.st_ino)
+            if is_root:
+                filtered: set[str] = set()
+                for name in targets:
+                    try:
+                        st = os.stat(name, dir_fd=fd, follow_symlinks=False)
+                    except OSError:
+                        continue
+                    if (st.st_dev, st.st_ino) != literal_ino:
+                        filtered.add(name)
+                targets = filtered
+            elif ".git" in names:
+                targets.add(".git")
+            else:
+                found = False
+                for name, _is_dir in entries:
+                    try:
+                        st = os.stat(name, dir_fd=fd, follow_symlinks=False)
+                    except OSError:
+                        continue
+                    if (st.st_dev, st.st_ino) == literal_ino:
+                        targets.add(name)
+                        found = True
+                        break
+                if not found:
+                    targets.add(".git")
+        return _WalkFrame(
+            fd=fd, rel=rel, original_mode=original_mode,
+            entries=entries, targets=targets,
+        )
 
     def _secure_record(self, rec: _Record) -> tuple[str, ...]:
         """Move every nested .git out. One that resists does not stop the others; it raises at the end."""
         root = rec.path
-        moved: list[str] = []
-        failed: list[str] = []
-        opened: list[tuple[Path, int]] = []   # directories made accessible, with their original mode
-        stack = [root]
+        state = _QuarantineState(rec=rec, moved=[], failed=[])
+        frames: list[_WalkFrame] = []
         try:
-            while stack:
-                directory = stack.pop()
-                try:
-                    mode = _make_accessible(directory)
-                    if mode is not None:
-                        opened.append((directory, mode))
-                    with os.scandir(directory) as scan:
-                        entries = sorted(scan, key=lambda item: os.fsencode(item.name))
-                except OSError as exc:
-                    failed.append(
-                        f"Could not inspect worktree directory {_quote_path(root, directory)}: "
-                        f"{exc.strerror or 'inspect failed'}."
-                    )
+            try:
+                parent_fd = os.open(root.parent, os.O_RDONLY | os.O_DIRECTORY)
+            except OSError as exc:
+                raise WorktreeRepairable(
+                    f"Could not inspect worktree directory \".\": {exc.strerror or 'inspect failed'}."
+                ) from exc
+            try:
+                root_fd, root_mode = _open_directory(parent_fd, root.name)
+            except OSError as exc:
+                raise WorktreeRepairable(
+                    f"Could not inspect worktree directory \".\": {exc.strerror or 'inspect failed'}."
+                ) from exc
+            finally:
+                os.close(parent_fd)
+            root_frame = self._make_frame(state, root_fd, (), root_mode, is_root=True)
+            if root_frame is None:
+                self._close_frame(_WalkFrame(root_fd, (), root_mode, [], set()))
+            else:
+                frames.append(root_frame)
+            while frames:
+                frame = frames[-1]
+                if frame.index >= len(frame.entries):
+                    frames.pop()
+                    self._close_frame(frame)
                     continue
-                for entry in entries:
-                    path = Path(entry.path)
-                    if directory == root and entry.name == ".git":
-                        continue
-                    if entry.name.lower() == ".git":
-                        relative = os.path.relpath(path, root).replace(os.sep, "/")
-                        try:
-                            self._quarantine_move(rec, path, relative)
-                            moved.append(relative)
-                        except WorktreeRepairable as exc:
-                            failed.append(str(exc))
-                        continue
-                    try:
-                        if entry.is_dir(follow_symlinks=False):
-                            stack.append(path)
-                    except OSError as exc:
-                        failed.append(
-                            f"Could not inspect worktree entry {_quote_path(root, path)}: "
+                name, is_dir = frame.entries[frame.index]
+                frame.index += 1
+                rel_parts = (*frame.rel, name)
+                if name in frame.targets:
+                    if state.nested_git >= _MAX_NESTED_GIT_PER_CALL and frame.rel:
+                        parent = frames[-2] if len(frames) >= 2 else None
+                        if parent is not None and self._quarantine_move(
+                            state, parent.fd, frame.rel[-1], frame.rel,
+                            is_git_entry=False,
+                        ):
+                            state.nested_git += 1
+                            frames.pop()
+                            self._close_frame(frame)
+                            continue
+                    if self._quarantine_move(
+                        state, frame.fd, name, rel_parts, is_git_entry=True,
+                    ):
+                        state.nested_git += 1
+                    continue
+                if not is_dir:
+                    continue
+                child_depth = len(frame.rel) + 1
+                if child_depth >= _MAX_WALK_DEPTH:
+                    if self._quarantine_move(
+                        state, frame.fd, name, rel_parts, is_git_entry=False,
+                    ):
+                        state.failed.append(
+                            f"Worktree path {_quote_relpath('/'.join(rel_parts))} "
+                            f"is deeper than {_MAX_WALK_DEPTH} directories; moved the "
+                            "whole subtree to quarantine for inspection."
+                        )
+                    continue
+                try:
+                    child_fd, child_mode = _open_directory(frame.fd, name)
+                except OSError as exc:
+                    if exc.errno != errno.ENOENT:
+                        state.failed.append(
+                            f"Could not inspect worktree directory "
+                            f"{_quote_relpath('/'.join(rel_parts))}: "
                             f"{exc.strerror or 'inspect failed'}."
                         )
+                    continue
+                child_frame = self._make_frame(
+                    state, child_fd, rel_parts, child_mode, is_root=False,
+                )
+                if child_frame is None:
+                    self._close_frame(_WalkFrame(child_fd, rel_parts, child_mode, [], set()))
+                else:
+                    frames.append(child_frame)
         finally:
-            for directory, mode in reversed(opened):
+            while frames:
+                self._close_frame(frames.pop())
+            if state.call_fd is not None:
                 try:
-                    os.chmod(directory, mode)
+                    os.close(state.call_fd)
                 except OSError:
                     pass
-        if failed:
-            more = f" (and {len(failed) - 3} more)" if len(failed) > 3 else ""
-            raise WorktreeRepairable(" ".join(failed[:3]) + more)
-        return tuple(moved)
+        if state.failed:
+            more = f" (and {len(state.failed) - 3} more)" if len(state.failed) > 3 else ""
+            raise WorktreeRepairable(" ".join(state.failed[:3]) + more)
+        return tuple(state.moved)
 
     @_scoped
     def secure(self, ws: WorkspaceInfo) -> tuple[str, ...]:
         rec = self._validate_root(ws)
+        return self._secure_record(rec)
+
+    @_scoped
+    def secure_ticket(self, ticket_id: str) -> tuple[str, ...]:
+        if not ticket_id or "/" in ticket_id or ticket_id in (".", "..") or "\0" in ticket_id:
+            raise WorkspaceError("Invalid ticket id for a worktree.")
+        wt = self._worktrees_dir / ticket_id
+        rec = self._records.get(wt)
+        if rec is None:
+            meta = self._meta_path(wt)
+            if not meta.is_file():
+                return ()
+            try:
+                rec = _Record.from_json(json.loads(meta.read_text("utf-8")))
+            except (ValueError, KeyError, OSError) as exc:
+                raise WorkspaceError(
+                    f"Could not read the workspace metadata: {exc}."
+                ) from exc
+            self._records[wt] = rec
+        if not rec.path.is_dir() or rec.path.is_symlink():
+            return ()
         return self._secure_record(rec)
 
     def _assert_safe(self, ws: WorkspaceInfo) -> _Record:
@@ -583,24 +1048,77 @@ class GitWorkspace:
         return paths
 
     def _has_markers(self, worktree: Path, rel: str) -> bool:
-        path = worktree / rel
+        parts = rel.split("/")
+        if not parts or any(part in ("", ".", "..") for part in parts):
+            return False
         try:
-            st = os.lstat(path)
+            root_fd = os.open(
+                worktree, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW,
+            )
         except OSError:
             return False
-        if not stat.S_ISREG(st.st_mode):
-            return False
+        fd: int | None = root_fd
         try:
-            with path.open("rb") as handle:
-                for line in handle:
-                    if line.startswith(b"<<<<<<< ") or line.startswith(b">>>>>>> "):
+            for part in parts[:-1]:
+                try:
+                    child_fd = os.open(
+                        part, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW,
+                        dir_fd=fd,
+                    )
+                except OSError:
+                    return False
+                finally:
+                    if fd is not None:
+                        os.close(fd)
+                        fd = None
+                fd = child_fd
+            try:
+                file_fd = os.open(
+                    parts[-1], os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK,
+                    dir_fd=fd,
+                )
+            except OSError as exc:
+                if exc.errno in (errno.ENOENT, errno.ELOOP, errno.ENOTDIR):
+                    return False
+                raise WorkspaceError(
+                    f"Could not read conflicted file {_quote_relpath(rel)}: "
+                    f"{exc.strerror or 'read failed'}."
+                ) from exc
+            try:
+                st = os.fstat(file_fd)
+                if not stat.S_ISREG(st.st_mode):
+                    return False
+                partial = b""
+                while True:
+                    try:
+                        chunk = os.read(file_fd, _READ_BLOCK)
+                    except OSError as exc:
+                        raise WorkspaceError(
+                            f"Could not read conflicted file {_quote_relpath(rel)}: "
+                            f"{exc.strerror or 'read failed'}."
+                        ) from exc
+                    if not chunk:
+                        break
+                    pieces = chunk.split(b"\n")
+                    if len(pieces) == 1:
+                        if len(partial) < 8:
+                            partial += pieces[0][:8 - len(partial)]
+                        continue
+                    first = pieces[0]
+                    if len(partial) < 8:
+                        partial += first[:8 - len(partial)]
+                    if partial.startswith((b"<<<<<<< ", b">>>>>>> ")):
                         return True
-        except OSError as exc:
-            raise WorkspaceError(
-                f"Could not read conflicted file {_quote_relpath(rel)}: "
-                f"{exc.strerror or 'read failed'}."
-            ) from exc
-        return False
+                    for piece in pieces[1:-1]:
+                        if piece.startswith((b"<<<<<<< ", b">>>>>>> ")):
+                            return True
+                    partial = pieces[-1][:8]
+                return partial.startswith((b"<<<<<<< ", b">>>>>>> "))
+            finally:
+                os.close(file_fd)
+        finally:
+            if fd is not None:
+                os.close(fd)
 
     def _check_unresolved(self, rec: _Record, ctx: _Ctx) -> None:
         bad = [p for p in self._unmerged(ctx) if self._has_markers(rec.path, p)]
@@ -653,28 +1171,78 @@ class GitWorkspace:
         return root, git_dir, common
 
     def _find_filter_attribute(self, ctx: _Ctx, commit: str) -> str | None:
-        res = self._run(ctx, ["ls-tree", "-r", "-z", "--full-tree", commit], max_output=_LIST_CAP)
-        checked: set[str] = set()
+        res = self._run(
+            ctx,
+            ["ls-tree", "-r", "-z", "--full-tree", commit],
+            max_output=_LIST_CAP,
+        )
+        raw_paths: list[bytes] = []
+        attr_blobs: list[tuple[str, str]] = []
         for entry in res.stdout.split(b"\0"):
             if not entry:
                 continue
             meta, sep, raw_path = entry.partition(b"\t")
             if not sep:
                 continue
+            raw_paths.append(raw_path)
             parts = meta.split(b" ")
-            if len(parts) < 3 or parts[1] != b"blob":
-                continue
             path = _decode(raw_path)
-            if path.rsplit("/", 1)[-1] != ".gitattributes":
+            if (
+                len(parts) >= 3
+                and parts[1] == b"blob"
+                and path.rsplit("/", 1)[-1] == ".gitattributes"
+            ):
+                attr_blobs.append((path, _decode(parts[2])))
+        if not raw_paths:
+            return None
+        check = self._run(
+            ctx,
+            ["check-attr", f"--source={commit}", "--stdin", "-z", "filter"],
+            extra_global=("-c", "core.attributesFile=/dev/null"),
+            input=b"\0".join(raw_paths) + b"\0",
+            max_output=_LIST_CAP,
+        )
+        tokens = check.stdout.split(b"\0")
+        filter_path: str | None = None
+        for index in range(0, len(tokens) - 2, 3):
+            path_token = tokens[index]
+            if not path_token:
                 continue
-            blob = _decode(parts[2])
-            if blob in checked:
-                continue
-            checked.add(blob)
-            blob_res = self._run(ctx, ["cat-file", "blob", blob])
-            if self._attributes_use_filter(blob_res.stdout):
-                return path
-        return None
+            value = tokens[index + 2]
+            if value not in (b"unspecified", b"unset"):
+                filter_path = _decode(path_token)
+                break
+        paths = [_decode(entry) for entry in raw_paths]
+        attributes = [
+            path for path in paths
+            if path.rsplit("/", 1)[-1] == ".gitattributes"
+        ]
+        if filter_path is None:
+            # No current path matches; still refuse a filter= declaration in a tree
+            # .gitattributes, using git's whitespace and double-quote rules.
+            checked: set[str] = set()
+            for path, blob in attr_blobs:
+                if blob in checked:
+                    continue
+                checked.add(blob)
+                blob_res = self._run(ctx, ["cat-file", "blob", blob])
+                if self._attributes_use_filter(blob_res.stdout):
+                    return path
+            return None
+        if not attributes:
+            return filter_path
+
+        def closeness(path: str) -> tuple[int, str]:
+            path_parts = path.split("/")[:-1]
+            filter_parts = filter_path.split("/")[:-1]
+            common = 0
+            for left, right in zip(path_parts, filter_parts):
+                if left != right:
+                    break
+                common += 1
+            return common, path
+
+        return max(attributes, key=closeness)
 
     def _check_filter_attributes(self, ctx: _Ctx, commit: str) -> None:
         path = self._find_filter_attribute(ctx, commit)
@@ -686,16 +1254,55 @@ class GitWorkspace:
 
     @staticmethod
     def _attributes_use_filter(content: bytes) -> bool:
-        for raw_line in content.splitlines():
-            line = raw_line.strip()
-            if not line or line.startswith(b"#"):
+        for raw_line in content.split(b"\n"):
+            if not raw_line.strip() or raw_line.lstrip().startswith(b"#"):
                 continue
-            try:
-                tokens = shlex.split(line.decode("utf-8", "replace"))
-            except ValueError:
-                tokens = line.split()
+            tokens: list[bytes] = []
+            current = bytearray()
+            in_token = False
+            in_quotes = False
+            index = 0
+            while index < len(raw_line):
+                char = raw_line[index]
+                index += 1
+                if in_quotes:
+                    if char == ord('"'):
+                        in_quotes = False
+                        continue
+                    if char == ord("\\") and index < len(raw_line):
+                        escaped = raw_line[index]
+                        index += 1
+                        mapping = {
+                            ord("n"): b"\n", ord("t"): b"\t", ord("r"): b"\r",
+                            ord("b"): b"\b", ord("f"): b"\f", ord("v"): b"\v",
+                            ord("\\"): b"\\", ord('"'): b'"',
+                        }
+                        current.extend(mapping.get(escaped, bytes((escaped,))))
+                        continue
+                    current.append(char)
+                    in_token = True
+                    continue
+                if char == ord('"'):
+                    in_quotes = True
+                    in_token = True
+                    continue
+                if char in (ord(" "), ord("\t"), ord("\r")):
+                    if in_token:
+                        tokens.append(bytes(current))
+                        current.clear()
+                        in_token = False
+                    continue
+                if char == ord("\\") and index < len(raw_line):
+                    current.append(raw_line[index])
+                    index += 1
+                    in_token = True
+                    continue
+                current.append(char)
+                in_token = True
+            if in_token:
+                tokens.append(bytes(current))
             for token in tokens[1:]:
-                if token == "filter" or token.startswith("filter="):
+                if token == b"filter" or token.startswith(b"filter="):
                     return True
         return False
 
@@ -1123,7 +1730,12 @@ class GitWorkspace:
                 os.utime(temp, ns=(real_stat.st_atime_ns, real_stat.st_mtime_ns))
             env = {"GIT_INDEX_FILE": str(temp)}
             self._detach_plain_gitlinks(rec, ctx, env)
-            self._run(ctx, ["add", "-A"], env_extra=env)
+            try:
+                self._run(ctx, ["add", "-A"], env_extra=env)
+            except WorkspaceError as exc:
+                raise WorktreeRepairable(
+                    f"{exc} Remove or rename the path it names, then try again."
+                ) from exc
             return self._one(ctx, ["write-tree"], env_extra=env)
         finally:
             for path in (temp, lock):
@@ -1211,6 +1823,66 @@ class GitWorkspace:
             text = text[:max_chars]
         return DiffResult(files=files, text=text, truncated=truncated)
 
+    def cleanup_exports(self) -> tuple[str, ...]:
+        """Remove export folders left by killed workers unless a live process holds the lock."""
+        errors: list[str] = []
+        try:
+            entries = list(os.scandir(self._exports_dir))
+        except FileNotFoundError:
+            return ()
+        except OSError as exc:
+            return (f"could not read the export directory: {exc.strerror or exc}",)
+        for entry in entries:
+            name = entry.name
+            if not name.startswith("export-"):
+                continue
+            lock_path = self._exports_dir / f".{name}.lock"
+            lock_fd: int | None = None
+            try:
+                lock_fd = os.open(lock_path, os.O_CREAT | os.O_RDWR, 0o600)
+                try:
+                    fcntl.flock(lock_fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                except OSError:
+                    os.close(lock_fd)
+                    continue
+                path = self._exports_dir / name
+                if path.exists() or path.is_symlink():
+                    errors.extend(_remove_tree(path))
+                if not (path.exists() or path.is_symlink()):
+                    try:
+                        lock_path.unlink()
+                    except OSError:
+                        pass
+            except OSError as exc:
+                errors.append(f"could not clean up export {name}: {exc.strerror or exc}")
+            finally:
+                if lock_fd is not None:
+                    try:
+                        os.close(lock_fd)
+                    except OSError:
+                        pass
+        # Orphan lock files left by a cleanup that failed after removing the folder.
+        try:
+            for entry in os.scandir(self._exports_dir):
+                if not (entry.name.startswith(".export-") and entry.name.endswith(".lock")):
+                    continue
+                folder_name = entry.name[1:-5]
+                if (self._exports_dir / folder_name).exists():
+                    continue
+                lock_fd = None
+                try:
+                    lock_fd = os.open(entry.path, os.O_RDWR)
+                    fcntl.flock(lock_fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                    os.unlink(entry.path)
+                except OSError:
+                    pass
+                finally:
+                    if lock_fd is not None:
+                        os.close(lock_fd)
+        except OSError:
+            pass
+        return tuple(errors)
+
     @_scoped
     @contextmanager
     def export(self, ws: WorkspaceInfo, tree: str) -> Iterator[Path]:
@@ -1219,8 +1891,13 @@ class GitWorkspace:
         ctx = _Ctx(cwd=rec.path, git_dir=rec.git_dir, work_tree=rec.path)
         temp = self._tmp_dir / f"export-{uuid.uuid4().hex}"
         lock = temp.with_name(temp.name + ".lock")
-        export_dir = Path(tempfile.mkdtemp(prefix="factory-graph-export-"))
+        name = f"export-{uuid.uuid4().hex}"
+        export_dir = self._exports_dir / name
+        lock_path = self._exports_dir / f".{name}.lock"
+        lock_fd = os.open(lock_path, os.O_CREAT | os.O_RDWR, 0o600)
         try:
+            fcntl.flock(lock_fd, fcntl.LOCK_EX)
+            os.mkdir(export_dir, 0o700)
             env = {"GIT_INDEX_FILE": str(temp)}
             self._run(ctx, ["read-tree", tree], env_extra=env)
             self._run(
@@ -1231,12 +1908,30 @@ class GitWorkspace:
             )
             yield export_dir
         finally:
-            shutil.rmtree(export_dir, ignore_errors=True)
-            for path in (temp, lock):
+            cleanup_errors: list[str] = []
+            try:
+                if export_dir.exists() or export_dir.is_symlink():
+                    cleanup_errors.extend(_remove_tree(export_dir))
+            finally:
+                for path in (temp, lock):
+                    try:
+                        path.unlink()
+                    except FileNotFoundError:
+                        pass
                 try:
-                    path.unlink()
-                except FileNotFoundError:
+                    os.close(lock_fd)
+                except OSError:
                     pass
+                if not cleanup_errors:
+                    try:
+                        lock_path.unlink()
+                    except OSError:
+                        pass
+            if cleanup_errors:
+                raise WorkspaceError(
+                    "Could not remove the exported source: "
+                    + "; ".join(cleanup_errors[:3])
+                )
 
     def _identity_conf(self, ctx: _Ctx) -> tuple[str, ...]:
         conf: list[str] = []
@@ -1274,7 +1969,13 @@ class GitWorkspace:
                     return head
                 if index_clean.exit_code not in (0, 1):
                     raise WorkspaceError(f"Could not check the index: {_short_error(index_clean)}.")
-        self._run(ctx, ["add", "-A"])
+        self._detach_plain_gitlinks(rec, ctx, {})
+        try:
+            self._run(ctx, ["add", "-A"])
+        except WorkspaceError as exc:
+            raise WorktreeRepairable(
+                f"{exc} Remove or rename the path it names, then try again."
+            ) from exc
         real_tree = self._one(ctx, ["write-tree"])
         if real_tree != expected_tree:
             raise WorkspaceError(
