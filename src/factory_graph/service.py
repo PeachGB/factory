@@ -12,7 +12,6 @@ import os
 import signal
 import sqlite3
 import sys
-import tempfile
 from collections.abc import Callable, Mapping
 from contextlib import contextmanager
 from datetime import datetime, timezone
@@ -40,14 +39,18 @@ def _now() -> str:
 
 
 def default_socket_path(env: Mapping[str, str] | None = None) -> Path:
-    """$XDG_RUNTIME_DIR/factory-graph/api.sock with a private /tmp fallback."""
+    """$XDG_RUNTIME_DIR/factory-graph/api.sock. Refuse when there is no private runtime dir."""
     source = os.environ if env is None else env
     runtime = source.get("XDG_RUNTIME_DIR")
-    if runtime:
-        base = Path(runtime) / "factory-graph"
-    else:
-        base = Path(tempfile.gettempdir()) / f"factory-graph-{os.getuid()}"
-    return base / "api.sock"
+    if not runtime:
+        raise config_module.ConfigError(
+            "XDG_RUNTIME_DIR is not set; cannot choose a private socket path (pass --socket explicitly)"
+        )
+    if not os.path.isabs(runtime):
+        raise config_module.ConfigError(
+            "XDG_RUNTIME_DIR must be an absolute path for the private socket directory"
+        )
+    return Path(runtime) / "factory-graph" / "api.sock"
 
 
 def _scrub_environment(config: config_module.Config) -> None:
@@ -622,10 +625,14 @@ def serve(
     harness: str | None = None,
 ) -> int:
     """Entry point used by ``factory-graph serve``."""
-    service = Service(
-        config_path=config_path,
-        state_dir=state_dir,
-        socket_path=socket_path,
-        harness=harness,
-    )
+    try:
+        service = Service(
+            config_path=config_path,
+            state_dir=state_dir,
+            socket_path=socket_path,
+            harness=harness,
+        )
+    except config_module.ConfigError as exc:
+        print(f"factory-graph: {exc}", file=sys.stderr, flush=True)
+        return 1
     return asyncio.run(service.run())

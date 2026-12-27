@@ -313,6 +313,29 @@ def test_second_instance_exits_4_and_sandbox_off_exits_1(tmp_path: Path) -> None
             first.stderr.close()
 
 
+def test_service_refuses_without_xdg_runtime_dir(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str],
+) -> None:
+    from factory_graph import config as config_module
+    from factory_graph.service import default_socket_path, serve
+
+    with pytest.raises(config_module.ConfigError) as caught:
+        default_socket_path({})
+    assert "XDG_RUNTIME_DIR" in str(caught.value)
+    with pytest.raises(config_module.ConfigError):
+        default_socket_path({"XDG_RUNTIME_DIR": "relative/run"})
+
+    monkeypatch.delenv("XDG_RUNTIME_DIR", raising=False)
+    monkeypatch.setenv("XDG_CONFIG_HOME", str(tmp_path / "config"))
+    scratch = tmp_path / "scratch"
+    scratch.mkdir()
+    monkeypatch.setenv("TMPDIR", str(scratch))
+    assert serve(None, tmp_path / "state", None) == 1
+    err = capsys.readouterr().err
+    assert "XDG_RUNTIME_DIR" in err and "socket" in err
+    assert not (scratch / f"factory-graph-{os.getuid()}").exists()
+
+
 def test_two_projects_run_in_parallel_with_one_ticket_each(tmp_path: Path) -> None:
     state = tmp_path / "state"
     queue = TicketQueue(state)
