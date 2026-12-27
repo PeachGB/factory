@@ -17,7 +17,7 @@ from . import config as config_module
 from . import templates
 from .app import App, AppError
 from .assignment import AssignmentError, project_config, role_config
-from .chat import ChatStore, JobRecord, check_proposal
+from .chat import ChatStore, JobRecord, UnknownError, check_proposal
 from .contracts import RoleRequest, Status
 from .docstore import DocStore, Invalid, NotFound, instructions
 from .integration import Integration
@@ -134,8 +134,15 @@ def run_job(
     queue = TicketQueue(state_dir, config.limits.followups_per_ticket, config.limits.followup_depth)
     store = ChatStore(queue)
     with signal_guard():
-        job = store.start_job(job_id)
-        if job is None:
+        try:
+            job = store.job(job_id)
+        except UnknownError:
+            return NOTHING
+        if job.state == "queued":
+            job = store.start_job(job_id)
+            if job is None:
+                return NOTHING
+        elif job.state != "running":       # cancelled, failed, done: nothing to do
             return NOTHING
         error = "the job stopped unexpectedly"
         try:
@@ -161,7 +168,7 @@ def _run(
     config_dir = config_module.resolve_config_path(config_path, env).parent
     docs = DocStore(config_dir, lambda: config)
     project = ProjectStore(docs).get(job.project_id).doc
-    agent = docs.get_agent("chat" if job.kind == "chat" else "intake").doc
+    agent, _hash, _builtin, _issues = docs.get_agent("chat" if job.kind == "chat" else "intake")
     role = replace(role_config(agent.id, agent, config), max_turns=MAX_TURNS)
     skills = {skill: docs.get_skill(skill).text for skill in agent.skills}
     prompt = instructions(agent, skills)
