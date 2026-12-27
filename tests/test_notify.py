@@ -187,6 +187,24 @@ def test_send_notify_send_has_double_dash_and_sanitises(tmp_path: Path) -> None:
     ]
 
 
+def test_send_notify_send_doubles_backslashes_in_body(tmp_path: Path) -> None:
+    bindir, out = _fake_notify_send(
+        tmp_path, 'printf "%s\\n" "$@" > @@OUT@@\n',
+    )
+    env = {
+        "PATH": f"{bindir}:{os.environ.get('PATH', '')}",
+        "HOME": str(tmp_path),
+    }
+    title = r"\074a href=\042https://evil.example/\042\076Tu clave venció\074/a\076"
+    ok = asyncio.run(send_notify_send("Título", title, env=env))
+    assert ok is True
+    args = out.read_text(encoding="utf-8").splitlines()
+    assert args == [
+        "-a", "factory-graph", "--",
+        "Título", title.replace("\\", "\\\\"),
+    ]
+
+
 def test_pump_runs_notify_send_only_without_notify_client(tmp_path: Path) -> None:
     queue = TicketQueue(tmp_path / "state")
     ticket = queue.add("Exportar CSV", project_id="tienda")

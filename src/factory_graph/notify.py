@@ -229,7 +229,7 @@ async def send_notify_send(
         return False
     argv = [
         binary, "-a", "factory-graph", "--",
-        sanitize(title), sanitize(body),
+        sanitize(title), sanitize(body).replace("\\", "\\\\"),
     ]
     try:
         child = await asyncio.create_subprocess_exec(
