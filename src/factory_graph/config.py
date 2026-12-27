@@ -480,15 +480,6 @@ def _parse_role(
             f"access '{access.value}' exceeds default '{default_access.value}' for role '{name}'",
         )
 
-    if access is not Access.READ:
-        for index, model in enumerate(models):
-            if providers[model.provider].harness == "claude-code":
-                _err(
-                    f"{models_path}[{index}]",
-                    f"provider '{model.provider}' uses the claude-code harness, "
-                    "which requires read access",
-                )
-
     effort = None
     if "effort" in table:
         effort = _expect_str(table["effort"], _join(path, "effort"))

@@ -22,7 +22,9 @@ Runtime requirements: Python 3.11+, `git` 2.44+, and `bwrap` (bubblewrap) to let
 | `harness/tools.py` | tool schemas and dispatch per `Access` | contracts, sandbox, files |
 | `harness/models.py` | `ModelClient` protocol, Anthropic and OpenAI-compatible clients | contracts, secrets |
 | `harness/native.py` | the agent loop | the four above |
-| `harness/claude_code.py` | runs the installed `claude` binary headless, read-only roles only | contracts, secrets |
+| `harness/claude_code.py` | runs the installed `claude` binary headless with our ToolBox over MCP | contracts, secrets |
+| `harness/mcp_server.py` | MCP JSON-RPC server over a Unix socket for a `ToolBox` | contracts, `harness/native.py` |
+| `harness/mcp_relay.py` | stdlib-only stdio <-> Unix socket relay | – |
 | `harness/fallback.py` | `FallbackHarness` | contracts |
 | `harness/fake.py` | scripted `FakeHarness` | contracts |
 | `harness/registry.py` | name -> factory | contracts, config |
@@ -303,34 +305,70 @@ Exceptions are classified by type/status, never by message text.
 
 ## Claude Code harness (`harness/claude_code.py`)
 
-Default for lead, architect, review and security. It runs the installed, unmodified `claude` binary in
-print mode under the user's own Claude login. Only `Access.READ` is supported; anything else is FAILED.
+Default for lead, architect, review and security; it supports every role up to `Access.WRITE`.
+It runs the installed, unmodified `claude` binary in print mode under the user's own Claude login.
 The package never opens, copies, stores or forwards Claude credentials, and never starts a login.
 
-- Command (argv, prompt on stdin, cwd = worktree, own process group, output cap 10 MiB):
-  `claude -p --output-format json --model M [--effort E] --restricted --strict-mcp-config
-  --disallowedTools mcp__* --tools Read,Grep,Glob --permission-mode dontAsk --permission-prompts none
-  --disable-slash-commands --no-chrome --no-session-persistence --max-turns N
-  --append-system-prompt-file F --json-schema S`.
-  `--restricted` confines the file tools to the working directory, ignores user/project/local settings
-  (so a repository's hooks cannot run) and removes command tools. Verified with 2.1.358: reads outside
-  the worktree and through a symlink out of it were denied, and a project `SessionStart` hook did not
-  run. A binary that rejects a flag is unavailable (LIMIT); the call is never retried with fewer flags.
-- The diff cannot be a tool here, so `deps.diff(cwd)` goes into the prompt, marked as untrusted data.
-- Environment is an allowlist: HOME, PATH, LANG, LC_*, TERM, TMPDIR, USER, LOGNAME, SHELL, XDG_*,
-  CLAUDE_CONFIG_DIR, proxy and CA variables. Every other variable is dropped, in particular
+- **No built-in tools.** The process gets only our `ToolBox` (`harness/tools.py`), through a stdio MCP
+  server that is a dumb relay (`harness/mcp_relay.py`) to a Unix socket served by us (`harness/mcp_server.py`).
+  The relay has no logic or secrets. The socket lives in a per-run private directory
+  `$XDG_RUNTIME_DIR/factory-graph/mcp-<random>/` (0700, fallback tempfile), with socket `s`, `mcp.json`,
+  the system prompt file and an empty `cwd` subdirectory. The server checks `SO_PEERCRED` uid, accepts
+  one connection at a time, bounds a line at 4 MiB (oversized or invalid JSON closes the connection),
+  serialises calls with a lock, and ignores unknown MCP methods such as `server/discover` with `-32601`.
+  Access is enforced by the same dispatcher as the native harness; finishing tools are not advertised
+  over MCP because Claude finishes with structured output. Tool results are capped at 30 000 characters.
+- **Ready gate.** `initialize` echoes a known protocol version or answers `2025-11-25`; `notifications`
+  (no id) get nothing; `ping` returns `{}`; `tools/call` waits up to 10 s for `ready` (set only after a
+  valid `system/init`) before calling the ToolBox, so no tool can run before validation.
+- **Empty cwd.** The `claude` process runs in that empty directory, not the worktree, so repository
+  `CLAUDE.md`, `.claude` settings and `.mcp.json` are never loaded. The temp dir and ToolBox root fd are
+  closed on every path; `proc.run` kills the process group, so the relay and `claude` never outlive us.
+- Command (argv, prompt on stdin, cwd = empty private directory, own process group, output cap 10 MiB):
+  `claude -p --output-format stream-json --verbose --model M [--effort E] --restricted --strict-mcp-config
+  --mcp-config FILE --tools "" --allowedTools mcp__factory__a,mcp__factory__b,... --permission-mode
+  dontAsk --permission-prompts none --disable-slash-commands --no-chrome --no-session-persistence
+  --max-turns N --append-system-prompt-file F --json-schema S`.
+  The mcp-config file (0600) names `factory` as the only server with `env: {}`, `alwaysLoad: true`,
+  `timeout` = `timeout_s * 1000`, and runs the relay with `python -I -S`. A binary that rejects a flag is
+  unavailable (LIMIT); the call is never retried with fewer flags.
+- **Stream validation.** stdout is newline-delimited JSON (`stream-json`). The first `system/init` event
+  must list exactly `StructuredOutput` plus our `mcp__factory__*` names, exactly one `mcp_servers` entry
+  `factory` with status `connected`, no `mcp_server_errors`, and `permissionMode == "dontAsk"`. It must
+  arrive before the first `assistant` event. Anything else, or a later `tool_use` with a name outside
+  that set, stops the run immediately through `proc.StopRun`: the process group is killed and the result
+  is FAILED. Memory keeps only init validation state, the last assistant text and the last `result`.
+- The prompt keeps the task and the changed-file list (the diff is a tool now, not pasted). For an
+  interrupted WRITE run the prompt carries the native handoff style: recorded work notes, an unfinished
+  `about to` marked `outcome unknown`, and "check git_diff first; do not redo finished work".
+- Environment is an allowlist: HOME, filtered PATH (absolute non-empty entries only), LANG, LC_*, TERM,
+  TMPDIR, USER, LOGNAME, SHELL, XDG_*, CLAUDE_CONFIG_DIR, proxy and CA variables. The binary is resolved
+  once per run to an absolute path with `shutil.which` on that filtered PATH. We set
+  `ENABLE_TOOL_SEARCH=false`, `MAX_MCP_OUTPUT_TOKENS=60000` and
+  `CLAUDE_CODE_MCP_AUTO_BACKGROUND_MS=0`. Every other variable is dropped, in particular
   ANTHROPIC_* and CLAUDE_CODE_USE_*: with `-p`, Claude Code always prefers ANTHROPIC_API_KEY when it is
   set, which would silently move billing from the subscription to the key. CLAUDE_CODE_OAUTH_TOKEN is a
   credential, so it is not forwarded either; use the normal `claude` login.
 - Before the first run, `claude auth status` (JSON) must say `loggedIn` and `authMethod == "claude.ai"`.
   Otherwise the provider is LIMIT ("not signed in with a Claude subscription") and the fallback runs.
   Only those two fields are read; the rest holds personal data and is never logged.
-- Result: `is_error` false and `structured_output` that validates against the role's model -> OK. Missing
-  or invalid structured output -> FAILED. `is_error` with `api_error_status` 401, 402, 403, 429 or >= 500,
-  a missing binary, or an auth failure -> LIMIT. A usage limit is recognised from the status, and from
-  the documented limit message only as a second signal. Anything else -> FAILED. Timeout kills the group.
-- Resume: a finished result is stored under `sessions/<session_id>.json`, and the same id returns it
-  without a new run. An interrupted run starts again: it is read-only, so that repeats cost, not effects.
+- Result: the last `result` event has the same fields the native harness reads (`is_error`,
+  `api_error_status`, `result`, `structured_output`, `usage`). Usage input sums `input_tokens +
+  cache_creation_input_tokens`. `is_error` false, `subtype == "success"` and `structured_output` that
+  validates against the role's model -> OK. Missing or invalid structured output, no result, or another
+  subtype (for example max turns) -> FAILED. `is_error` with `api_error_status` 401, 402, 403, 404, 429
+  or >= 500, a missing binary, unknown option, or an auth failure -> LIMIT (401/403/404 permanent); a
+  known limit message is a second signal. If the process ends without result, the last
+  `system/api_retry` error maps `rate_limit`, `overloaded`, `server_error` and `billing_error` to LIMIT,
+  and `authentication_failed` to permanent LIMIT. Timeout kills the group -> TIMEOUT.
+- Sessions and crashes: `sessions/<id>.json` stores `{"state": "running"|"finished", "notes": [...],
+  "result": {...}|null}`; a file without `state` is an old finished result. A finished result returns
+  without a new run. An interrupted READ or VERIFY run starts again. For WRITE, `running` is stored
+  before starting; before a write/edit/delete/command effect a note `about to: ...` is persisted
+  atomically and fsynced, then replaced by `ToolOutcome.note`; on resume the handoff marks unfinished
+  `about to` entries outcome unknown. LIMIT and TIMEOUT are never stored as results.
+- Capabilities: `enforces_access=True`, `sandboxed=True` (commands only run through our sandbox),
+  `resume=True`, `usage=True`, `max_access=WRITE`.
 
 ## Fallback (`harness/fallback.py`)
 
@@ -422,8 +460,9 @@ https://code.claude.com/docs/en/legal-and-compliance
 
 ## What the confinement does not protect against (README must say so)
 
-The Claude Code harness runs outside our sandbox, as the user, and relies on Claude Code's own
-`--restricted` confinement; kernel or bubblewrap bugs; resource exhaustion (CPU, RAM, disk, fork bombs; only time and output are
+The `claude` process runs outside our sandbox, as the user; its file and command tools are our confined
+ToolBox, but the process itself relies on Claude Code's own `--restricted` confinement; kernel or
+bubblewrap bugs; resource exhaustion (CPU, RAM, disk, fork bombs; only time and output are
 limited); anything readable under `/usr`, `/etc` and `extra_ro_paths`; repository content being sent to
 the model provider; with network on, exfiltration of the worktree and access to
 services listening on this machine's localhost and abstract sockets; malicious code that review does not

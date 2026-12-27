@@ -67,3 +67,42 @@ def test_child_dies_when_the_caller_is_killed(tmp_path):
     parent.send_signal(signal.SIGKILL)
     parent.wait()
     assert _gone(int(pidfile.read_text()))
+
+
+def test_stdout_line_callback_receives_each_line_without_newline():
+    lines = []
+    r = proc.run(
+        ["printf", "one\\ntwo\\nthree"], env=ENV, timeout_s=10,
+        on_stdout_line=lines.append,
+    )
+    assert r.exit_code == 0 and r.timed_out is False and r.stop_reason is None
+    assert lines == [b"one", b"two", b"three"]
+
+
+def test_stdout_line_callback_stop_run_kills_group_at_once(tmp_path):
+    pidfile = tmp_path / "pid"
+    seen = []
+
+    def on_line(line):
+        seen.append(line)
+        raise proc.StopRun("bad line")
+
+    start = time.monotonic()
+    r = proc.run(
+        ["sh", "-c", f"sleep 60 & echo $! > {pidfile}; echo first; sleep 60"],
+        env=ENV, timeout_s=30, on_stdout_line=on_line,
+    )
+    assert time.monotonic() - start < 5
+    assert seen == [b"first"]
+    assert r.stop_reason == "bad line"
+    assert r.timed_out is False and r.exit_code is None
+    assert _gone(int(pidfile.read_text()))
+
+
+def test_host_path_keeps_only_absolute_non_empty_entries():
+    assert proc.host_path("/usr/bin::relative:./bin:/bin:/with space:") == (
+        "/usr/bin:/bin:/with space"
+    )
+    assert proc.host_path(None) == ""
+    assert proc.host_path("") == ""
+    assert proc.host_path("relative:./also-relative") == ""

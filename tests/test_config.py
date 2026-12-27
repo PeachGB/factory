@@ -304,38 +304,21 @@ def test_provider_validation_errors(
     assert expected_path in str(excinfo.value)
 
 
-def test_claude_code_provider_rejected_for_non_read_roles(tmp_path: Path) -> None:
-    with pytest.raises(ConfigError) as excinfo:
-        _load_text(
-            tmp_path,
-            """
-[roles.build]
-models = ["claude-code/opus"]
-""",
-        )
-    assert "roles.build.models[0]" in str(excinfo.value)
-    assert "claude-code" in str(excinfo.value)
-
-    with pytest.raises(ConfigError) as excinfo:
-        _load_text(
-            tmp_path,
-            """
-[roles.qa]
-models = ["claude-code/opus"]
-""",
-        )
-    assert "roles.qa.models[0]" in str(excinfo.value)
-
+def test_claude_code_provider_allows_write_and_verify_roles(tmp_path: Path) -> None:
     cfg = _load_text(
         tmp_path,
         """
 [roles.build]
-access = "read"
-models = ["claude-code/opus"]
+models = ["claude-code/haiku"]
+
+[roles.qa]
+models = ["claude-code/haiku"]
 """,
     )
-    assert cfg.roles["build"].access is Access.READ
-    assert cfg.roles["build"].models == (ModelRef("claude-code", "opus"),)
+    assert cfg.roles["build"].access is Access.WRITE
+    assert cfg.roles["build"].models == (ModelRef("claude-code", "haiku"),)
+    assert cfg.roles["qa"].access is Access.VERIFY
+    assert cfg.roles["qa"].models == (ModelRef("claude-code", "haiku"),)
 
 
 @pytest.mark.parametrize(
