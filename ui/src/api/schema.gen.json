@@ -1248,6 +1248,8 @@
         "after": {
           "anyOf": [
             {
+              "maximum": 9223372036854775807,
+              "minimum": 0,
               "type": "integer"
             },
             {
@@ -1260,6 +1262,8 @@
         "before": {
           "anyOf": [
             {
+              "maximum": 9223372036854775807,
+              "minimum": 0,
               "type": "integer"
             },
             {
@@ -1306,6 +1310,8 @@
         "run_id": {
           "anyOf": [
             {
+              "maximum": 9223372036854775807,
+              "minimum": 0,
               "type": "integer"
             },
             {
@@ -1363,6 +1369,8 @@
         "cursor": {
           "anyOf": [
             {
+              "maximum": 9223372036854775807,
+              "minimum": 0,
               "type": "integer"
             },
             {

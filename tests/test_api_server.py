@@ -351,6 +351,129 @@ def test_malformed_invalid_and_unknown_requests(tmp_path: Path) -> None:
     asyncio.run(scenario())
 
 
+def test_deep_or_huge_json_gets_a_parse_error_not_silence(tmp_path: Path) -> None:
+    async def scenario() -> None:
+        path = _socket_path(tmp_path)
+        source = MemorySource()
+        async with _server(path, source):
+            raw = await asyncio.to_thread(_Raw, path)
+            try:
+                deep = (
+                    b'{"jsonrpc":"2.0","id":1,"method":"system.hello","params":'
+                    + b"[" * 10_000 + b"0" + b"]" * 10_000 + b"}\n"
+                )
+                await asyncio.to_thread(raw.send, deep)
+                message = await asyncio.to_thread(raw.read_message)
+                assert message["id"] is None
+                assert message["error"]["code"] == -32700
+                assert message["error"]["data"] == {"kind": "PARSE"}
+
+                huge = (
+                    b'{"jsonrpc":"2.0","id":2,"method":"system.hello","params":{"client":"x",'
+                    b'"version":"1","notify":false,"n":' + b"9" * 5000 + b"}}\n"
+                )
+                await asyncio.to_thread(raw.send, huge)
+                message = await asyncio.to_thread(raw.read_message)
+                assert message["id"] is None
+                assert message["error"]["code"] == -32700
+                assert message["error"]["data"] == {"kind": "PARSE"}
+
+                await asyncio.to_thread(
+                    raw.send,
+                    {
+                        "jsonrpc": "2.0", "id": 3, "method": "system.hello",
+                        "params": {"client": "x", "version": "1", "notify": False},
+                    },
+                )
+                assert (await asyncio.to_thread(raw.read_message))["id"] == 3
+            finally:
+                await asyncio.to_thread(raw.close)
+
+    asyncio.run(scenario())
+
+
+def test_invalid_unicode_params_and_stored_events_always_get_an_answer(tmp_path: Path) -> None:
+    async def scenario() -> None:
+        path = _socket_path(tmp_path)
+        source = MemorySource()
+        source.add(kind="text", data={"text": "\ud800"})
+        async with _server(path, source):
+            raw = await asyncio.to_thread(_Raw, path)
+            try:
+                await asyncio.to_thread(
+                    raw.send,
+                    {
+                        "jsonrpc": "2.0", "id": 1, "method": "system.hello",
+                        "params": {"client": "x", "version": "1", "notify": False},
+                    },
+                )
+                assert (await asyncio.to_thread(raw.read_message))["id"] == 1
+
+                create = (
+                    b'{"jsonrpc":"2.0","id":2,"method":"ticket.create","params":'
+                    b'{"project_id":"demo","template":"free","title":"x",'
+                    b'"fields":{"description":"\\ud800"},"priority":"normal",'
+                    b'"assumptions":[],"answers":[],"start":false}}\n'
+                )
+                await asyncio.to_thread(raw.send, create)
+                message = await asyncio.to_thread(raw.read_message)
+                assert message["id"] == 2
+                error = message["error"]
+                assert error["code"] == -32602 and error["data"]["kind"] == "INVALID_PARAMS"
+                assert any(
+                    issue["code"] == "invalid_unicode" and issue["path"] == "fields.description"
+                    for issue in error["data"]["issues"]
+                )
+
+                await asyncio.to_thread(
+                    raw.send,
+                    {"jsonrpc": "2.0", "id": 3, "method": "event.list", "params": {"limit": 10}},
+                )
+                listed = await asyncio.to_thread(raw.read_message)
+                assert listed["id"] == 3
+                assert listed["result"]["events"][0]["data"]["text"] == "\\ud800"
+
+                await asyncio.to_thread(
+                    raw.send,
+                    {
+                        "jsonrpc": "2.0", "id": 4, "method": "event.list",
+                        "params": {"before": 2**63, "limit": 10},
+                    },
+                )
+                bad_before = await asyncio.to_thread(raw.read_message)
+                assert bad_before["id"] == 4
+                assert bad_before["error"]["code"] == -32602
+                assert bad_before["error"]["data"]["kind"] == "INVALID_PARAMS"
+
+                await asyncio.to_thread(
+                    raw.send,
+                    {"jsonrpc": "2.0", "id": 5, "method": "event.subscribe", "params": {"cursor": 0}},
+                )
+                seen_batch = False
+                subscribed = False
+                while not (seen_batch and subscribed):
+                    message = await asyncio.to_thread(raw.read_message)
+                    if message.get("id") == 5:
+                        assert "result" in message
+                        subscribed = True
+                    elif message.get("method") == "event.batch":
+                        assert message["params"]["events"][0]["data"]["text"] == "\\ud800"
+                        seen_batch = True
+
+                await asyncio.to_thread(
+                    raw.send,
+                    {
+                        "jsonrpc": "2.0", "id": 6, "method": "system.hello",
+                        "params": {"client": "x", "version": "1", "notify": False},
+                    },
+                )
+                assert (await asyncio.to_thread(raw.read_message))["id"] == 6
+            finally:
+                await asyncio.to_thread(raw.close)
+
+    asyncio.run(scenario())
+
+
 def test_oversize_request_line_errors_and_closes(tmp_path: Path) -> None:
     def exchange(path: Path) -> bytes:
         raw = _Raw(path, timeout=4.0)

@@ -788,10 +788,10 @@ class RunGetResult(Run):
 class EventListParams(_Strict):
     ticket_id: Id | None = None
     project_id: Id | None = None
-    run_id: int | None = None
+    run_id: int | None = Field(default=None, ge=0, le=2**63 - 1)
     kinds: list[str] | None = None
-    before: int | None = None
-    after: int | None = None
+    before: int | None = Field(default=None, ge=0, le=2**63 - 1)
+    after: int | None = Field(default=None, ge=0, le=2**63 - 1)
     limit: int = Field(ge=1, le=500)
 
 
@@ -801,7 +801,7 @@ class EventListResult(_Strict):
 
 
 class EventSubscribeParams(_Strict):
-    cursor: int | None = None
+    cursor: int | None = Field(default=None, ge=0, le=2**63 - 1)
     ticket_id: Id | None = None
     project_id: Id | None = None
     kinds: list[str] | None = None

@@ -25,6 +25,7 @@ from . import db, retention
 from .api.schema import Event as ApiEvent
 from .api.server import EventFilter, RpcServer
 from .core import Core
+from .harness.errors import utf8_safe
 from .queue import TicketQueue
 from .scheduler import ProjectView, Scheduler
 
@@ -141,14 +142,15 @@ class QueueEventSource:
         events: list[ApiEvent] = []
         for row in rows:
             data = row.data if isinstance(row.data, dict) else {"value": row.data}
+            data = utf8_safe(data)
             try:
                 events.append(ApiEvent(
                     seq=row.seq,
-                    at=row.at,
-                    project_id=row.project_id,
-                    ticket_id=row.ticket_id,
+                    at=utf8_safe(row.at),
+                    project_id=utf8_safe(row.project_id),
+                    ticket_id=utf8_safe(row.ticket_id),
                     run_id=row.run_id,
-                    kind=row.kind,
+                    kind=utf8_safe(row.kind),
                     data=data,
                 ))
             except ValidationError:

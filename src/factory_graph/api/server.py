@@ -23,6 +23,7 @@ from typing import Any, Callable, Protocol, runtime_checkable
 from pydantic import BaseModel, ValidationError
 
 from .. import __version__
+from ..harness.errors import utf8_safe
 from .schema import (
     ERRORS,
     METHODS,
@@ -177,8 +178,37 @@ def _peer_uid(sock: Any) -> int:
 
 def _encode(payload: dict[str, Any]) -> bytes:
     return (
-        json.dumps(payload, ensure_ascii=False, separators=(",", ":")) + "\n"
+        json.dumps(
+            utf8_safe(payload), ensure_ascii=False, separators=(",", ":"),
+        ) + "\n"
     ).encode("utf-8")
+
+
+def _invalid_unicode_path(value: Any, root: str = "$") -> str | None:
+    """The path of the first string that cannot be encoded as UTF-8, if any."""
+    stack: list[tuple[str, Any]] = [(root, value)]
+    while stack:
+        path, item = stack.pop()
+        if isinstance(item, str):
+            try:
+                item.encode("utf-8")
+            except UnicodeEncodeError:
+                return path
+        elif isinstance(item, dict):
+            for key, child in item.items():
+                if isinstance(key, str):
+                    try:
+                        key.encode("utf-8")
+                    except UnicodeEncodeError:
+                        return f"{path}.<key>"
+                    child_path = f"{path}.{key}"
+                else:
+                    child_path = path
+                stack.append((child_path, child))
+        elif isinstance(item, list):
+            for index, child in enumerate(item):
+                stack.append((f"{path}[{index}]", child))
+    return None
 
 
 def _error_payload(
@@ -345,7 +375,7 @@ class RpcServer:
                 continue
             try:
                 message = json.loads(text)
-            except json.JSONDecodeError:
+            except (ValueError, RecursionError):
                 await self._send_error(conn, None, "PARSE", "invalid JSON")
                 continue
             if not isinstance(message, dict):
@@ -366,54 +396,66 @@ class RpcServer:
                 continue
             method = message.get("method")
             if message.get("jsonrpc") != "2.0" or not isinstance(method, str):
-                if has_id:
-                    await self._send_error(
-                        conn, req_id, "INVALID_REQUEST", "invalid request"
-                    )
-                else:
-                    await self._send_error(
-                        conn, None, "INVALID_REQUEST", "invalid request"
-                    )
+                await self._send_error(
+                    conn, req_id, "INVALID_REQUEST", "invalid request"
+                )
                 continue
             params = message.get("params", {})
             if params is None:
                 params = {}
             if not isinstance(params, dict):
-                if has_id:
-                    issue = Issue(
-                        path="$",
-                        code="type_error",
-                        message="params must be an object",
-                        severity="error",
-                    ).model_dump(mode="json", exclude_none=True)
-                    await self._send_error(
-                        conn, req_id, "INVALID_PARAMS", "invalid params",
-                        {"issues": [issue]},
-                    )
+                issue = Issue(
+                    path="$",
+                    code="type_error",
+                    message="params must be an object",
+                    severity="error",
+                ).model_dump(mode="json", exclude_none=True)
+                await self._send_error(
+                    conn, req_id, "INVALID_PARAMS", "invalid params",
+                    {"issues": [issue]},
+                )
+                continue
+            bad_path = _invalid_unicode_path(params)
+            if bad_path is not None:
+                issue = Issue(
+                    path=bad_path.removeprefix("$."), code="invalid_unicode",
+                    message="text is not valid Unicode", severity="error",
+                ).model_dump(mode="json", exclude_none=True)
+                await self._send_error(
+                    conn, req_id, "INVALID_PARAMS", "invalid params",
+                    {"issues": [issue]},
+                )
                 continue
             if not conn.hello_done and method != "system.hello":
-                if has_id:
-                    await self._send_error(
-                        conn, req_id, "HELLO_REQUIRED",
-                        "system.hello must be called first",
-                    )
+                await self._send_error(
+                    conn, req_id, "HELLO_REQUIRED",
+                    "system.hello must be called first",
+                )
                 continue
             if method not in METHODS:
-                if has_id:
-                    await self._send_error(
-                        conn, req_id, "UNKNOWN_METHOD",
-                        f"unknown method: {method}",
-                    )
+                await self._send_error(
+                    conn, req_id, "UNKNOWN_METHOD",
+                    f"unknown method: {method}",
+                )
                 continue
             spec = METHODS[method]
             try:
                 validated = spec.params.model_validate(params)
             except ValidationError as exc:
-                if has_id:
-                    await self._send_error(
-                        conn, req_id, "INVALID_PARAMS", "invalid params",
-                        {"issues": _validation_issues(exc)},
-                    )
+                await self._send_error(
+                    conn, req_id, "INVALID_PARAMS", "invalid params",
+                    {"issues": _validation_issues(exc)},
+                )
+                continue
+            except RecursionError:
+                issue = Issue(
+                    path="$", code="recursion", message="params are nested too deeply",
+                    severity="error",
+                ).model_dump(mode="json", exclude_none=True)
+                await self._send_error(
+                    conn, req_id, "INVALID_PARAMS", "invalid params",
+                    {"issues": [issue]},
+                )
                 continue
             if method == "system.hello" and not conn.hello_done:
                 conn.hello_done = True
@@ -574,7 +616,20 @@ class RpcServer:
         await self._send(conn, payload)
 
     async def _send(self, conn: Connection, payload: dict[str, Any]) -> bool:
-        data = _encode(payload)
+        try:
+            data = _encode(payload)
+        except Exception as exc:
+            log_id = secrets.token_hex(8)
+            logger.error(
+                "could not encode response log_id=%s (%s)",
+                log_id, type(exc).__name__,
+            )
+            data = _encode(
+                _error_payload(
+                    "INTERNAL", "internal error", {"log_id": log_id},
+                    payload.get("id"),
+                )
+            )
         if len(data) > MAX_RESPONSE_LINE:
             log_id = secrets.token_hex(8)
             logger.error("response too large log_id=%s", log_id)
@@ -669,9 +724,9 @@ class RpcServer:
                         item if isinstance(item, Event)
                         else Event.model_validate(item)
                     )
-                    data = model.model_dump(
+                    data = utf8_safe(model.model_dump(
                         mode="json", by_alias=True, exclude_none=True
-                    )
+                    ))
                     dicts.append(data)
                 prefix_str = (
                     '{"jsonrpc":"2.0","method":"event.batch","params":'
