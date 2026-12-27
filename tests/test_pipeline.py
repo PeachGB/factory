@@ -243,6 +243,50 @@ def test_v2_entry_and_terminal_shape(builtin_agents) -> None:
     _assert_only_rule(raw, builtin_agents, "V2")
 
 
+@pytest.mark.parametrize("kind", ["research", "merge"])
+def test_v2_lead_is_refused_outside_work_pipelines(builtin_agents, kind: str) -> None:
+    raw = _raw("research" if kind == "research" else "devops")
+    if kind == "research":
+        _edge(raw, "investigate", "ok")["to"] = "think"
+        following = "report"
+    else:
+        _edge(raw, "checks", "pass")["to"] = "think"
+        following = "verify"
+    raw["nodes"].append(
+        {"id": "think", "type": "agent", "agent": "lead", "optional": False}
+    )
+    raw["edges"].append({"from": "think", "on": "ok", "to": following})
+    issues = pipeline.validate(_doc(raw), builtin_agents)
+    assert _error_codes(issues) == {"V2"}
+    lead_issues = [issue for issue in _errors(issues) if issue.node_id == "think"]
+    assert len(lead_issues) == 1 and "lead" in lead_issues[0].message
+    with pytest.raises(pipeline.InvalidPipeline) as caught:
+        pipeline.compile(_doc(raw), builtin_agents)
+    assert {issue.code for issue in caught.value.issues} == {"V2"}
+
+
+def test_v2_research_cannot_end_without_a_required_agent(builtin_agents) -> None:
+    raw = {
+        "schema": 1,
+        "id": "research-without-agent",
+        "name": "Research",
+        "kind": "research",
+        "fixer": None,
+        "limits": {"build_rounds": 1, "conflict_rounds": 0},
+        "layout": {},
+        "nodes": [
+            {"id": "q", "type": "question", "text": "Which?"},
+            {"id": "report", "type": "report"},
+        ],
+        "edges": [{"from": "q", "on": "answered", "to": "report"}],
+    }
+    _assert_only_rule(raw, builtin_agents, "V2")
+
+    optional = _raw("research")
+    _node(optional, "investigate")["optional"] = True
+    _assert_only_rule(optional, builtin_agents, "V2")
+
+
 def test_v3_missing_outcome_edge(builtin_agents) -> None:
     raw = _raw("classic")
     raw["edges"].remove(_edge(raw, "review", "reject"))

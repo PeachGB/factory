@@ -5,7 +5,9 @@ import json
 import multiprocessing as mp
 import os
 import signal
+import sqlite3
 import stat
+import subprocess
 import sys
 import time
 import types
@@ -15,7 +17,7 @@ from typing import Any
 
 import pytest
 
-from factory_graph import graph
+from factory_graph import graph, runlog
 from factory_graph.app import App, AppError
 from factory_graph.config import load
 from factory_graph.contracts import (
@@ -30,8 +32,10 @@ from factory_graph.contracts import (
     RoleResult,
     Status,
     Usage,
+    WorkspaceError,
 )
 from factory_graph.fake_workspace import FakeWorkspace
+from factory_graph.gitflow import GitWorkspace
 from factory_graph.graph import initial_state, thread_config
 from factory_graph.harness.fake import FakeHarness
 from factory_graph.harness.fallback import FallbackHarness
@@ -196,6 +200,137 @@ def test_no_false_done_when_is_integrated_is_false(tmp_path: Path) -> None:
     assert after.state == "failed"
     assert after.state != "done"
     assert after.error is not None
+
+
+def test_sigterm_inside_the_recorder_transaction_leaves_the_ticket_claimable(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr("factory_graph.queue._LOCK_TIMEOUT_MS", 1000)
+    monkeypatch.setattr("factory_graph.db._LOCK_TIMEOUT_MS", 1000)
+    config = _config(tmp_path)
+    state = tmp_path / "state"
+    workspace = FakeWorkspace()
+    worker, queue, _fake = _worker(
+        config,
+        state,
+        {("lead", 0): _plan_result, ("build", 0): _touch_build(workspace)},
+        workspace,
+    )
+    ticket = queue.add("sigterm", repo=str(tmp_path / "repo"))
+    real = runlog.Recorder._insert_run_event
+    hits: list[str] = []
+
+    def hit(self: Any, kind: str, *args: Any) -> None:
+        real(self, kind, *args)
+        if not hits and kind == "run_started":
+            hits.append(kind)
+            os.kill(os.getpid(), signal.SIGTERM)
+
+    monkeypatch.setattr(runlog.Recorder, "_insert_run_event", hit)
+    assert worker.run("once") == 1
+    assert hits == ["run_started"]
+    after = queue.get(ticket.id)
+    assert after is not None
+    assert after.state == "queued"
+    assert after.error is None
+    with queue.claim(ticket.id) as claim:
+        assert claim.ticket.id == ticket.id
+        claim.cancelled()
+
+
+def test_change_saved_between_spin_off_and_done_becomes_a_ticket(tmp_path: Path) -> None:
+    config = _config(tmp_path)
+    state = tmp_path / "state"
+    workspace = FakeWorkspace()
+    worker, queue, _fake = _worker(
+        config, state, {("build", 0): _touch_build(workspace)}, workspace,
+    )
+    ticket = queue.add("late wish", repo=str(tmp_path / "repo"))
+    original = worker.app.redact_obj
+    saved: list[str] = []
+
+    def redact_and_save(value: Any) -> Any:
+        if not saved:
+            saved.append("late wish")
+            queue.add_change(ticket.id, "late wish")
+        return original(value)
+
+    worker.app.redact_obj = redact_and_save  # type: ignore[method-assign]
+    assert worker.run("once") == 0
+    after = queue.get(ticket.id)
+    assert after is not None
+    assert after.state == "done"
+    assert queue.pending_changes(ticket.id) == []
+    changes = queue.changes(ticket.id)
+    assert len(changes) == 1
+    assert changes[0].state == "moved" and changes[0].effect == "new_ticket"
+    child = queue.get(changes[0].new_ticket_id)
+    assert child is not None and child.state == "queued"
+    assert child.title == "late wish"
+
+
+def test_worker_refuses_research_done_without_a_report(tmp_path: Path) -> None:
+    config = _config(tmp_path)
+    state = tmp_path / "state"
+    workspace = FakeWorkspace()
+    queue = _queue(config, state)
+    worker = Worker(
+        config, state, harness=FakeHarness(), workspace=workspace, queue=queue,
+    )
+    worker._active_ws = None
+    ticket = queue.add("no report", repo=str(tmp_path), kind="research", template="research")
+    with queue.claim(ticket.id) as claim:
+        worker._record_finished(
+            claim, None, {"reported_tree": "abc", "result": {"status": "reported"}},
+        )
+    after = queue.get(ticket.id)
+    assert after is not None
+    assert after.state == "failed"
+    assert after.error is not None
+    assert "research without a report" in after.error
+
+
+def test_worker_refuses_research_whose_worktree_changed_after_the_report(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from test_engine import compiled
+
+    class ReportHarness:
+        def capabilities(self) -> Capabilities:
+            return Capabilities(
+                enforces_access=True, sandboxed=True, resume=True, usage=True,
+                max_access=Access.WRITE,
+            )
+
+        def run(self, request: RoleRequest) -> RoleResult:
+            return _report_result(request)
+
+    config = _config(tmp_path)
+    state = tmp_path / "state"
+    workspace = FakeWorkspace()
+    queue = _queue(config, state)
+    ticket = queue.add(
+        "changed research", repo=str(tmp_path), kind="research", template="research",
+    )
+    harness = ReportHarness()
+    worker = Worker(config, state, harness=harness, workspace=workspace, queue=queue)
+    worker.pipeline = compiled("research")
+    worker.app.role_harnesses["investigate"] = harness
+    worker.app.primary_models["investigate"] = worker.app.primary_models["architect"]
+    worker.app._prompts["investigate"] = "p"
+    config.roles["investigate"] = config.roles["architect"]
+
+    def touch_after_finish(node: str) -> None:
+        if node == "finish":
+            workspace.touch()
+
+    monkeypatch.setattr(graph, "_after_side_effects", touch_after_finish)
+    assert worker.run("once") == 0
+    after = queue.get(ticket.id)
+    assert after is not None
+    assert after.state == "failed"
+    assert after.error is not None
+    assert "research without a report or with a changed worktree" in after.error
 
 
 def test_question_needs_you_then_answer_resumes_with_guidance(tmp_path: Path) -> None:
@@ -1597,6 +1732,11 @@ def test_worker_secures_workspace_before_stopping_outcomes(
     after_error = error_queue.get(error_ticket.id)
     assert after_error is not None
     assert after_error.state == "needs_you"
+    assert after_error.question is not None
+    warning = after_error.question["context"]["warning"]
+    assert "The worktree may not be safe for git:" in warning
+    assert "secure failed" in warning
+    assert warning.endswith("Do not run git there.")
     error_kinds = [event.kind for event in error_queue.events(error_ticket.id)]
     assert "secure_error" in error_kinds
     assert error_kinds.index("secure_error") < error_kinds.index("needs_you")
@@ -1728,3 +1868,304 @@ def test_provider_question_preserves_completed_lead_runs(tmp_path: Path) -> None
     assert isinstance(runs, list) and runs
     assert runs[0]["role"] == "lead"
     assert runs[0]["model"]
+
+
+class _PrepareFailingWorkspace(FakeWorkspace):
+    def __init__(self, fail_secure: bool = False) -> None:
+        super().__init__()
+        self.fail_secure = fail_secure
+        self.calls: list[str] = []
+
+    def prepare(self, ticket_id, title, repo):
+        raise WorkspaceError("prepare refused: filter= attributes")
+
+    def secure_ticket(self, ticket_id: str) -> tuple[str, ...]:
+        self.calls.append(ticket_id)
+        if self.fail_secure:
+            raise RuntimeError("disk full")
+        return ("nested/.git",)
+
+
+def test_worker_secures_from_record_when_prepare_fails(tmp_path: Path) -> None:
+    config = _config(tmp_path)
+    workspace = _PrepareFailingWorkspace()
+    worker, queue, _fake = _worker(config, tmp_path / "state", {}, workspace)
+    ticket = queue.add("prepare fails", repo=str(tmp_path / "repo"))
+    assert worker.run("once") == 0
+    after = queue.get(ticket.id)
+    assert after is not None and after.state == "failed"
+    assert after.error is not None and "prepare refused" in after.error
+    assert workspace.calls == [ticket.id]
+    kinds = [event.kind for event in queue.events(ticket.id)]
+    assert "secured" in kinds and kinds.index("secured") < kinds.index("failed")
+
+    failing = _PrepareFailingWorkspace(fail_secure=True)
+    worker2, queue2, _fake2 = _worker(
+        config, tmp_path / "state2", {}, failing,
+    )
+    ticket2 = queue2.add("prepare fails and secure fails", repo=str(tmp_path / "repo"))
+    assert worker2.run("once") == 0
+    after2 = queue2.get(ticket2.id)
+    assert after2 is not None and after2.state == "failed"
+    assert after2.error is not None
+    assert "prepare refused" in after2.error
+    assert "The worktree may not be safe for git:" in after2.error
+    assert "disk full" in after2.error
+    assert "Do not run git there." in after2.error
+    assert failing.calls == [ticket2.id]
+    assert "secure_error" in [event.kind for event in queue2.events(ticket2.id)]
+
+
+class _CrashSecureWorkspace(FakeWorkspace):
+    def __init__(self, fail_secure: bool = False) -> None:
+        super().__init__()
+        self.fail_secure = fail_secure
+        self.calls: list[str] = []
+
+    def secure_ticket(self, ticket_id: str) -> tuple[str, ...]:
+        self.calls.append(ticket_id)
+        if self.fail_secure:
+            raise RuntimeError("cannot move nested .git")
+        return ("nested/.git",)
+
+
+def _mark_ticket_running(state: Path, ticket_id: str) -> None:
+    with sqlite3.connect(state / "queue.db") as conn:
+        conn.execute(
+            "UPDATE tickets SET state = 'running', crashes = 0 WHERE id = ?",
+            (ticket_id,),
+        )
+
+
+def test_worker_secures_ticket_that_reached_the_crash_limit(tmp_path: Path) -> None:
+    config = _config(tmp_path, "\n[limits]\ncrash_claims = 1\n")
+    state = tmp_path / "state"
+    queue = _queue(config, state)
+    ticket = queue.add("crashed", repo=str(tmp_path / "repo"))
+    _mark_ticket_running(state, ticket.id)
+    workspace = _CrashSecureWorkspace()
+    worker = Worker(
+        config, state, harness=FakeHarness(script={}),
+        workspace=workspace, queue=queue,
+    )
+    assert worker.run("once") == 0
+    failed = queue.get(ticket.id)
+    assert failed is not None and failed.state == "failed"
+    assert failed.error == "worker crash limit exceeded"
+    assert workspace.calls == [ticket.id]
+    assert "secured" in [event.kind for event in queue.events(ticket.id)]
+
+    state2 = tmp_path / "state2"
+    queue2 = _queue(config, state2)
+    ticket2 = queue2.add("crashed and secure fails", repo=str(tmp_path / "repo"))
+    _mark_ticket_running(state2, ticket2.id)
+    workspace2 = _CrashSecureWorkspace(fail_secure=True)
+    worker2 = Worker(
+        config, state2, harness=FakeHarness(script={}),
+        workspace=workspace2, queue=queue2,
+    )
+    assert worker2.run("once") == 0
+    failed2 = queue2.get(ticket2.id)
+    assert failed2 is not None and failed2.state == "failed"
+    assert failed2.error is not None
+    assert "worker crash limit exceeded" in failed2.error
+    assert "The worktree may not be safe for git:" in failed2.error
+    assert "cannot move nested .git" in failed2.error
+    assert "Do not run git there." in failed2.error
+    assert workspace2.calls == [ticket2.id]
+
+
+class _CleanupExportsWorkspace(FakeWorkspace):
+    def __init__(self) -> None:
+        super().__init__()
+        self.cleaned = 0
+
+    def cleanup_exports(self) -> tuple[str, ...]:
+        self.cleaned += 1
+        return ("stale export could not be removed",)
+
+
+def test_worker_cleans_export_leftovers_at_start(
+    tmp_path: Path, capsys,
+) -> None:
+    config = _config(tmp_path)
+    workspace = _CleanupExportsWorkspace()
+    worker, _queue_unused, _fake = _worker(config, tmp_path / "state", {}, workspace)
+    assert worker.run("once") == 0
+    assert workspace.cleaned == 1
+    captured = capsys.readouterr().out
+    assert "leftover export cleanup failed" in captured
+    assert "stale export could not be removed" in captured
+
+
+def _make_git_repo(path: Path) -> Path:
+    path.mkdir(parents=True, exist_ok=True)
+    env = {
+        **os.environ,
+        "GIT_CONFIG_NOSYSTEM": "1",
+        "GIT_CONFIG_GLOBAL": "/dev/null",
+        "GIT_AUTHOR_NAME": "Test",
+        "GIT_AUTHOR_EMAIL": "test@example.test",
+        "GIT_COMMITTER_NAME": "Test",
+        "GIT_COMMITTER_EMAIL": "test@example.test",
+    }
+
+    def git(*args: str) -> None:
+        subprocess.run(["git", *args], cwd=path, env=env, check=True, capture_output=True)
+
+    git("init", "-q", "-b", "main")
+    (path / "a.txt").write_text("base\n")
+    git("add", "-A")
+    git("commit", "-qm", "init")
+    git("branch", "dev")
+    return path
+
+
+def _signal_in_secure_crashed_target(config_path: str, state_dir: str, sig: int) -> None:
+    real = GitWorkspace.secure_ticket
+
+    def secure(self, ticket_id: str) -> tuple[str, ...]:
+        os.kill(os.getpid(), sig)
+        return real(self, ticket_id)
+
+    GitWorkspace.secure_ticket = secure
+    config = load(config_path, os.environ)
+    Worker(
+        config, Path(state_dir), harness=FakeHarness(script={}),
+        workspace=GitWorkspace(state_dir, "dev"),
+    ).run("once")
+
+
+@pytest.mark.parametrize("sig", [signal.SIGTERM, signal.SIGKILL])
+def test_crashed_ticket_securing_survives_worker_stop(
+    tmp_path: Path, sig: int,
+) -> None:
+    config_path = tmp_path / "config.toml"
+    config_path.write_text(
+        '[sandbox]\nmode = "off"\n\n[limits]\ncrash_claims = 1\n',
+        encoding="utf-8",
+    )
+    config = load(config_path, _env(tmp_path))
+    state = tmp_path / "state"
+    repo = _make_git_repo(tmp_path / "repo")
+    queue = _queue(config, state)
+    crashed = queue.add("crashed", repo=str(repo))
+    innocent = queue.add("innocent", repo=str(repo))
+    gw = GitWorkspace(state, "dev")
+    info = gw.prepare(crashed.id, "x", repo)
+    nested = info.path / "s" / ".git"
+    nested.mkdir(parents=True)
+    _mark_ticket_running(state, crashed.id)
+    ctx = mp.get_context("spawn")
+    process = ctx.Process(
+        target=_signal_in_secure_crashed_target,
+        args=(str(config_path), str(state), sig),
+    )
+    process.start()
+    process.join(30)
+    if process.is_alive():
+        process.kill()
+        process.join(5)
+    assert process.exitcode is not None
+    after_stop = queue.get(innocent.id)
+    assert after_stop is not None
+    assert after_stop.state == "queued"
+    assert after_stop.crashes == 0
+
+    for _ in range(2):
+        worker = Worker(
+            config, state, harness=FakeHarness(script={}),
+            workspace=GitWorkspace(state, "dev"), queue=queue,
+        )
+        worker.run("once")
+    failed = queue.get(crashed.id)
+    assert failed is not None and failed.state == "failed"
+    assert "secured" in [event.kind for event in queue.events(crashed.id)]
+    assert not nested.exists()
+    other = queue.get(innocent.id)
+    assert other is not None
+    assert "worker crash limit exceeded" not in (other.error or "")
+
+
+def test_worker_warns_when_root_git_is_not_a_regular_file(tmp_path: Path) -> None:
+    config = _config(tmp_path)
+    state = tmp_path / "state"
+    repo = _make_git_repo(tmp_path / "repo")
+    queue = _queue(config, state)
+    ticket = queue.add("root git", repo=str(repo))
+    gw = GitWorkspace(state, "dev")
+    info = gw.prepare(ticket.id, "x", repo)
+    nested = info.path / "s" / ".git"
+    nested.mkdir(parents=True)
+    (info.path / ".git").unlink()
+    (info.path / ".git").mkdir()
+    worker = Worker(
+        config, state, harness=FakeHarness(script={}),
+        workspace=GitWorkspace(state, "dev"), queue=queue,
+    )
+    assert worker.run("once") == 0
+    failed = queue.get(ticket.id)
+    assert failed is not None and failed.state == "failed"
+    assert failed.error is not None
+    assert "not a regular file" in failed.error
+    assert "The worktree may not be safe for git:" in failed.error
+    assert "Do not run git there." in failed.error
+    assert not nested.exists()
+
+
+def test_worker_records_event_for_paths_left_out_of_aborted_merge(
+    tmp_path: Path,
+) -> None:
+    class MergeWorkspace(FakeWorkspace):
+        def abort_merge(self, ws):
+            return ("git~1",)
+
+    config = _config(tmp_path)
+    state = tmp_path / "state"
+    workspace = MergeWorkspace()
+    worker, queue, _fake = _worker(
+        config, state, {("build", 0): _touch_build(workspace)}, workspace,
+    )
+    ticket = queue.add("left out on abort", repo=str(tmp_path / "repo"))
+    deps = worker.app.graph_deps(ticket)
+    with worker._checkpointer() as saver:
+        compiled = graph.build_graph(deps, saver)
+        dead_state = graph.initial_state(
+            ticket.id, 0, ticket.title, ticket.details, ticket.repo or "", [],
+        )
+        compiled.update_state(
+            graph.thread_config(ticket.id, 0), dead_state, as_node="finish",
+        )
+    assert worker.run("once") == 0
+    queue.retry(ticket.id)
+    assert worker.run("once") == 0
+    events = queue.events(ticket.id)
+    left_out = [event for event in events if event.kind == "abort_left_out"]
+    assert len(left_out) == 1
+    assert left_out[0].data == {"paths": ["git~1"]}
+
+
+def test_worker_does_not_spin_when_clearing_crashed_marker_fails(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    config = _config(tmp_path, "\n[limits]\ncrash_claims = 1\n")
+    state = tmp_path / "state"
+    queue = _queue(config, state)
+    ticket = queue.add("clear fails", repo=str(tmp_path / "repo"))
+    _mark_ticket_running(state, ticket.id)
+    assert queue.claim(stop_on_crash=True) is None
+    failed = queue.get(ticket.id)
+    assert failed is not None and failed.state == "failed"
+    workspace = _CrashSecureWorkspace()
+    worker = Worker(
+        config, state, harness=FakeHarness(script={}),
+        workspace=workspace, queue=queue,
+    )
+
+    def fail_clear(ticket_id):
+        raise sqlite3.OperationalError("disk I/O error")
+
+    monkeypatch.setattr(queue, "clear_crashed", fail_clear)
+    assert worker._run_one() is False
+    assert queue.take_crashed() == [ticket.id]
+    assert workspace.calls

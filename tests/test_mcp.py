@@ -9,6 +9,7 @@ from pathlib import Path
 
 import pytest
 
+from factory_graph import proc
 from factory_graph.contracts import (
     Access,
     CommandResult,
@@ -451,7 +452,7 @@ def _send_line(sock, message: dict) -> None:
     sock.sendall(json.dumps(message, separators=(",", ":")).encode("utf-8") + b"\n")
 
 
-def test_serve_socket_jsonrpc_sequential_connections_and_clean_close(tmp_path):
+def test_serve_socket_one_connection_then_listener_closed_and_clean_close(tmp_path):
     server, box, worktree, *_ = _server(tmp_path)
     run_dir = tmp_path / "private"
     run_dir.mkdir(mode=0o700)
@@ -485,18 +486,14 @@ def test_serve_socket_jsonrpc_sequential_connections_and_clean_close(tmp_path):
                 pass
         finally:
             first.close()
-
-        second = _connect(socket_path)
-        try:
-            _send_line(second, {"jsonrpc": "2.0", "id": 9, "method": "ping"})
-            assert _recv_line(second) == {"jsonrpc": "2.0", "id": 9, "result": {}}
-        finally:
-            second.close()
+        thread.join(5)
+        assert not thread.is_alive()
+        assert not socket_path.exists()
+        with pytest.raises(OSError):
+            _connect(socket_path)
     finally:
         thread.close()
         box.close()
-    assert not thread.is_alive()
-    assert not socket_path.exists()
 
 
 def test_serve_rejects_wrong_peer_uid(tmp_path, monkeypatch):
@@ -534,12 +531,9 @@ def test_serve_refuses_oversized_message_without_crashing(tmp_path, monkeypatch)
                 pass
         finally:
             conn.close()
-        again = _connect(socket_path)
-        try:
-            _send_line(again, {"jsonrpc": "2.0", "id": 1, "method": "ping"})
-            assert _recv_line(again)["id"] == 1
-        finally:
-            again.close()
+        thread.join(5)
+        assert not thread.is_alive()
+        assert not socket_path.exists()
     finally:
         thread.close()
         box.close()
@@ -604,3 +598,102 @@ def test_relay_exits_when_server_closes_socket(tmp_path):
             relay.kill()
             relay.wait()
         box.close()
+
+
+def test_handle_returns_error_on_recursion_and_keeps_working(tmp_path):
+    server, box, *_ = _server(tmp_path)
+    try:
+        class Evil(dict):
+            def get(self, key, default=None):
+                if key == "method":
+                    raise RecursionError("boom")
+                return super().get(key, default)
+
+        response = server.handle(Evil({"jsonrpc": "2.0", "id": 1}))
+        assert response["error"]["code"] in (-32600, -32603)
+        assert server.handle({
+            "jsonrpc": "2.0", "id": 2, "method": "ping",
+        }) == {"jsonrpc": "2.0", "id": 2, "result": {}}
+    finally:
+        box.close()
+
+
+def test_serve_encodes_non_utf8_tool_result_and_survives(tmp_path):
+    class Box:
+        def specs(self, access, output):
+            return [ToolSpec("read_file", "d", {"type": "object"})]
+
+        def call(self, name, arguments):
+            return ToolOutcome(text="bad \udcff name")
+
+    server = McpServer(Box(), Access.READ, Output.REPORT)
+    socket_path = tmp_path / "s"
+    thread = server.serve(socket_path)
+    try:
+        conn = _connect(socket_path)
+        try:
+            _send_line(conn, {
+                "jsonrpc": "2.0", "id": 1, "method": "tools/call",
+                "params": {"name": "read_file", "arguments": {"path": "a"}},
+            })
+            response = _recv_line(conn)
+            assert response["result"]["isError"] is False
+            assert "bad " in response["result"]["content"][0]["text"]
+            assert "\\udcff" in response["result"]["content"][0]["text"]
+        finally:
+            conn.close()
+        thread.join(5)
+        assert not thread.is_alive()
+    finally:
+        thread.close()
+
+
+def test_serve_records_lost_when_connection_drops(tmp_path):
+    server, box, *_ = _server(tmp_path)
+    socket_path = tmp_path / "s"
+    thread = server.serve(socket_path)
+    try:
+        conn = _connect(socket_path)
+        conn.sendall(b"not json\n")
+        try:
+            assert conn.recv(1) == b""
+        except ConnectionResetError:
+            pass
+        conn.close()
+        thread.join(5)
+        assert server.lost_at is not None
+        assert server.lost_reason
+    finally:
+        thread.close()
+        box.close()
+
+
+def test_close_ends_the_command_that_is_running(tmp_path):
+    started = threading.Event()
+
+    class Commands(FakeChecks):
+        def run(self, command, cwd, access, timeout_s):
+            started.set()
+            result = proc.run(["sh", "-c", "sleep 15; touch late"], env=dict(os.environ), cwd=cwd, timeout_s=20)
+            return CommandResult(exit_code=result.exit_code, output="", timed_out=False, error=None)
+
+    deps = HarnessDeps(
+        state_dir=tmp_path, secret=lambda name: None, redact=lambda text: text, diff=FakeDiff(), checks=Commands(),
+    )
+    cwd = tmp_path / "wt"
+    cwd.mkdir()
+    toolbox = create_toolbox(_request(cwd, access=Access.WRITE), deps)
+    serving = McpServer(toolbox, Access.WRITE, Output.REPORT).serve(tmp_path / "s")
+    client = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+    client.connect(str(tmp_path / "s"))
+    call = {"jsonrpc": "2.0", "id": 1, "method": "tools/call",
+            "params": {"name": "run_command", "arguments": {"command": "x"}}}
+    client.sendall(json.dumps(call).encode() + b"\n")
+    assert started.wait(5)
+    time.sleep(0.2)
+    start = time.monotonic()
+    serving.close()
+    assert time.monotonic() - start < 3 and not serving.is_alive()
+    assert not (cwd / "late").exists()
+    client.close()
+    toolbox.close()

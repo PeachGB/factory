@@ -325,6 +325,12 @@ class FakeWorkspace:
     def secure(self, ws: WorkspaceInfo) -> tuple[str, ...]:
         return self._secure_ticket(self._ticket(ws))
 
+    def secure_ticket(self, ticket_id: str) -> tuple[str, ...]:
+        ticket = self._by_id.get(ticket_id)
+        if ticket is None:
+            return ()
+        return self._secure_ticket(ticket)
+
     @staticmethod
     def _filter_attribute_path(ticket: _Ticket) -> str | None:
         for path in sorted(ticket.changes):
@@ -408,10 +414,10 @@ class FakeWorkspace:
         ticket.unresolved = False
         return sha
 
-    def abort_merge(self, ws: WorkspaceInfo) -> None:
+    def abort_merge(self, ws: WorkspaceInfo) -> tuple[str, ...] | None:
         ticket = self._ticket(ws)
         if not ticket.pending_merge:
-            return
+            return None
         self._secure_ticket(ticket)
         self._discard_uncommitted(ticket)
         ticket.pending_merge = False
@@ -419,6 +425,7 @@ class FakeWorkspace:
         ticket.tree = ticket.head_tree
         ticket.known_trees.add(ticket.tree)
         ticket.changes = set(ticket.head_changes)
+        return None
 
     def _apply_merge_script(self, ticket: _Ticket, item: Any) -> MergeResult:
         if isinstance(item, MergeResult):

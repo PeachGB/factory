@@ -146,6 +146,31 @@ class _TrackingWorkspace:
                 return value(*args, **kwargs)
         return locked
 
+    def abort_merge(self, ws: WorkspaceInfo):
+        abort = getattr(self.inner, "abort_merge", None)
+        if callable(abort):
+            with self._lock:
+                return abort(ws)
+        return None
+
+    def secure_ticket(self, ticket_id: str) -> tuple[str, ...]:
+        secure = getattr(self.inner, "secure_ticket", None)
+        if callable(secure):
+            with self._lock:
+                return tuple(secure(ticket_id) or ())
+        return ()
+
+    def cleanup_exports(self) -> tuple[str, ...]:
+        cleanup = getattr(self.inner, "cleanup_exports", None)
+        if callable(cleanup):
+            with self._lock:
+                return tuple(cleanup() or ())
+        return ()
+
+    def merge_integration(self, ws: WorkspaceInfo):
+        with self._lock:
+            return self.inner.merge_integration(ws)
+
 
 class _QueueChanges:
     """The `changes` rows of a ticket, as the engine sees them."""

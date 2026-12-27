@@ -282,12 +282,14 @@ class Recorder:
                     (run_id, model, calls, input_tokens, output_tokens, cache_read_tokens),
                 )
             self._conn.execute("COMMIT")
-        except Exception:
+        except BaseException as exc:
             try:
                 if self._conn.in_transaction:
                     self._conn.execute("ROLLBACK")
             except Exception:
                 pass
+            if not isinstance(exc, Exception):
+                raise
             self._log_error("flush")
 
     def flush(self) -> None:
@@ -413,12 +415,14 @@ class Recorder:
                 self._insert_run_event("run_started", run_id, ticket_id)
                 self._conn.execute("COMMIT")
                 return run_id
-            except Exception:
+            except BaseException as exc:
                 try:
                     if self._conn.in_transaction:
                         self._conn.execute("ROLLBACK")
                 except Exception:
                     pass
+                if not isinstance(exc, Exception):
+                    raise
                 self._log_error("run_started")
                 return 0
 
@@ -502,12 +506,14 @@ class Recorder:
                 )
                 self._insert_run_event("run_finished", run_id, ticket_id)
                 self._conn.execute("COMMIT")
-            except Exception:
+            except BaseException as exc:
                 try:
                     if self._conn.in_transaction:
                         self._conn.execute("ROLLBACK")
                 except Exception:
                     pass
+                if not isinstance(exc, Exception):
+                    raise
                 self._log_error("run_finished")
 
     def progress(self, event: Progress) -> None:
@@ -572,10 +578,12 @@ class Recorder:
                     (_now(), ticket_id),
                 )
                 self._conn.execute("COMMIT")
-            except Exception:
+            except BaseException as exc:
                 try:
                     if self._conn.in_transaction:
                         self._conn.execute("ROLLBACK")
                 except Exception:
                     pass
+                if not isinstance(exc, Exception):
+                    raise
                 self._log_error("interrupt_running")

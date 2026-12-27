@@ -50,6 +50,15 @@ _ORDER_BY = """
              END,
              created_at ASC, rowid ASC
 """
+_ORDER_BY_DESC = """
+    ORDER BY CASE priority
+                 WHEN 'high' THEN 0
+                 WHEN 'normal' THEN 1
+                 WHEN 'low' THEN 2
+                 ELSE 3
+             END DESC,
+             created_at DESC, rowid DESC
+"""
 _RANK_SQL = (
     "CASE priority WHEN 'high' THEN 0 WHEN 'normal' THEN 1 "
     "WHEN 'low' THEN 2 ELSE 3 END"
@@ -384,6 +393,16 @@ class TicketQueue:
         return fd
 
     @contextmanager
+    def ticket_lock(self, ticket_id: str | Ticket) -> Iterator[bool]:
+        """Hold the ticket lock if it is free; yields False when another worker holds it."""
+        fd = self._try_lock(_ticket_id(ticket_id))
+        try:
+            yield fd is not None
+        finally:
+            if fd is not None:
+                os.close(fd)
+
+    @contextmanager
     def project_lock(self, project_id: str) -> Iterator[None]:
         """Non-blocking per-project worker lock; raises BlockingIOError when busy."""
         lock_path = self.locks_dir / f"project-{project_id}.lock"
@@ -406,8 +425,14 @@ class TicketQueue:
         finally:
             os.close(fd)
 
-    def claim(self, ticket_id: str | None = None) -> Claim | None:
-        """Return a Claim for the first claimable ticket (or that id), or None."""
+    def claim(
+        self, ticket_id: str | None = None, *, stop_on_crash: bool = False,
+    ) -> Claim | None:
+        """Return a Claim for the first claimable ticket (or that id), or None.
+
+        With stop_on_crash, a ticket that just hit the crash limit ends the scan so the
+        caller can secure its worktree before any other ticket is claimed.
+        """
         lock_fd: int | None = None
         try:
             with self._connect(immediate=True) as conn:
@@ -458,12 +483,23 @@ class TicketQueue:
                                     conn, row["id"], "failed",
                                     {"error": "worker crash limit exceeded", "crashes": crashes},
                                 )
+                                self._append_event(
+                                    conn, row["id"], "needs_secure",
+                                    {"error": "worker crash limit exceeded"},
+                                )
+                                conn.execute(
+                                    "UPDATE runs SET state = 'interrupted', ended_at = ? "
+                                    "WHERE ticket_id = ? AND state = 'running'",
+                                    (_now(), row["id"]),
+                                )
                             except BaseException:
                                 os.close(lock_fd)
                                 lock_fd = None
                                 raise
                             os.close(lock_fd)
                             lock_fd = None
+                            if stop_on_crash:
+                                break
                             continue
                     attempts = row["attempts"] + 1
                     try:
@@ -817,6 +853,66 @@ class TicketQueue:
             priority=priority,
         )
 
+    def take_crashed(self) -> list[str]:
+        """Ticket ids failed by the crash limit whose worktree still needs securing."""
+        with self._connect() as conn:
+            rows = conn.execute(
+                "SELECT ticket_id, kind FROM events "
+                "WHERE kind IN ('needs_secure', 'crash_secured') ORDER BY seq ASC",
+            ).fetchall()
+        pending: dict[str, bool] = {}
+        order: list[str] = []
+        for row in rows:
+            ticket_id = row["ticket_id"]
+            if ticket_id is None:
+                continue
+            if row["kind"] == "needs_secure":
+                if ticket_id not in pending:
+                    order.append(ticket_id)
+                pending[ticket_id] = True
+            else:
+                pending[ticket_id] = False
+        return [ticket_id for ticket_id in order if pending[ticket_id]]
+
+    def clear_crashed(self, ticket_id: str | Ticket) -> None:
+        ticket_id = _ticket_id(ticket_id)
+        with self._connect(immediate=True) as conn:
+            self._append_event(conn, ticket_id, "crash_secured")
+
+    def add_warning(self, ticket_id: str | Ticket, warning: str) -> Ticket | None:
+        """Add a warning to the ticket without changing its state: question context or error."""
+        ticket_id = _ticket_id(ticket_id)
+        with self._connect(immediate=True) as conn:
+            ticket = self._get_on(conn, ticket_id)
+            if ticket is None:
+                return None
+            if ticket.state == "needs_you" and isinstance(ticket.question, dict):
+                question = dict(ticket.question)
+                context = dict(question.get("context") or {})
+                existing = context.get("warning")
+                if isinstance(existing, str) and existing:
+                    if warning not in existing:
+                        context["warning"] = f"{existing} {warning}"
+                else:
+                    context["warning"] = warning
+                question["context"] = context
+                conn.execute(
+                    "UPDATE tickets SET question_json = ?, updated_at = ? WHERE id = ?",
+                    (_dumps(question), _now(), ticket_id),
+                )
+            else:
+                existing = ticket.error or ""
+                new_error = (
+                    existing if warning in existing
+                    else f"{existing} {warning}".strip()
+                )
+                conn.execute(
+                    "UPDATE tickets SET error = ?, updated_at = ? WHERE id = ?",
+                    (new_error, _now(), ticket_id),
+                )
+            updated = self._get_on(conn, ticket_id)
+        return updated
+
     def get(self, ticket_id: str | Ticket) -> Ticket | None:
         with self._connect() as conn:
             return self._get_on(conn, _ticket_id(ticket_id))
@@ -874,11 +970,14 @@ class TicketQueue:
                 where.append(f"state IN ({placeholders})")
                 params.extend(states)
             clause = f"WHERE {' AND '.join(where)}" if where else ""
-            sql = f"SELECT * FROM tickets {clause} {_ORDER_BY}"
+            order = _ORDER_BY_DESC if before is not None else _ORDER_BY
+            sql = f"SELECT * FROM tickets {clause} {order}"
             if limit is not None:
                 sql += " LIMIT ?"
                 params.append(limit)
             rows = conn.execute(sql, params).fetchall()
+            if before is not None:
+                rows.reverse()
             return [self._row_to_ticket(row) for row in rows]
 
     def counts(self, project_id: str | None = None) -> Any:

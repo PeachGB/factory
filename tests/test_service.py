@@ -22,10 +22,7 @@ from factory_graph.service import QueueEventSource, Service
 STUB = r'''
 import base64, json, os, signal, sys, time
 from pathlib import Path
-from factory_graph.api.client import RpcClient
-from factory_graph.api.server import EventFilter
 from factory_graph.queue import TicketQueue
-from factory_graph.service import QueueEventSource, Service
 
 ticket_id = sys.argv[1] if len(sys.argv) > 1 else ""
 mode_file = os.environ.get("STUB_MODE_FILE")

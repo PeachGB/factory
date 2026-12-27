@@ -3,6 +3,7 @@ import signal
 import subprocess
 import sys
 import textwrap
+import threading
 import time
 
 from factory_graph import proc
@@ -69,6 +70,13 @@ def test_child_dies_when_the_caller_is_killed(tmp_path):
     assert _gone(int(pidfile.read_text()))
 
 
+def test_host_path_keeps_only_absolute_non_empty_entries(monkeypatch):
+    monkeypatch.setenv("PATH", "/usr/bin::.:node_modules/.bin:/bin:relative")
+    assert proc.host_path(None) == "/usr/bin:/bin"
+    assert proc.host_path(":/opt/tools:.:/usr/bin:") == "/opt/tools:/usr/bin"
+    assert proc.host_path("") == ""
+
+
 def test_stdout_line_callback_receives_each_line_without_newline():
     lines = []
     r = proc.run(
@@ -99,10 +107,62 @@ def test_stdout_line_callback_stop_run_kills_group_at_once(tmp_path):
     assert _gone(int(pidfile.read_text()))
 
 
-def test_host_path_keeps_only_absolute_non_empty_entries():
+def test_host_path_ignores_relative_entries_and_keeps_spaces(monkeypatch):
+    monkeypatch.delenv("PATH", raising=False)
     assert proc.host_path("/usr/bin::relative:./bin:/bin:/with space:") == (
         "/usr/bin:/bin:/with space"
     )
-    assert proc.host_path(None) == ""
     assert proc.host_path("") == ""
     assert proc.host_path("relative:./also-relative") == ""
+
+
+def test_stdout_line_callback_any_exception_stops_and_kills_group(tmp_path):
+    pidfile = tmp_path / "pid"
+
+    def on_line(line):
+        raise RuntimeError("boom in callback")
+
+    start = time.monotonic()
+    r = proc.run(
+        ["sh", "-c", f"sleep 60 & echo $! > {pidfile}; echo first; sleep 60"],
+        env=ENV, timeout_s=30, on_stdout_line=on_line,
+    )
+    assert time.monotonic() - start < 5
+    assert r.stop_reason is not None and "RuntimeError" in r.stop_reason
+    assert r.timed_out is False and r.exit_code is None
+    assert _gone(int(pidfile.read_text()))
+
+
+def test_stdout_line_callback_over_max_line_stops_and_kills_group(tmp_path):
+    pidfile = tmp_path / "pid"
+    seen = []
+    start = time.monotonic()
+    r = proc.run(
+        ["sh", "-c", f"sleep 60 & echo $! > {pidfile}; printf '%s' {'x' * 50}; sleep 60"],
+        env=ENV, timeout_s=30, on_stdout_line=seen.append, max_line=16,
+    )
+    assert time.monotonic() - start < 5
+    assert seen == []
+    assert r.stop_reason is not None and "exceeded" in r.stop_reason
+    assert r.timed_out is False and r.exit_code is None
+    assert _gone(int(pidfile.read_text()))
+
+
+def test_kill_running_ends_the_command_of_one_thread():
+    results = {}
+
+    def work(name, seconds):
+        results[name] = proc.run(["sleep", seconds], env=dict(os.environ), timeout_s=20)
+
+    threads = {name: threading.Thread(target=work, args=(name, s)) for name, s in (("long", "15"), ("short", "1"))}
+    for thread in threads.values():
+        thread.start()
+    time.sleep(0.4)
+    start = time.monotonic()
+    proc.kill_running(threads["long"])
+    threads["long"].join(5)
+    assert time.monotonic() - start < 2
+    assert results["long"].exit_code == -9 and not results["long"].timed_out
+    threads["short"].join(5)
+    assert results["short"].exit_code == 0
+    proc.kill_running(threads["long"])

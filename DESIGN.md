@@ -170,47 +170,89 @@ and raises `StateError` when no row matched.
 The worktree content is written by a model, so every git call made *outside* the sandbox treats it as
 hostile.
 
-- All git runs through one helper: argv list, no shell, minimal environment (PATH, HOME, LANG,
-  `GIT_TERMINAL_PROMPT=0`, `GIT_CONFIG_NOSYSTEM` not set, no inherited `GIT_*`), a timeout, and
-  `-c core.hooksPath=/dev/null -c core.fsmonitor=false -c safe.bareRepository=explicit
-  -c submodule.recurse=false -c protocol.allow=never -c commit.gpgSign=false`. In the worktree it
-  passes explicit `--git-dir=<repo>/.git/worktrees/<id>` and `--work-tree=<path>`, never discovering
-  `.git` from the worktree.
-- **Filter and merge drivers** from the user's or repo's config would run worktree code on the host. The
-  helper lists `^(filter|merge)\.` keys and overrides each driver (`filter.X.clean=`, `.smudge=`,
-  `.process=`, `.required=false`, `merge.X.driver=false`). `prepare` refuses a repo whose tracked
-  attributes use a `filter` (Git LFS and similar): unsupported in this version, with a clear error.
+- All git runs through one helper: argv list, no shell, resolved once to an absolute `git` path found
+  on the sanitized host PATH (`proc.host_path` keeps only absolute, non-empty entries; a missing git is a
+  clear `WorkspaceError`), minimal environment (sanitized PATH, HOME, LANG, `GIT_TERMINAL_PROMPT=0`,
+  `GIT_CONFIG_NOSYSTEM` not set, no inherited `GIT_*`), a timeout, and
+  `-c core.hooksPath=/dev/null`, `-c hook.<event>.enabled=false` for every event in githooks(5) plus
+  `post-index-change`, `-c core.fsmonitor=false -c safe.bareRepository=explicit
+  -c submodule.recurse=false -c protocol.allow=never -c commit.gpgSign=false`,
+  `-c rerere.enabled=false -c rerere.autoUpdate=false`. In the worktree it passes explicit
+  `--git-dir=<repo>/.git/worktrees/<id>` and `--work-tree=<path>`, never discovering `.git` from the
+  worktree.
+- **Config hooks, filter and merge drivers** from the user's or repo's config would run worktree code on
+  the host. For every git command (not only a subset), the helper lists `^(filter|merge|hook)\.` keys:
+  each filter driver is overridden (`filter.X.clean=`, `.smudge=`, `.process=`, `.required=false`), each
+  merge driver (`merge.X.driver=false`), and each configured hook by its own name
+  (`hook.<name>.enabled=false`). `prepare` refuses a repo whose tracked attributes use a `filter`
+  (Git LFS and similar), deciding with `git check-attr --source=<tree> --stdin -z filter` over the
+  tree's paths (with `core.attributesFile` disabled, system attributes ignored and the check run
+  against an empty private git dir sharing only the repository's objects, so `.git/info/attributes`
+  cannot block a ticket) and keeping the clear error message naming the `.gitattributes` file that
+  holds the rule. Git children force `LC_ALL=C.UTF-8` so error classification does not depend on the
+  user's locale.
 - Every git child starts by exec with PDEATHSIG=KILL, so none outlives a killed worker. `prepare` removes
   a leftover `index.lock` in this ticket's own git dir (the caller holds the ticket lock).
 - Before any such call, `_assert_safe(ws)`: the worktree's root `.git` is a regular file with the exact
-  content recorded at creation, and no other entry named `.git` (any case) exists below it. An agent
-  could otherwise plant a nested repository whose config runs a program. A changed root `.git` raises
-  `WorkspaceError`; a nested one is moved, without following links, to `<state>/quarantine/<ticket>/`
-  (`secure`) and work continues: its files then count as ordinary files and show in the diff. The worker
-  also calls `secure` whenever it stops working on a ticket, because the user may run git there.
+  content recorded at creation, and no other entry named `.git` (any case; plus an entry with the inode
+  the literal name `.git` resolves to on a casefold folder) exists below it. An agent could otherwise
+  plant a nested repository whose config runs a program. A changed root `.git` raises `WorkspaceError`.
+  The walk uses directory descriptors (`openat` with `O_NOFOLLOW | O_DIRECTORY`, `scandir(fd)`,
+  `fchmod(fd)`, `renameat` with dir fds), so a swapped symlink is never followed and paths longer than
+  PATH_MAX work. Depth beyond `min(1000, soft_nofile_limit // 2)` directories moves that whole
+  subtree to quarantine as one entry and reports `WorktreeRepairable`, never leaving it unscanned.
+  A nested `.git` is moved to
+  `<state>/quarantine/<ticket>/<call>/<entry>/entry` (`secure`; one numbered call folder per call,
+  numbered entry folders inside, mode 000 on each entry folder, and `log` next to `entry`). The log line
+  is written before the move; a missing log is a reported event, never a rollback. If quarantine or the
+  move cannot be created, the `.git` entry is renamed in place to a neutral
+  `quarantined-entry-*` name (not `.git`), and the failure is visible. Every nested `.git` entry is
+  moved individually; a containing folder is never quarantined whole for that reason. Work continues:
+  moved files then count as ordinary files and show in the diff.
+- The worker calls `secure` whenever it stops working on a ticket, because the user may run git there.
+  It also calls `Workspace.secure_ticket(ticket_id)` from the stored record (without `prepare`) when
+  `prepare` fails and for tickets whose crash limit `TicketQueue.claim()` reached. A crash-limit
+  failure records a `needs_secure` event in the same transaction as `failed`; the worker secures those
+  tickets under their ticket lock before claiming another one and clears the marker with
+  `clear_crashed()` after securing, so the work survives a killed worker. `secure_ticket` validates the
+  root `.git` like `secure`, after moving nested entries. If securing fails, the ticket keeps its state
+  but its error (or its `question.context["warning"]`) gets the sentence
+  `The worktree may not be safe for git: <reason>. Do not run git there.`
 - `diff`: merge-base(HEAD, integration tip) -> *snapshot tree*, so untracked files are included, with
   `--text --no-ext-diff --no-textconv --ignore-submodules=none --no-renames` (`-diff` attributes would
   otherwise hide code from the reviewer). While a merge is pending, compare with the integration tip.
   `files` comes from `--name-only -z` and is never truncated.
-- `export`: temporary index + `--attr-source=<tree> checkout-index` into a private temp dir, removed on exit.
-  Attributes come from the tree, never from (possibly ignored) files in the worktree.
+- `export`: temporary index + `--attr-source=<tree> checkout-index` into
+  `<state>/exports/export-<id>` (with a sibling lock file held for the export's lifetime). Attributes
+  come from the tree, never from (possibly ignored) files in the worktree. On exit owner access is
+  restored before deleting; a deletion failure is logged and never replaces the check result or an
+  exception, and deep trees are removed without holding a descriptor per level. Locks are revalidated
+  against their path after `flock`, so cleanup cannot delete a live export. At worker start leftover
+  export folders are removed only when their lock can be acquired, so a live export is left alone.
 - `prepare`: branch `factory/<ticket_id>` and worktree `<state>/worktrees/<ticket_id>`, from the
   integration branch if it exists, else from the repo's default branch (origin/HEAD's local or remote
   branch, main, master, trunk, current HEAD). Existing and registered: return it unchanged. Half
   created (branch without worktree, stale registration): repair. A directory not registered as this
   repo's worktree: `WorkspaceError`, never deleted.
 - `snapshot`: `git add -A` into a *temporary index* (`GIT_INDEX_FILE` in the state dir, seeded from the
-  real one *with its mtime*, or git would trust racy stat data) and `write-tree`. During an unresolved merge, a file still holding conflict markers
-  (`<<<<<<< `/`>>>>>>> ` lines) among the conflicted ones raises `WorktreeRepairable`.
-- `commit`: `add -A`, `write-tree` must equal `expected_tree`, then commit (concludes a pending merge).
-  Already committed (clean, HEAD tree equal) returns HEAD. Identity: the user's git config; without
-  one, `factory-graph <factory-graph@localhost>`.
+  real one *with its mtime*, or git would trust racy stat data) and `write-tree`. A path git refuses
+  (unreadable file, Windows-alias name such as `.git `, symlinked `.gitmodules`, ...) raises
+  `WorktreeRepairable` naming the path. During an unresolved merge, a conflicted file is opened through
+  descriptors without following links and read in bounded blocks; one still holding conflict markers
+  (`<<<<<<< `/`>>>>>>> ` lines) raises `WorktreeRepairable`.
+- `commit`: detaches plain gitlink entries from the real index, then `add -A`, `write-tree` must equal
+  `expected_tree`, then commit (concludes a pending merge). Already committed (clean, HEAD tree equal)
+  returns HEAD. Identity: the user's git config; without one,
+  `factory-graph <factory-graph@localhost>`.
 - `merge_integration`: `up_to_date` when the integration branch is an ancestor of HEAD; otherwise
   `--attr-source=<empty tree> merge --no-edit --no-ff` (a committed `merge=union` must not hide a conflict). An already pending merge is reported again as `conflict`.
   No pending merge but a snapshot other than HEAD means an interrupted merge (or hand edits): the snapshot is
   saved as a commit under `refs/factory-graph/discarded/`, then the worktree is reset to HEAD.
 - `abort_merge`: the worker calls it when a retry starts a new generation; it saves the state in the same
-  place first. HEAD keeps the reviewed commit.
+  place first. HEAD keeps the reviewed commit. Unreadable conflicted files get owner read access back;
+  paths git skipped on the first add get owner read access and the tree is built again so their saved
+  edits enter the discard ref. Clean is still skipped when anything was left out, the paths are returned
+  to the worker and recorded as an `abort_left_out` event.
 - `integrate`: requires a clean worktree and no pending merge. In this order: HEAD already in the
   integration branch (the user ran the command, or a crash hid our own update): `integrated`. The
   integration branch not an ancestor of HEAD: `moved`. Checked out in any worktree: `blocked` with the
@@ -219,7 +261,8 @@ hostile.
   created with old = 40 zeros.
 - `is_integrated(ws, sha)`: only asks whether sha is an ancestor of the integration ref.
 - `cleanup`: only when `is_integrated(ws, sha)` and the branch tip is sha or already gone; `git worktree remove` + `branch -D`; missing pieces are fine.
-- No code path contains `push`, `fetch` or `pull`; a test greps for it.
+- No code path runs a git `push`, `fetch` or `pull` subcommand; a test greps for standalone uses
+  (hook event names such as `pre-push` are only config overrides).
 
 ## Command sandbox (`sandbox.py`)
 
@@ -317,10 +360,17 @@ The package never opens, copies, stores or forwards Claude credentials, and neve
   one connection at a time, bounds a line at 4 MiB (oversized or invalid JSON closes the connection),
   serialises calls with a lock, and ignores unknown MCP methods such as `server/discover` with `-32601`.
   Access is enforced by the same dispatcher as the native harness; finishing tools are not advertised
-  over MCP because Claude finishes with structured output. Tool results are capped at 30 000 characters.
+  over MCP because Claude finishes with structured output. Tool results are capped at 30 000 characters
+  and every answer is made UTF-8 safe; any exception per message becomes an error reply and never kills
+  the server. The listener closes as soon as it accepts one same-uid connection. Closing the server ends the
+  command that is running and waits for its call, so nothing changes the worktree after the role. Losing the
+  connection turns a good result into a failure when we ended it, or when claude did more than 5 s before the result.
 - **Ready gate.** `initialize` echoes a known protocol version or answers `2025-11-25`; `notifications`
   (no id) get nothing; `ping` returns `{}`; `tools/call` waits up to 10 s for `ready` (set only after a
-  valid `system/init`) before calling the ToolBox, so no tool can run before validation.
+  valid `system/init`) before calling the ToolBox, so no tool can run before validation. `close()` refuses
+  any call that has not yet started and joins a running call without a timeout before the ToolBox root
+  closes, the session is stored, and `run()` returns. A lost server thread or dropped connection before
+  `result` fails the run.
 - **Empty cwd.** The `claude` process runs in that empty directory, not the worktree, so repository
   `CLAUDE.md`, `.claude` settings and `.mcp.json` are never loaded. The temp dir and ToolBox root fd are
   closed on every path; `proc.run` kills the process group, so the relay and `claude` never outlive us.
@@ -335,12 +385,14 @@ The package never opens, copies, stores or forwards Claude credentials, and neve
 - **Stream validation.** stdout is newline-delimited JSON (`stream-json`). The first `system/init` event
   must list exactly `StructuredOutput` plus our `mcp__factory__*` names, exactly one `mcp_servers` entry
   `factory` with status `connected`, no `mcp_server_errors`, and `permissionMode == "dontAsk"`. It must
-  arrive before the first `assistant` event. Anything else, or a later `tool_use` with a name outside
-  that set, stops the run immediately through `proc.StopRun`: the process group is killed and the result
-  is FAILED. Memory keeps only init validation state, the last assistant text and the last `result`.
+  arrive before the first `assistant` event. Anything else, a stream line the parser cannot read, a line
+  over 10 MiB, any callback exception, or a later `*tool_use` block with a name outside that set stops
+  the run immediately through `proc.StopRun`: the process group is killed and the result is FAILED.
+  Memory keeps only init validation state, the last assistant text and the last `result`.
 - The prompt keeps the task and the changed-file list (the diff is a tool now, not pasted). For an
-  interrupted WRITE run the prompt carries the native handoff style: recorded work notes, an unfinished
-  `about to` marked `outcome unknown`, and "check git_diff first; do not redo finished work".
+  interrupted WRITE run the prompt carries the native handoff style: recorded work notes JSON-encoded
+  inside an `untrusted-notes-...` tag, an unfinished `about to` marked `outcome unknown`, and
+  "check git_diff first; do not redo finished work". Notes and excerpts are redacted before cutting.
 - Environment is an allowlist: HOME, filtered PATH (absolute non-empty entries only), LANG, LC_*, TERM,
   TMPDIR, USER, LOGNAME, SHELL, XDG_*, CLAUDE_CONFIG_DIR, proxy and CA variables. The binary is resolved
   once per run to an absolute path with `shutil.which` on that filtered PATH. We set

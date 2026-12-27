@@ -611,3 +611,49 @@ def test_retry_requested_is_cleared_by_an_outcome_but_survives_a_release(tmp_pat
         assert after.retry_requested is (outcome == "release")
         if after.state == "queued":
             queue.cancel(ticket.id)
+
+
+def test_crash_limit_reports_crashed_ticket_for_worker_securing(tmp_path: Path) -> None:
+    state = tmp_path / "state"
+    queue = TicketQueue(state, crash_claims=1)
+    ticket = queue.add("crash limit")
+    ctx = mp.get_context("spawn")
+    process, held_id = _start_claim_process(ctx, state)
+    assert held_id == ticket.id
+    _kill_process(process)
+    again = TicketQueue(state, crash_claims=1)
+    assert again.claim() is None
+    failed = again.get(ticket.id)
+    assert failed is not None and failed.state == "failed"
+    assert "crash limit" in (failed.error or "")
+    assert again.take_crashed() == [ticket.id]
+    assert again.take_crashed() == [ticket.id]
+    again.clear_crashed(ticket.id)
+    assert again.take_crashed() == []
+    assert TicketQueue(state, crash_claims=1).take_crashed() == []
+
+
+def test_add_warning_updates_error_or_question_without_changing_state(
+    tmp_path: Path,
+) -> None:
+    queue = TicketQueue(tmp_path / "state")
+    sentence = "The worktree may not be safe for git: boom. Do not run git there."
+    waiting = queue.add("waiting")
+    question = {"interrupt_id": None, "kind": "ask", "question": "?", "context": {}}
+    with queue.claim() as claim:
+        claim.needs_you(question)
+    updated = queue.add_warning(waiting.id, sentence)
+    assert updated is not None and updated.state == "needs_you"
+    assert updated.question is not None
+    assert updated.question["context"]["warning"] == sentence
+    again = queue.add_warning(waiting.id, sentence)
+    assert again is not None
+    assert again.question["context"]["warning"] == sentence
+
+    failed = queue.add("failed")
+    with queue.claim() as claim:
+        claim.failed("broken")
+    updated_failed = queue.add_warning(failed.id, sentence)
+    assert updated_failed is not None and updated_failed.state == "failed"
+    assert updated_failed.error == "broken " + sentence
+    assert queue.add_warning("missing", sentence) is None

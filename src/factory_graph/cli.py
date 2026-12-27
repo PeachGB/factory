@@ -355,6 +355,12 @@ def _print_status(
         _print_safe(f"waiting: {waiting_reason}")
     if ticket.question is not None:
         _print_safe(f"question: {_question_text(ticket.question)}")
+        if isinstance(ticket.question, dict):
+            context = ticket.question.get("context")
+            if isinstance(context, dict):
+                warning = context.get("warning")
+                if isinstance(warning, str) and warning:
+                    _print_safe(f"warning: {warning}")
     if ticket.question is not None and ticket.state == "needs_you":
         _print_safe(f"answer: {_answer_command(ticket.id)}")
     if ticket.answer is not None:
