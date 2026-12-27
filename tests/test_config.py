@@ -642,7 +642,10 @@ def test_owned_files_have_no_forbidden_references() -> None:
     prompt_names = {
         path.name for path in resources.files("factory_graph").joinpath("prompts").iterdir()
     }
-    assert prompt_names == {"contract.md", *[f"{role}.md" for role in ROLE_OUTPUTS]}
+    extra_agents = {"researcher", "resolver", "merge-tester", "merge-reviewer"}
+    assert prompt_names == {
+        "contract.md", *[f"{role}.md" for role in ROLE_OUTPUTS], *[f"{name}.md" for name in extra_agents],
+    }
 
 
 def test_settings_json_layer_defaults_then_settings_then_config(tmp_path: Path) -> None:
