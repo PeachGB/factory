@@ -24,7 +24,7 @@ from .integration import Integration
 from .keys import default_stores
 from .projects import ProjectStore
 from .queue import Ticket, TicketQueue
-from .worker import signal_guard, Terminated
+from .worker import Terminated, signal_guard
 
 DONE, FAILED, NOTHING = 0, 1, 3
 TIMEOUT_S = 540             # the scheduler kills at 600

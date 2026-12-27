@@ -130,7 +130,21 @@ def _build_parser() -> argparse.ArgumentParser:
     mode_group = run_parser.add_mutually_exclusive_group()
     mode_group.add_argument("--once", action="store_true")
     mode_group.add_argument("--drain", action="store_true")
+    mode_group.add_argument("--ticket", default=None, help="run this ticket of a project (used by the service)")
+    run_parser.add_argument("--supervised", action="store_true", help=argparse.SUPPRESS)
     run_parser.add_argument("--poll", type=_positive_float, default=5.0)
+
+    job_parser = subparsers.add_parser("job", help="run one chat or preflight job (used by the service)")
+    _add_global_options(job_parser, suppress=True)
+    job_parser.add_argument("--id", required=True)
+    job_parser.add_argument("--supervised", action="store_true", help=argparse.SUPPRESS)
+
+    serve_parser = subparsers.add_parser("serve", help="run the service the desktop app talks to")
+    _add_global_options(serve_parser, suppress=True)
+    serve_parser.add_argument("--socket", default=None, help="path of the Unix socket")
+
+    service_parser = subparsers.add_parser("service", help="start the service with your session")
+    service_parser.add_argument("action", choices=("install", "uninstall", "status"))
 
     dry_parser = subparsers.add_parser("dry-run", help="run the graph with a fake harness")
     _add_global_options(dry_parser, suppress=True)
@@ -483,7 +497,35 @@ def _cmd_answer(config: Config, args: argparse.Namespace, env: Any) -> int:
     return 0
 
 
+def _cmd_job(config: Config, args: argparse.Namespace, env: Any) -> int:
+    from .jobs import run_job
+    return run_job(
+        args.id, config_path=args.config, state_dir=_state_dir(args, env), harness=args.harness, env=env,
+    )
+
+
+def _cmd_serve(args: argparse.Namespace) -> int:
+    from .service import serve
+    return serve(args.config, args.state_dir, args.socket, args.harness)
+
+
+def _cmd_service(args: argparse.Namespace) -> int:
+    from . import unit
+    if args.action == "status":
+        for key, value in unit.status().items():
+            _print_safe(f"{key}: {value}")
+        return 0
+    getattr(unit, args.action)()
+    _print_safe(f"service {args.action}ed")
+    return 0
+
+
 def _cmd_run(config: Config, args: argparse.Namespace, env: Any) -> int:
+    if args.ticket is not None:
+        from .supervise import run_ticket
+        return run_ticket(
+            args.ticket, config_path=args.config, state_dir=_state_dir(args, env), harness=args.harness, env=env,
+        )
     state_dir = _state_dir(args, env)
     worker = Worker(
         config,
@@ -581,8 +623,14 @@ def _cmd_config(config: Config, args: argparse.Namespace, env: Any) -> int:
 
 def _dispatch(args: argparse.Namespace) -> int:
     env = os.environ
+    # The service explains a broken config itself, and installing it must work without one.
+    if args.command == "serve":
+        return _cmd_serve(args)
+    if args.command == "service":
+        return _cmd_service(args)
     config = load(args.config, env)
     handlers = {
+        "job": _cmd_job,
         "add": _cmd_add,
         "list": _cmd_list,
         "status": _cmd_status,

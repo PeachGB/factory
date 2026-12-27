@@ -142,7 +142,12 @@ def run_get(ctx: RequestContext, params: s.RunGetParams) -> Any:
 @handler("ticket.diff")
 def ticket_diff(ctx: RequestContext, params: s.TicketDiffParams) -> Any:
     ticket = _ticket(ctx, params.id)
-    diff = ctx.context.integration.ticket_diff(ticket, path=params.path, max_chars=MAX_LIVE_DIFF)
+    merge = ctx.context.queue.get_merge(ticket.id)
+    if merge is not None:
+        branch = merge.target_branch
+    else:
+        branch = ctx.context.projects.get(str(ticket.project_id)).doc.integration_branch
+    diff = ctx.context.integration.ticket_diff(ticket, branch, path=params.path, max_chars=MAX_LIVE_DIFF)
     if diff is None:
         raise RpcError("NOT_FOUND", f"ticket {ticket.id} has no changes to show", what="diff", id=ticket.id)
     found, live = diff

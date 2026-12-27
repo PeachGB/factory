@@ -1112,6 +1112,19 @@ class TicketQueue:
             )
             return new_id
 
+    def put_document(self, digest: str, body: Any) -> None:
+        """Keep a pipeline bundle under its hash. Never updated."""
+        with self._connect(immediate=True) as conn:
+            conn.execute(
+                "INSERT OR IGNORE INTO documents(hash, body, created_at) VALUES (?, ?, ?)",
+                (digest, _dumps(body), _now()),
+            )
+
+    def get_document(self, digest: str) -> Any:
+        with self._connect() as conn:
+            row = conn.execute("SELECT body FROM documents WHERE hash = ?", (digest,)).fetchone()
+        return None if row is None else json.loads(row["body"])
+
     def project_state(self, project_id: str) -> ProjectState:
         with self._connect() as conn:
             row = conn.execute(

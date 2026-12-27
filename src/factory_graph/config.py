@@ -903,6 +903,11 @@ def read_settings_file(path: str | Path | None = None, env: Mapping[str, str] | 
     return copy.deepcopy(_load_settings_file(resolve_settings_path(path, _env_map(env))))
 
 
+def defaults() -> Config:
+    """What defaults.toml alone gives, whatever the user configured."""
+    return _build_config(_defaults_data(), {})
+
+
 def _settings_subset(data: Mapping[str, Any]) -> dict[str, Any]:
     return {
         key: copy.deepcopy(data[key])

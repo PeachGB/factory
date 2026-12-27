@@ -190,17 +190,20 @@ class Integration:
             (self.state_dir / "worktrees" / ticket.id).exists() for ticket in self.queue.list(project_id=project_id)
         )
 
-    def ticket_diff(self, ticket: Ticket, *, path: str | None, max_chars: int) -> tuple[DiffResult, bool] | None:
-        """The ticket's work and whether it is still in progress; None when there is nothing to show."""
+    def ticket_diff(
+        self, ticket: Ticket, branch: str, *, path: str | None, max_chars: int,
+    ) -> tuple[DiffResult, bool] | None:
+        """The ticket's work against `branch`, where it lands, and whether it is still in progress.
+        None when there is nothing to show."""
         if ticket.state != "done":
-            git = GitWorkspace(self.state_dir)
+            git = GitWorkspace(self.state_dir, branch)
             info = git.prepared(ticket.id)
             return None if info is None else (git.diff(info, path=path, max_chars=max_chars), True)
         landed = (ticket.result or {}).get("diff") or {}
         if not landed.get("base") or not landed.get("head") or not ticket.repo:
             return None
         project = ProjectDoc.model_construct(
-            id="diff", repo=ticket.repo, integration_branch="factory/integration", target_branch=None,
+            id="diff", repo=ticket.repo, integration_branch=branch, target_branch=None,
         )
         return self.git(project).between(landed["base"], landed["head"], path, max_chars), False
 

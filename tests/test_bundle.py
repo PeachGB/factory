@@ -1,0 +1,425 @@
+from __future__ import annotations
+
+import json
+import os
+from dataclasses import dataclass, replace
+from pathlib import Path
+from typing import Any
+
+import pytest
+
+from factory_graph import config as config_module
+from factory_graph import docstore
+from factory_graph.api.schema import AgentDoc, Bundle, PipelineDoc, SavedDoc
+from factory_graph.bundle import BundleStore
+from factory_graph.docstore import Conflict, DocStore, InUse, Invalid, NotFound
+from factory_graph.projects import ProjectStore
+
+
+@dataclass
+class Env:
+    base: Path
+    config_dir: Path
+    cfg: Any
+    store: DocStore
+    bundles: BundleStore
+
+
+@pytest.fixture
+def env(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Env:
+    base = tmp_path / "base"
+    home = base / "home"
+    config_root = base / "config"
+    state = base / "state"
+    runtime = base / "runtime"
+    for path in (home, config_root, state, runtime):
+        path.mkdir(parents=True, exist_ok=True)
+    monkeypatch.setenv("HOME", str(home))
+    monkeypatch.setenv("XDG_CONFIG_HOME", str(config_root))
+    monkeypatch.setenv("XDG_STATE_HOME", str(state))
+    monkeypatch.setenv("XDG_RUNTIME_DIR", str(runtime))
+    for key in list(os.environ):
+        if key.startswith("GIT_"):
+            monkeypatch.delenv(key, raising=False)
+    cfg = config_module.load(
+        None,
+        {
+            "HOME": str(home),
+            "XDG_CONFIG_HOME": str(config_root),
+            "XDG_STATE_HOME": str(state),
+            "XDG_RUNTIME_DIR": str(runtime),
+        },
+    )
+    alt = config_module.ProviderConfig(
+        harness="native",
+        kind="openai",
+        base_url="https://alt.example.test/v1",
+        api_key_env="ALT_API_KEY",
+    )
+    cfg = replace(cfg, providers={**cfg.providers, "alt": alt})
+    store = DocStore(config_root / "factory-graph", lambda: cfg)
+    bundles = BundleStore(store)
+    return Env(base=base, config_dir=config_root / "factory-graph", cfg=cfg, store=store, bundles=bundles)
+
+
+def _skill(name: str = "Git", description: str = "Ayuda con git", body: str = "Usá ramas.") -> str:
+    return f"---\nname: {name}\ndescription: {description}\n---\n\n{body}\n"
+
+
+def _mine(store: DocStore, pipeline_id: str = "mine") -> PipelineDoc:
+    doc = store.get_pipeline("default")[0]
+    return doc.model_copy(update={"id": pipeline_id, "name": pipeline_id.title()})
+
+
+def _agent_json(store: DocStore, agent_id: str, **updates: Any) -> dict[str, Any]:
+    data = store.get_agent(agent_id)[0].model_dump(mode="json", by_alias=True)
+    data.update(updates)
+    return data
+
+
+def _content(
+    pipelines: list[dict[str, Any]] | None = None,
+    agents: list[dict[str, Any]] | None = None,
+    skills: list[dict[str, str]] | None = None,
+) -> str:
+    payload = {
+        "factory_graph_bundle": 1,
+        "pipelines": pipelines or [],
+        "agents": agents or [],
+        "skills": skills or [],
+    }
+    return json.dumps(payload, ensure_ascii=False, indent=2)
+
+
+def _errors(issues) -> list:
+    return [issue for issue in issues if issue.severity == "error"]
+
+
+def test_export_pipeline_and_agent_include_modified_agents_and_skills(env: Env) -> None:
+    store = env.store
+    store.save_pipeline(_mine(store))
+
+    # Unmodified built-in pipeline and agents export without bundled agents.
+    filename, content = env.bundles.export("pipeline", "default")
+    assert filename == "default.json"
+    raw = json.loads(content)
+    assert raw["factory_graph_bundle"] == 1
+    assert [p["id"] for p in raw["pipelines"]] == ["default"]
+    assert raw["agents"] == [] and raw["skills"] == []
+
+    store.save_skill("s1", _skill(name="Git", body="Texto completo del skill."))
+    build, build_hash, _, _ = store.get_agent("build")
+    changed = build.model_copy(
+        update={"prompt": "Prompt propio.", "skills": ["s1"], "name": "Tano Custom"}
+    )
+    store.save_agent(changed, base_hash=build_hash)
+
+    filename, content = env.bundles.export("pipeline", "mine")
+    assert filename == "mine.json"
+    raw = json.loads(content)
+    assert [p["id"] for p in raw["pipelines"]] == ["mine"]
+    assert [agent["id"] for agent in raw["agents"]] == ["build"]
+    assert raw["agents"][0]["prompt"] == "Prompt propio."
+    assert raw["skills"] == [{"id": "s1", "text": _skill(name="Git", body="Texto completo del skill.")}]
+    # Importing the exported content is accepted as a valid bundle.
+    assert Bundle.model_validate(raw).skills[0].id == "s1"
+
+    filename, content = env.bundles.export("agent", "build")
+    assert filename == "build.json"
+    raw = json.loads(content)
+    assert raw["pipelines"] == []
+    assert [agent["id"] for agent in raw["agents"]] == ["build"]
+    assert [skill["id"] for skill in raw["skills"]] == ["s1"]
+
+    # Built-in agent export carries the agent itself and no skills.
+    filename, content = env.bundles.export("agent", "qa")
+    raw = json.loads(content)
+    assert [agent["id"] for agent in raw["agents"]] == ["qa"]
+    assert raw["skills"] == []
+
+    with pytest.raises(NotFound):
+        env.bundles.export("pipeline", "missing")
+    with pytest.raises(NotFound):
+        env.bundles.export("agent", "../escape")
+
+
+def test_preview_apply_roundtrip_items_prompts_and_hash(env: Env) -> None:
+    store = env.store
+    store.save_pipeline(_mine(store))
+    store.save_skill("s1", _skill(name="Git", body="Texto completo."))
+    build, build_hash, _, _ = store.get_agent("build")
+    changed = build.model_copy(update={"prompt": "Prompt propio.", "skills": ["s1"]})
+    store.save_agent(changed, base_hash=build_hash)
+    _filename, content = env.bundles.export("pipeline", "mine")
+
+    # Return to a clean base: no pipeline, no override, no skill.
+    store.delete_pipeline("mine")
+    store.delete_agent("build")
+    store.delete_skill("s1")
+
+    preview = env.bundles.preview(content)
+    assert len(preview.preview_hash) == 64
+    items = {(item.kind, item.id): item for item in preview.items}
+    assert set(items) == {("pipeline", "mine"), ("agent", "build"), ("skill", "s1")}
+    assert items[("pipeline", "mine")].action == "create"
+    assert items[("agent", "build")].action == "replace"  # built-in exists
+    assert items[("skill", "s1")].action == "create"
+    assert preview.prompts[0].agent == "build"
+    assert preview.prompts[0].text == "Prompt propio."
+    assert preview.skills[0].id == "s1"
+    assert preview.skills[0].text == _skill(name="Git", body="Texto completo.")
+    assert preview.commands == [] and preview.network == []
+    assert _errors(preview.issues) == []
+
+    saved = env.bundles.apply(content, preview.preview_hash)
+    assert saved == [
+        SavedDoc(kind="skill", id="s1"),
+        SavedDoc(kind="agent", id="build"),
+        SavedDoc(kind="pipeline", id="mine"),
+    ]
+    assert store.get_skill("s1").text == _skill(name="Git", body="Texto completo.")
+    got_agent, _, builtin, _ = store.get_agent("build")
+    assert builtin and got_agent.prompt == "Prompt propio." and got_agent.skills == ["s1"]
+    assert store.get_pipeline("mine")[0].name == "Mine"
+
+    again = env.bundles.preview(content)
+    assert all(item.action == "replace" for item in again.items)
+    assert again.preview_hash != preview.preview_hash
+
+    # A change to any replaced document conflicts with the old preview hash.
+    current = store.get_pipeline("mine")
+    renamed = current[0].model_copy(update={"name": "Cambiada"})
+    store.save_pipeline(renamed, base_hash=current[1])
+    with pytest.raises(Conflict) as exc:
+        env.bundles.apply(content, again.preview_hash)
+    assert exc.value.hash == env.bundles.preview(content).preview_hash
+
+    # A different content also conflicts with the old hash.
+    with pytest.raises(Conflict):
+        env.bundles.apply(content.replace("Mine", "Other"), preview.preview_hash)
+
+
+def test_preview_access_models_prompts_and_destinations(env: Env) -> None:
+    store = env.store
+    qa = _agent_json(
+        store,
+        "qa",
+        name="Mili Learn",
+        access="read",
+        models=["alt/new-model"],
+        escalation=["alt/newer", "alt/second"],
+        prompt="Texto completo del prompt.",
+    )
+    content = _content(agents=[qa])
+    preview = env.bundles.preview(content)
+
+    assert len(preview.access) == 1
+    access = preview.access[0]
+    assert access.agent == "qa" and access.from_ == "verify" and access.to == "read"
+    assert access.model_dump(by_alias=True)["from"] == "verify"
+
+    assert len(preview.models) == 1
+    models = preview.models[0]
+    assert models.agent == "qa"
+    assert models.from_ == ["opencode-go/glm-5.3", "claude-code/sonnet"]
+    assert models.to == ["alt/new-model"]
+    assert len(models.sends_code_to) == 1
+    assert "alt" in models.sends_code_to[0]
+    assert "alt.example.test" in models.sends_code_to[0]
+    assert models.model_dump(by_alias=True)["from"] == models.from_
+
+    assert preview.prompts[0].agent == "qa"
+    assert preview.prompts[0].text == "Texto completo del prompt."
+    assert preview.skills == []
+    assert preview.items[0].action == "replace"
+    assert preview.commands == [] and preview.network == []
+
+    saved = env.bundles.apply(content, preview.preview_hash)
+    assert saved == [SavedDoc(kind="agent", id="qa")]
+    got, _, _, _ = store.get_agent("qa")
+    assert got.access == "read" and got.models == ["alt/new-model"]
+
+    # Providers already used by the agent do not show up in sends_code_to.
+    same_provider = _agent_json(
+        store,
+        "build",
+        models=["claude-code/sonnet", "opencode-go/glm-5.3"],
+        escalation=[],
+    )
+    preview2 = env.bundles.preview(_content(agents=[same_provider]))
+    entry = next(item for item in preview2.models if item.agent == "build")
+    assert entry.from_ == ["opencode-go/deepseek-v4.1-flash", "claude-code/sonnet"]
+    assert entry.to == ["claude-code/sonnet", "opencode-go/glm-5.3"]
+    assert entry.sends_code_to == []
+
+
+def test_preview_rejects_hostile_and_invalid_bundles(env: Env) -> None:
+    store = env.store
+
+    with pytest.raises(Invalid) as exc:
+        env.bundles.preview("not json")
+    assert "JSON" in exc.value.issues[0].message
+    assert all(issue.message for issue in exc.value.issues)
+
+    with pytest.raises(Invalid) as exc:
+        env.bundles.preview(
+            '{"factory_graph_bundle":1,"factory_graph_bundle":1,"pipelines":[],"agents":[],"skills":[]}'
+        )
+    assert any("repetida" in issue.message for issue in exc.value.issues)
+
+    with pytest.raises(Invalid) as exc:
+        env.bundles.preview(" " * (1_048_576 + 1))
+    assert any("1 MiB" in issue.message for issue in exc.value.issues)
+
+    with pytest.raises(Invalid) as exc:
+        env.bundles.preview(
+            _content(agents=[{**_agent_json(store, "qa"), "extra": 1}])
+        )
+    assert any(issue.severity == "error" for issue in exc.value.issues)
+
+    # Access above the role's ceiling.
+    with pytest.raises(Invalid) as exc:
+        env.bundles.preview(
+            _content(agents=[_agent_json(store, "product", access="write")])
+        )
+    assert any(issue.code == "A1" for issue in _errors(exc.value.issues))
+
+    # Unknown provider is an error issue with Spanish text.
+    with pytest.raises(Invalid) as exc:
+        env.bundles.preview(
+            _content(agents=[_agent_json(store, "product", models=["nope/model"])])
+        )
+    assert any(
+        issue.code == "A3" and "nope" in issue.message and "configurado" in issue.message
+        for issue in _errors(exc.value.issues)
+    )
+
+    # Built-in pipeline ids are refused.
+    raw_default = store.get_pipeline("default")[0].model_dump(mode="json", by_alias=True)
+    with pytest.raises(Invalid) as exc:
+        env.bundles.preview(_content(pipelines=[raw_default]))
+    assert any(
+        "reservado" in issue.message and "incorporado" in issue.message
+        for issue in _errors(exc.value.issues)
+    )
+
+    # Path traversal ids fail the strict model pattern.
+    with pytest.raises(Invalid):
+        env.bundles.preview(_content(agents=[_agent_json(store, "qa", id="../evil")]))
+    with pytest.raises(Invalid):
+        env.bundles.preview(_content(skills=[{"id": "../evil", "text": _skill()}]))
+
+    # Invalid skill front matter and missing referenced skill.
+    with pytest.raises(Invalid) as exc:
+        env.bundles.preview(_content(skills=[{"id": "bad", "text": "no front matter"}]))
+    assert any(issue.code == "S1" for issue in _errors(exc.value.issues))
+    with pytest.raises(Invalid) as exc:
+        env.bundles.preview(
+            _content(agents=[_agent_json(store, "qa", skills=["missing"])])
+        )
+    assert any(issue.code == "A4" for issue in _errors(exc.value.issues))
+
+    # Built-in agent base role cannot change.
+    with pytest.raises(Invalid) as exc:
+        env.bundles.preview(_content(agents=[_agent_json(store, "product", role="qa")]))
+    assert any(issue.code == "B3" for issue in _errors(exc.value.issues))
+
+    # Invalid pipeline document.
+    raw_pipe = _mine(store).model_dump(mode="json", by_alias=True)
+    raw_pipe["edges"] = [
+        edge for edge in raw_pipe["edges"]
+        if not (edge["from"] == "plan" and edge["on"] == "ok")
+    ]
+    with pytest.raises(Invalid) as exc:
+        env.bundles.preview(_content(pipelines=[raw_pipe]))
+    assert any(issue.code == "V3" for issue in _errors(exc.value.issues))
+
+    # Importing an agent that would break an existing pipeline is refused.
+    store.save_pipeline(_mine(store))
+    with pytest.raises(Invalid) as exc:
+        env.bundles.preview(
+            _content(agents=[_agent_json(store, "build", access="read")])
+        )
+    assert any(
+        issue.severity == "error" and "pipelines.mine" in issue.path
+        for issue in exc.value.issues
+    )
+
+    # Prompt plus skill over the per-agent 96 KiB limit.
+    big_skill = _skill(body="x" * 65000)
+    big_agent = _agent_json(store, "product", prompt="p" * 32768, skills=["big"])
+    with pytest.raises(Invalid) as exc:
+        env.bundles.preview(
+            _content(agents=[big_agent], skills=[{"id": "big", "text": big_skill}])
+        )
+    assert any(issue.code == "A5" for issue in _errors(exc.value.issues))
+
+
+def test_apply_is_all_or_nothing_on_io_error(env: Env) -> None:
+    store = env.store
+    store.save_pipeline(_mine(store))
+    store.save_skill("s1", _skill(name="Old", body="viejo"))
+    build, build_hash, _, _ = store.get_agent("build")
+    old_agent = build.model_copy(update={"prompt": "Prompt viejo.", "skills": ["s1"]})
+    store.save_agent(old_agent, base_hash=build_hash)
+
+    mine = _mine(store).model_copy(update={"name": "Mine Nueva"})
+    new_pipe = _mine(store, "newpipe")
+    new_agent = _agent_json(store, "product", id="newbie", name="Newbie")
+    content = _content(
+        pipelines=[
+            mine.model_dump(mode="json", by_alias=True),
+            new_pipe.model_dump(mode="json", by_alias=True),
+        ],
+        agents=[
+            {**_agent_json(store, "build"), "prompt": "Prompt nuevo.", "skills": ["s1", "s2"]},
+            new_agent,
+        ],
+        skills=[
+            {"id": "s1", "text": _skill(name="New", body="nuevo")},
+            {"id": "s2", "text": _skill(name="Second", body="otro")},
+        ],
+    )
+    preview = env.bundles.preview(content)
+    assert all(item.action in ("create", "replace") for item in preview.items)
+
+    old_skill_raw = (env.config_dir / "skills" / "s1" / "SKILL.md").read_bytes()
+    old_agent_raw = (env.config_dir / "agents" / "build.json").read_bytes()
+    old_pipe_raw = (env.config_dir / "pipelines" / "mine.json").read_bytes()
+
+    original = docstore.atomic_write
+    calls = {"count": 0}
+
+    def failing(path: Path, data: bytes, mode: int = 0o600) -> None:
+        calls["count"] += 1
+        if calls["count"] == 5:  # first pipeline write, after skills and agents
+            raise OSError("simulated disk failure")
+        original(path, data, mode)
+
+    docstore.atomic_write = failing
+    try:
+        with pytest.raises(OSError):
+            env.bundles.apply(content, preview.preview_hash)
+    finally:
+        docstore.atomic_write = original
+
+    assert (env.config_dir / "skills" / "s1" / "SKILL.md").read_bytes() == old_skill_raw
+    assert not (env.config_dir / "skills" / "s2").exists()
+    assert (env.config_dir / "agents" / "build.json").read_bytes() == old_agent_raw
+    assert not (env.config_dir / "agents" / "newbie.json").exists()
+    assert (env.config_dir / "pipelines" / "mine.json").read_bytes() == old_pipe_raw
+    assert not (env.config_dir / "pipelines" / "newpipe.json").exists()
+
+    saved = env.bundles.apply(content, preview.preview_hash)
+    assert saved == [
+        SavedDoc(kind="skill", id="s1"),
+        SavedDoc(kind="skill", id="s2"),
+        SavedDoc(kind="agent", id="build"),
+        SavedDoc(kind="agent", id="newbie"),
+        SavedDoc(kind="pipeline", id="mine"),
+        SavedDoc(kind="pipeline", id="newpipe"),
+    ]
+    assert store.get_pipeline("mine")[0].name == "Mine Nueva"
+    assert store.get_pipeline("newpipe")[0].name == "Newpipe"
+    got, _, _, _ = store.get_agent("build")
+    assert got.prompt == "Prompt nuevo."

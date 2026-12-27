@@ -1,0 +1,546 @@
+"""Project documents: probing repositories and validating project settings."""
+from __future__ import annotations
+
+import os
+import re
+import unicodedata
+from collections.abc import Callable, Mapping, Sequence
+from dataclasses import dataclass
+from pathlib import Path
+from typing import Any
+
+from pydantic import ValidationError
+
+from . import config as config_module
+from . import gitflow, proc
+from .api.schema import Issue, PipelineDoc, ProjectDoc, ProjectDocInput, ProjectProbeResult
+from .config import Config
+from .docstore import (
+    DocStore,
+    Conflict,
+    Invalid,
+    NotFound,
+    _model_issues,
+    document_hash,
+    valid_id,
+)
+
+DEFAULT_INTEGRATION_BRANCH = "factory/integration"
+_GIT_TIMEOUT_S = 30.0
+_MAX_OUTPUT = 4 * 1024 * 1024
+_PIPELINE_FIELDS = (
+    ("pipeline", "work"),
+    ("research_pipeline", "research"),
+    ("devops_pipeline", "merge"),
+)
+
+
+class RepoError(Exception):
+    """The repository cannot be used by a project. `reason` is API data."""
+
+    def __init__(self, reason: str, message: str | None = None) -> None:
+        self.reason = reason
+        super().__init__(message or f"repository error: {reason}")
+
+
+class BadState(Exception):
+    """The project cannot change in its current state."""
+
+    def __init__(
+        self,
+        state: str,
+        allowed: Sequence[str] = (),
+        message: str | None = None,
+    ) -> None:
+        self.state = state
+        self.allowed = list(allowed)
+        super().__init__(message or f"bad state: {state}")
+
+
+@dataclass(frozen=True)
+class StoredProject:
+    doc: ProjectDoc
+    hash: str
+    issues: list[Issue]
+
+
+def _issue(path: str, code: str, message: str, *, severity: str = "error") -> Issue:
+    return Issue(path=path, code=code, message=message, severity=severity)
+
+
+def _slug(name: str) -> str:
+    normalized = (
+        unicodedata.normalize("NFKD", name).encode("ascii", "ignore").decode("ascii")
+    )
+    cleaned = re.sub(r"[^a-z0-9]+", "-", normalized.lower()).strip("-")
+    if not cleaned:
+        cleaned = "project"
+    if not cleaned[0].isalpha():
+        cleaned = "p-" + cleaned
+    cleaned = cleaned[:32].rstrip("-")
+    if not cleaned:
+        cleaned = "project"
+    if not cleaned[0].isalpha():
+        cleaned = ("p-" + cleaned)[:32].rstrip("-")
+    return cleaned
+
+
+def _unique_slug(base: str, existing: set[str]) -> str:
+    if base not in existing:
+        return base
+    suffix = 2
+    while True:
+        tail = f"-{suffix}"
+        prefix = base[: 32 - len(tail)].rstrip("-") or "p"
+        candidate = prefix + tail
+        if candidate not in existing:
+            return candidate
+        suffix += 1
+
+
+def _git(cwd: Path, args: Sequence[str], *, timeout_s: float = _GIT_TIMEOUT_S) -> proc.ProcResult:
+    argv = ["git", "--no-pager", "-C", str(cwd)]
+    for conf in gitflow._GLOBAL_FLAGS:
+        argv.extend(["-c", conf])
+    argv.extend(args)
+    return proc.run(
+        argv,
+        env=gitflow._env(),
+        cwd=cwd,
+        timeout_s=timeout_s,
+        max_output=_MAX_OUTPUT,
+    )
+
+
+def _inspect_repo(path: str | Path) -> tuple[str, list[str], str | None, bool]:
+    raw = os.fspath(path)
+    if not raw or "\0" in raw:
+        raise RepoError("not_git", "not a git repository")
+    real = os.path.realpath(raw)
+    if not os.path.isdir(real):
+        raise RepoError("not_git", "not a git repository")
+    if (
+        not (Path(real) / ".git").exists()
+        and (Path(real) / "HEAD").is_file()
+        and (Path(real) / "objects").is_dir()
+    ):
+        raise RepoError("bare", "bare repositories are not supported")
+    res = _git(Path(real), ["rev-parse", "--is-bare-repository", "--is-inside-work-tree"])
+    if res.timed_out or res.exit_code != 0:
+        raise RepoError("not_git", "not a git repository")
+    flags = [gitflow._decode(line).strip() for line in res.stdout.splitlines()]
+    if flags and flags[0] == "true":
+        raise RepoError("bare", "bare repositories are not supported")
+    if len(flags) < 2 or flags[1] != "true":
+        raise RepoError("not_git", "not a git work tree")
+    res = _git(Path(real), ["rev-parse", "--show-toplevel"])
+    if res.timed_out or res.exit_code != 0 or not res.stdout.strip():
+        raise RepoError("not_git", "not a git work tree")
+    repo = os.path.realpath(gitflow._line(res.stdout))
+    if not os.path.isdir(repo):
+        raise RepoError("not_git", "not a git work tree")
+    repo_path = Path(repo)
+    res = _git(repo_path, ["rev-parse", "--verify", "--quiet", "HEAD^{commit}"])
+    if res.timed_out or res.exit_code != 0 or not res.stdout.strip():
+        raise RepoError("no_commits", "the repository has no commits yet")
+    if _uses_lfs(repo_path):
+        raise RepoError("lfs", "repositories with filter attributes such as Git LFS are not supported")
+
+    res = _git(repo_path, ["for-each-ref", "--format=%(refname:short)", "refs/heads"])
+    if res.timed_out or res.exit_code != 0:
+        raise RepoError("not_git", "could not list branches")
+    branches = sorted(
+        line for line in (gitflow._decode(raw_line) for raw_line in res.stdout.splitlines()) if line
+    )
+    res = _git(repo_path, ["symbolic-ref", "--quiet", "--short", "HEAD"])
+    current_branch = (
+        gitflow._line(res.stdout) if not res.timed_out and res.exit_code == 0 else None
+    )
+    if current_branch == "":
+        current_branch = None
+    res = _git(repo_path, ["status", "--porcelain=v1", "-z", "--untracked-files=normal"])
+    if res.timed_out or res.exit_code != 0:
+        raise RepoError("not_git", "could not read the repository status")
+    dirty = bool(res.stdout)
+    return repo, branches, current_branch, dirty
+
+
+def _uses_lfs(repo: Path) -> bool:
+    if os.path.lexists(repo / ".lfsconfig"):
+        return True
+    res = _git(repo, ["ls-tree", "-r", "-z", "--full-tree", "HEAD"])
+    if res.timed_out or res.exit_code != 0:
+        return False
+    checked: set[str] = set()
+    for entry in res.stdout.split(b"\0"):
+        if not entry:
+            continue
+        meta, sep, raw_path = entry.partition(b"\t")
+        if not sep:
+            continue
+        path = gitflow._decode(raw_path)
+        if path.rsplit("/", 1)[-1] != ".gitattributes":
+            continue
+        parts = meta.split(b" ")
+        if len(parts) < 3 or parts[1] != b"blob":
+            continue
+        blob = gitflow._decode(parts[2])
+        if blob in checked:
+            continue
+        checked.add(blob)
+        blob_res = _git(repo, ["cat-file", "blob", blob])
+        if blob_res.timed_out or blob_res.exit_code != 0:
+            continue
+        if gitflow.GitWorkspace._attributes_use_filter(blob_res.stdout):
+            return True
+    return False
+
+
+def _default_branch(repo: Path, branches: Sequence[str], current: str | None) -> str | None:
+    res = _git(repo, ["symbolic-ref", "--quiet", "refs/remotes/origin/HEAD"])
+    if not res.timed_out and res.exit_code == 0:
+        target = gitflow._line(res.stdout).strip()
+        prefix = "refs/remotes/origin/"
+        if target.startswith(prefix):
+            name = target[len(prefix):]
+            if name:
+                return name
+    branch_set = set(branches)
+    for candidate in ("main", "master"):
+        if candidate in branch_set:
+            return candidate
+    return current
+
+
+def _branch_syntax_ok(name: str) -> bool:
+    if not isinstance(name, str) or not name or name.startswith("-") or "\0" in name:
+        return False
+    res = _git(Path("/"), ["check-ref-format", "--branch", name])
+    return not res.timed_out and res.exit_code == 0
+
+
+class ProjectStore:
+    """Project documents on top of a DocStore."""
+
+    def __init__(self, store: DocStore) -> None:
+        self.store = store
+
+    def _existing_ids(self) -> set[str]:
+        return set(self.store.list_json_ids("projects"))
+
+    def probe(self, path: str | Path) -> ProjectProbeResult:
+        repo, branches, current_branch, dirty = _inspect_repo(path)
+        name = Path(repo).name or "repo"
+        doc_id = _unique_slug(_slug(name), self._existing_ids())
+        target = _default_branch(Path(repo), branches, current_branch)
+        if target == DEFAULT_INTEGRATION_BRANCH:
+            target = None
+        defaults = self.store.config().default_pipelines
+        suggested = ProjectDoc(
+            schema=1,
+            id=doc_id,
+            name=name,
+            repo=repo,
+            mode="manual",
+            checks=[],
+            network=None,
+            extra_ro_paths=[],
+            integration_branch=DEFAULT_INTEGRATION_BRANCH,
+            target_branch=target,
+            pipeline=defaults.work,
+            research_pipeline=defaults.research,
+            devops_pipeline=defaults.merge,
+            try_command=None,
+            try_network=False,
+        )
+        return ProjectProbeResult(
+            repo=repo,
+            branches=branches,
+            current_branch=current_branch,
+            dirty=dirty,
+            suggested=suggested,
+        )
+
+    def _pipeline_kind(self, pipeline_id: str) -> str | None:
+        if not valid_id(pipeline_id):
+            return None
+        builtins = self.store.builtin_pipelines()
+        if pipeline_id in builtins:
+            return builtins[pipeline_id].kind
+        stored = self.store.read_json("pipelines", pipeline_id, PipelineDoc)
+        if isinstance(stored.doc, PipelineDoc):
+            return stored.doc.kind
+        return None
+
+    def _validate_doc(
+        self,
+        doc: ProjectDoc,
+        config: Config,
+        *,
+        report_branch_issues: bool = True,
+    ) -> list[Issue]:
+        issues: list[Issue] = []
+        if not valid_id(doc.id):
+            issues.append(_issue("id", "P1", f"El id '{doc.id}' del proyecto no es válido."))
+        if not doc.name.strip():
+            issues.append(_issue("name", "P2", "El nombre del proyecto no puede estar vacío."))
+        for field_name in ("integration_branch", "target_branch"):
+            branch = getattr(doc, field_name)
+            if branch is None:
+                continue
+            if not _branch_syntax_ok(branch):
+                if report_branch_issues:
+                    issues.append(
+                        _issue(
+                            field_name,
+                            "P3",
+                            f"La rama '{branch}' no es válida.",
+                        )
+                    )
+        if (
+            doc.target_branch is not None
+            and doc.target_branch == doc.integration_branch
+        ):
+            issues.append(
+                _issue(
+                    "target_branch",
+                    "P3",
+                    "La rama destino tiene que ser distinta de la rama de integración.",
+                )
+            )
+        for field_name, expected_kind in _PIPELINE_FIELDS:
+            pipeline_id = getattr(doc, field_name)
+            kind = self._pipeline_kind(pipeline_id)
+            if kind != expected_kind:
+                issues.append(
+                    _issue(
+                        field_name,
+                        "P4",
+                        f"El pipeline '{pipeline_id}' no existe o no es de tipo '{expected_kind}'.",
+                    )
+                )
+        path_error = False
+        for index, raw in enumerate(doc.extra_ro_paths):
+            if "\0" in raw:
+                path_error = True
+                issues.append(
+                    _issue(
+                        f"extra_ro_paths[{index}]",
+                        "P5",
+                        "La ruta extra no puede contener NUL.",
+                    )
+                )
+        if not path_error:
+            try:
+                config_module._validate_extra_ro_paths(
+                    list(doc.extra_ro_paths), "extra_ro_paths", None,
+                )
+            except (config_module.ConfigError, ValueError, OSError):
+                issues.append(
+                    _issue(
+                        "extra_ro_paths",
+                        "P5",
+                        "Alguna ruta extra no es válida: tiene que ser absoluta y no puede "
+                        "coincidir con, contener ni estar dentro del home, la configuración, "
+                        "el estado, el runtime ni '/'.",
+                    )
+                )
+            else:
+                config_real = os.path.realpath(str(self.store.config_dir))
+                for index, raw in enumerate(doc.extra_ro_paths):
+                    expanded = config_module._expand_path(raw, None)
+                    real = os.path.realpath(expanded)
+                    if config_module._overlaps(real, config_real):
+                        issues.append(
+                            _issue(
+                                f"extra_ro_paths[{index}]",
+                                "P5",
+                                "La ruta extra no puede coincidir con, contener ni estar "
+                                "dentro del directorio de configuración.",
+                            )
+                        )
+        for index, check in enumerate(doc.checks):
+            if not check.strip() or "\0" in check:
+                issues.append(
+                    _issue(
+                        f"checks[{index}]",
+                        "P6",
+                        "Cada check tiene que ser un texto no vacío sin NUL.",
+                    )
+                )
+        if doc.try_command is not None:
+            if not doc.try_command.strip() or "\0" in doc.try_command:
+                issues.append(
+                    _issue(
+                        "try_command",
+                        "P7",
+                        "El comando de prueba tiene que ser un texto no vacío sin NUL.",
+                    )
+                )
+        return issues
+
+    def _raise_bad_branch(self, doc: ProjectDoc) -> None:
+        for field_name in ("integration_branch", "target_branch"):
+            branch = getattr(doc, field_name)
+            if branch is not None and not _branch_syntax_ok(branch):
+                raise RepoError("branch", f"invalid branch name: {branch!r}")
+
+    def _duplicate_repo(self, repo: str, ignore_id: str | None = None) -> bool:
+        target = os.path.realpath(repo)
+        for project_id in self.store.list_json_ids("projects"):
+            if project_id == ignore_id:
+                continue
+            stored = self.store.read_json("projects", project_id, ProjectDoc)
+            if not isinstance(stored.doc, ProjectDoc):
+                continue
+            if os.path.realpath(stored.doc.repo) == target:
+                return True
+        return False
+
+    def add(
+        self,
+        doc: ProjectDocInput | ProjectDoc | Mapping[str, Any],
+    ) -> StoredProject:
+        with self.store.locked():
+            try:
+                if isinstance(doc, ProjectDoc):
+                    data = doc.model_dump(mode="json", by_alias=True)
+                    explicit_id: str | None = doc.id
+                elif isinstance(doc, ProjectDocInput):
+                    data = doc.model_dump(mode="json", by_alias=True)
+                    explicit_id = None
+                elif isinstance(doc, Mapping):
+                    raw = dict(doc)
+                    if "id" in raw:
+                        parsed = ProjectDoc.model_validate(raw)
+                        data = parsed.model_dump(mode="json", by_alias=True)
+                        explicit_id = parsed.id
+                    else:
+                        parsed_in = ProjectDocInput.model_validate(raw)
+                        data = parsed_in.model_dump(mode="json", by_alias=True)
+                        explicit_id = None
+                else:
+                    raise TypeError("project document must be a model or mapping")
+            except ValidationError as exc:
+                raise Invalid(_model_issues(exc)) from None
+
+            if explicit_id is not None:
+                if not valid_id(explicit_id):
+                    raise Invalid([
+                        _issue("id", "P1", f"El id '{explicit_id}' del proyecto no es válido.")
+                    ])
+                if os.path.lexists(self.store.json_path("projects", explicit_id)):
+                    raise Invalid([
+                        _issue("id", "P1", f"Ya existe un proyecto con el id '{explicit_id}'.")
+                    ])
+                doc_id = explicit_id
+            else:
+                name = str(data.get("name", ""))
+                repo_hint = str(data.get("repo", ""))
+                base_name = name if name.strip() else (Path(repo_hint).name or "project")
+                doc_id = _unique_slug(_slug(base_name), self._existing_ids())
+            data["id"] = doc_id
+            try:
+                parsed_doc = ProjectDoc.model_validate(data)
+            except ValidationError as exc:
+                raise Invalid(_model_issues(exc)) from None
+
+            repo, _branches, _current, _dirty = _inspect_repo(parsed_doc.repo)
+            if self._duplicate_repo(repo):
+                raise RepoError("duplicate", "a project already uses this repository")
+            parsed_doc = parsed_doc.model_copy(update={"repo": repo})
+            self._raise_bad_branch(parsed_doc)
+            issues = self._validate_doc(parsed_doc, self.store.config())
+            if any(issue.severity == "error" for issue in issues):
+                raise Invalid(issues)
+            self.store.write_json_unlocked("projects", parsed_doc.id, parsed_doc)
+            return StoredProject(
+                doc=parsed_doc,
+                hash=document_hash(parsed_doc),
+                issues=issues,
+            )
+
+    def update(
+        self,
+        doc: ProjectDoc,
+        base_hash: str,
+        has_worktrees: Callable[[str], bool] | None = None,
+    ) -> StoredProject:
+        with self.store.locked():
+            stored = self.store.read_json("projects", doc.id, ProjectDoc)
+            if not stored.exists:
+                raise NotFound("project", doc.id)
+            if not isinstance(stored.doc, ProjectDoc):
+                raise Invalid(stored.issues)
+            old = stored.doc
+            current_hash = document_hash(old)
+            if base_hash != current_hash:
+                raise Conflict(current_hash)
+
+            issues: list[Issue] = []
+            if doc.repo != old.repo:
+                issues.append(
+                    _issue(
+                        "repo", "P8",
+                        "No se puede cambiar el repositorio de un proyecto.",
+                    )
+                )
+            self._raise_bad_branch(doc)
+            issues.extend(self._validate_doc(doc, self.store.config()))
+            if doc.integration_branch != old.integration_branch:
+                if has_worktrees is not None and has_worktrees(doc.id):
+                    raise BadState(
+                        "worktrees", [],
+                        "integration branch cannot change while tickets have worktrees",
+                    )
+            if any(issue.severity == "error" for issue in issues):
+                raise Invalid(issues)
+            self.store.write_json_unlocked("projects", doc.id, doc)
+            return StoredProject(
+                doc=doc,
+                hash=document_hash(doc),
+                issues=issues,
+            )
+
+    def remove(self, project_id: str) -> None:
+        if not valid_id(project_id):
+            raise NotFound("project", project_id)
+        with self.store.locked():
+            stored = self.store.read_json("projects", project_id, ProjectDoc)
+            if not stored.exists:
+                raise NotFound("project", project_id)
+            self.store._delete_json_unlocked("projects", project_id)
+
+    def list(self) -> list[StoredProject]:
+        config = self.store.config()
+        result: list[StoredProject] = []
+        for project_id in self.store.list_json_ids("projects"):
+            stored = self.store.read_json("projects", project_id, ProjectDoc)
+            if not isinstance(stored.doc, ProjectDoc):
+                continue
+            doc = stored.doc
+            issues = self._validate_doc(doc, config)
+            result.append(
+                StoredProject(
+                    doc=doc,
+                    hash=document_hash(doc),
+                    issues=issues,
+                )
+            )
+        return result
+
+    def get(self, project_id: str) -> StoredProject:
+        if not valid_id(project_id):
+            raise NotFound("project", project_id)
+        stored = self.store.read_json("projects", project_id, ProjectDoc)
+        if not stored.exists:
+            raise NotFound("project", project_id)
+        if not isinstance(stored.doc, ProjectDoc):
+            raise Invalid(stored.issues)
+        doc = stored.doc
+        issues = self._validate_doc(doc, self.store.config())
+        return StoredProject(
+            doc=doc,
+            hash=document_hash(doc),
+            issues=issues,
+        )

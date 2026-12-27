@@ -48,6 +48,24 @@ def proposal_ref(ticket_id: str) -> str:
     return f"refs/factory-graph/merge/{ticket_id}"
 
 
+def merge_plan(merge: Merge, integration_branch: str) -> dict[str, Any]:
+    """What a lead would have written. The parts were planned and reviewed one by one."""
+    into, work = merge.target_branch, integration_branch
+    return {
+        "summary": f"Bring the new commits of {into} into the finished work of {work}, so that {into} can "
+                   "advance to the result.",
+        "acceptance_criteria": [
+            f"Everything {into} and {work} do on their own still works together.",
+            "Nothing changes beyond what joining both sides needs.",
+        ],
+        "roles": [],
+        "build_task": f"Resolve the conflicts between {into} and {work} and keep the intent of both sides.",
+        "commit_message": f"Merge {into} into {work}",
+        "question": None,
+        "follow_ups": [],
+    }
+
+
 class MergeWorkspace(GitWorkspace):
     """The Workspace of a merge ticket: it starts at the finished work and "integrates" the user's branch
     into itself. The engine needs no special case, and the user's branch is only read."""
@@ -123,7 +141,10 @@ class MergeDesk:
             ticket = self.queue.get(merge.ticket_id)
             if ticket is not None and ticket.state == "cancelled":
                 return self._set(merge, state="discarded")
-            return merge
+            if ticket is None or ticket.state != "done":
+                return merge
+            self.finished(ticket)           # its worker died before it could say so
+            merge = self.queue.get_merge(ticket.id) or merge
         assert merge.merge_sha is not None and tips.target is not None
         if git._is_ancestor(git.repo, merge.merge_sha, tips.target):
             return self._set(merge, state="merged")

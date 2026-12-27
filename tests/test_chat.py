@@ -12,6 +12,8 @@ from factory_graph import chat
 from factory_graph.api import h_chat, server
 from factory_graph.api.schema import METHODS
 from factory_graph.api.server import HANDLERS, RpcError
+from factory_graph import docstore
+from factory_graph.api.errors import translate
 from factory_graph.chat import ChatStore, UnknownError, check_proposal
 from factory_graph.queue import StateError, TicketQueue
 
@@ -116,16 +118,30 @@ class Api:
     def __init__(self, queue: TicketQueue) -> None:
         self.kicks = 0
         self.cancelled: list[str] = []
-        scheduler = types.SimpleNamespace(kick=self._kick, cancel_job=self.cancelled.append)
-        projects = types.SimpleNamespace(list=lambda: [types.SimpleNamespace(id="web")])
+        self.store = ChatStore(queue)
+        scheduler = types.SimpleNamespace(kick=self._kick, cancel_job=self._cancel)
+        projects = types.SimpleNamespace(get=self._project)
         context = types.SimpleNamespace(queue=queue, scheduler=scheduler, projects=projects)
         self.ctx = server.RequestContext(server=None, connection=None, context=context)  # type: ignore[arg-type]
 
     def _kick(self) -> None:
         self.kicks += 1
 
+    def _cancel(self, job_id: str) -> None:
+        self.cancelled.append(job_id)
+        self.store.end_job(job_id, "cancelled")
+
+    @staticmethod
+    def _project(project_id: str) -> Any:
+        if project_id != "web":
+            raise docstore.NotFound("project", project_id)
+
     async def call(self, method: str, **params: Any) -> Any:
-        return await h_chat._call(self.ctx, method, METHODS[method].params.model_validate(params))
+        try:
+            return await h_chat._call(self.ctx, method, METHODS[method].params.model_validate(params))
+        except Exception as exc:
+            # What the server does with an error of the core.
+            raise (translate(exc) or exc) from exc
 
     def __call__(self, method: str, **params: Any) -> Any:
         return asyncio.run(self.call(method, **params))

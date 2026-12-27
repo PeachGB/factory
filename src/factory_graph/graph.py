@@ -3,22 +3,32 @@ from __future__ import annotations
 
 import json
 import os
-from collections.abc import Callable, Mapping
+import queue
+import threading
+from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass
+from fnmatch import fnmatchcase
+from functools import lru_cache
+from importlib import resources
 from pathlib import Path
 from typing import Any, Protocol, TypedDict
 
 from langgraph.graph import END, START, StateGraph
 from langgraph.types import interrupt
 
+from .config import ROLE_OUTPUT
 from .contracts import (
     OUTPUT_MODELS,
     Access,
+    ChangesPort,
     Checks,
     FollowUps,
     Harness,
     ModelRef,
+    NullChanges,
+    NullRecorder,
     Output,
+    RecorderPort,
     RoleRequest,
     RoleResult,
     Status,
@@ -28,6 +38,8 @@ from .contracts import (
     WorkspaceInfo,
     WorktreeRepairable,
 )
+from .pipeline import Compiled, reachable
+from .pipeline import compile as compile_pipeline
 
 def _disable_tracing() -> None:
     # Tracing would upload prompts, diffs and state. Always off inside the worker process.
@@ -38,7 +50,7 @@ def _disable_tracing() -> None:
 
 _disable_tracing()
 
-RECURSION_LIMIT = 500
+RECURSION_LIMIT = 2000     # a safety net, not the bound: rounds are
 SYNC_MOVED_MAX = 5
 TREE_CHANGED_QUESTION = (
     "A read-only/verify role changed the worktree snapshot; enforcement may have failed. "
@@ -82,6 +94,7 @@ def _identity_redact(text: str) -> str:
 
 @dataclass(frozen=True)
 class GraphDeps:
+    """Harness, model, prompt and settings are looked up by node key: the node's id, or "lead" for the lead."""
     harness_for: Callable[[str], Harness]
     model_for: Callable[[str], ModelRef]
     prompt_for: Callable[[str], str]
@@ -92,6 +105,72 @@ class GraphDeps:
     check_timeout_s: int
     roles: Mapping[str, RoleLike]
     redact: Callable[[str], str] = _identity_redact
+    recorder: RecorderPort = NullRecorder()
+    changes: ChangesPort = NullChanges()
+    # Asked each time the gate is reached, so switching the project to manual also holds a running ticket.
+    approval_required: Callable[[], bool] = lambda: False
+    escalated_harness_for: Callable[[str], Harness | None] = lambda key: None
+
+
+class Flow:
+    """A compiled pipeline, plus what the engine asks about its nodes."""
+
+    def __init__(self, compiled: Compiled) -> None:
+        self.nodes = compiled.nodes
+        self.edges = compiled.edges
+        self.entry = compiled.entry
+        self.terminal = compiled.terminal
+        self.fixer = compiled.fixer
+        self.writers = compiled.writers
+        self.groups = compiled.groups
+        self.must_accept = compiled.must_accept
+        self.roles = compiled.roles
+        self.kind = compiled.doc.kind
+        self.checks = next((n.id for n in compiled.doc.nodes if n.type == "checks"), None)
+        before: set[str] = set(self.nodes)
+        if self.checks is not None:
+            links: dict[str, list[str]] = {}
+            for (source, _on), target in self.edges.items():
+                links.setdefault(source, []).append(target)
+            before = reachable({n: links.get(n, []) for n in self.nodes}, self.entry, {self.checks})
+        reports = [
+            n.id for n in compiled.doc.nodes
+            if n.type == "agent" and n.id not in self.writers and self.roles[n.id] != "lead"
+            and self.output(n.id) is Output.REPORT
+        ]
+        self.pre_reports = tuple(r for r in reports if (self.nodes[r].group or r) in before)
+        self.post_reports = tuple(r for r in reports if r not in self.pre_reports)
+        self.agent_keys = tuple(self.key(n.id) for n in compiled.doc.nodes if n.type == "agent")
+
+    def output(self, node: str) -> Output:
+        return ROLE_OUTPUT[self.roles[node]]
+
+    def key(self, node: str) -> str:
+        """What the state, the settings and the sessions of an agent node are filed under."""
+        return "lead" if self.roles.get(node) == "lead" else node
+
+    def node(self, key: str) -> str:
+        return self.entry if key == "lead" else key
+
+    def role(self, key: str) -> str:
+        return self.roles[self.node(key)]
+
+    def agent(self, key: str) -> str:
+        return self.nodes[self.node(key)].agent
+
+    def is_agent(self, name: str) -> bool:
+        node = self.nodes.get(name)
+        return node is not None and node.type == "agent"
+
+
+@lru_cache(maxsize=1)
+def classic() -> Flow:
+    """The pipeline of tickets that carry none: the fixed graph of the first version."""
+    from . import config
+    from .agents import builtin_agents
+
+    text = resources.files("factory_graph").joinpath("builtin", "pipelines", "classic.json").read_text("utf-8")
+    return Flow(compile_pipeline(json.loads(text), builtin_agents(config.defaults())))
 
 
 class GraphState(TypedDict, total=False):
@@ -134,11 +213,24 @@ class GraphState(TypedDict, total=False):
     commit_sha: str | None
     commit_error: str | None
     commit_refusals: int
-    sync_route: str | None
-    integrate_route: str | None
     last: dict[str, Any] | None
     finished: bool
     result: dict[str, Any] | None
+    # Since pipelines are documents. Read with .get: older checkpoints do not have them.
+    kind: str
+    template: str
+    priority: str
+    assumptions: list[str]
+    steps: int
+    outcome: str | None
+    redirect: str | None
+    changes: list[dict[str, Any]]
+    answers: dict[str, dict[str, str]]
+    builders: list[str]
+    rejections: int
+    approval: dict[str, Any] | None
+    reported_tree: str | None
+    integrated_base: str | None
 
 
 def initial_state(
@@ -148,7 +240,14 @@ def initial_state(
     details: str,
     repo: str | Path,
     checks: list[str] | tuple[str, ...],
+    *,
+    kind: str = "work",
+    template: str = "free",
+    priority: str = "normal",
+    assumptions: Sequence[str] = (),
+    plan: Mapping[str, Any] | None = None,
 ) -> dict[str, Any]:
+    """`plan` is for kinds without a lead: a merge ticket knows its task from the start."""
     return {
         "ticket_id": str(ticket_id),
         "generation": int(generation),
@@ -167,7 +266,7 @@ def initial_state(
         "tree": None,
         "checked_tree": None,
         "approved_tree": None,
-        "plan": None,
+        "plan": None if plan is None else dict(plan),
         "plan_guidance": [],
         "feedback": [],
         "notes": {},
@@ -189,11 +288,23 @@ def initial_state(
         "commit_sha": None,
         "commit_error": None,
         "commit_refusals": 0,
-        "sync_route": None,
-        "integrate_route": None,
         "last": None,
         "finished": False,
         "result": None,
+        "kind": str(kind),
+        "template": str(template),
+        "priority": str(priority),
+        "assumptions": [str(a) for a in assumptions],
+        "steps": 0,
+        "outcome": None,
+        "redirect": None,
+        "changes": [],
+        "answers": {},
+        "builders": [],
+        "rejections": 0,
+        "approval": None,
+        "reported_tree": None,
+        "integrated_base": None,
     }
 
 
@@ -224,6 +335,8 @@ def outcome(state: Mapping[str, Any] | None) -> tuple[str, str] | None:
     sha = state.get("integrated_sha")
     if sha:
         return ("integrated", str(sha))
+    if state.get("reported_tree"):
+        return ("reported", str(state["reported_tree"]))
     reason = state.get("failed_reason")
     if reason:
         return ("failed", str(reason))
@@ -249,9 +362,10 @@ def _session_id(state: Mapping[str, Any], role: str, key: str) -> str:
     return f"{state['ticket_id']}-g{state['generation']}-{role}-{key}-{attempt}"
 
 
-def _bumped_attempts(state: Mapping[str, Any], role: str) -> dict[str, int]:
+def _bumped_attempts(state: Mapping[str, Any], *keys: str) -> dict[str, int]:
     attempts = dict(state.get("attempts") or {})
-    attempts[role] = int(attempts.get(role, 0)) + 1
+    for key in keys:
+        attempts[key] = int(attempts.get(key, 0)) + 1
     return attempts
 
 
@@ -289,18 +403,31 @@ def _parse_output(result: RoleResult, output: Output) -> dict[str, Any] | None:
 
 def _ticket_text(state: Mapping[str, Any]) -> str:
     details = str(state.get("details") or "").strip()
-    head = f"Ticket {state['ticket_id']}: {state['title']}"
-    return f"{head}\n\n{details}" if details else head
+    parts = [f"Ticket {state['ticket_id']}: {state['title']}"]
+    if details:
+        parts.append(details)
+    for heading, items in (
+        ("Assumptions agreed with the user", state.get("assumptions") or []),
+        ("Answers from the user", [
+            f"{a['question']}\nAnswer: {a['text']}" for a in (state.get("answers") or {}).values()
+        ]),
+        ("Changes requested by the user", [c["text"] for c in state.get("changes") or []]),
+    ):
+        if items:
+            parts.append(f"{heading}:\n" + "\n".join("- " + _indent_continuations(i, "  ") for i in items))
+    return "\n\n".join(parts)
 
 
 def _plan_text(plan: Mapping[str, Any] | None) -> str:
     if not plan:
         return "No plan."
     criteria = "\n".join(f"- {c}" for c in (plan.get("acceptance_criteria") or []))
+    assumptions = "".join(f"- {a}\n" for a in (plan.get("assumptions") or []))
     return (
         f"Summary: {plan.get('summary', '')}\n"
         f"Acceptance criteria:\n{criteria}\n"
-        f"Build task: {plan.get('build_task', '')}\n"
+        + (f"Assumptions of the lead:\n{assumptions}" if assumptions else "")
+        + f"Build task: {plan.get('build_task', '')}\n"
         f"Commit message: {plan.get('commit_message', '')}"
     )
 
@@ -447,9 +574,6 @@ def _ask_update(resume_to: str, payload: dict[str, Any], **extra: Any) -> dict[s
     return updates
 
 
-PRE_REPORT_ROLES = ("product", "architect", "design")
-
-
 def _reports_text(
     state: Mapping[str, Any], roles: tuple[str, ...], heading: str = "Reports"
 ) -> str:
@@ -505,120 +629,98 @@ def _worktree_repair_updates(
     }
 
 
-def _next_pre(state: Mapping[str, Any], current: str | None) -> str:
-    roles = _plan_roles(state)
-    order = ("product", "architect", "design")
-    start = 0 if current is None else order.index(current) + 1
-    for role in order[start:]:
-        if role in roles:
-            return role
-    return "build"
+# --- routing ----------------------------------------------------------------
+#
+# Every node leaves an `outcome`; the document says where that leads. `ask`, `redirect` and `worktree_repair`
+# come first: they are the engine's and no drawing shows them.
+
+GATE = "approval"          # the approval that manual mode puts in front of the commit
 
 
-def _next_verifier(state: Mapping[str, Any]) -> str:
-    roles = _plan_roles(state)
+def _unplanned(flow: Flow, node: str, state: Mapping[str, Any]) -> bool:
+    return bool(flow.nodes[node].optional) and flow.roles[node] not in _plan_roles(state)
+
+
+def _accepted(state: Mapping[str, Any], key: str, tree: Any) -> bool:
+    entry = (state.get("verdicts") or {}).get(key)
+    return bool(tree and entry and entry.get("tree") == tree and _is_accept(entry.get("verdict") or {}))
+
+
+def _agent_done(flow: Flow, node: str, state: Mapping[str, Any]) -> bool:
+    """Has this node nothing to do for the current tree?"""
+    if node in flow.writers or flow.roles[node] == "lead":
+        return False
+    if _unplanned(flow, node, state):
+        return True
     tree = state.get("tree")
-    verdicts = state.get("verdicts") or {}
-    reports = state.get("reports") or {}
-    for role in ("qa", "security", "release", "review"):
-        if role != "review" and role not in roles:
-            continue
-        if role == "release":
-            entry = reports.get("release")
-            if entry and entry.get("tree") == tree:
-                continue
-        else:
-            entry = verdicts.get(role)
-            if entry and entry.get("tree") == tree and _is_accept(entry.get("verdict") or {}):
-                continue
-        return role
-    return "commit"
+    if flow.output(node) is Output.VERDICT:
+        return _accepted(state, node, tree)
+    entry = (state.get("reports") or {}).get(node)
+    return bool(node in flow.post_reports and tree and entry and entry.get("tree") == tree)
+
+
+def _skipped_outcome(flow: Flow, name: str, state: Mapping[str, Any]) -> str | None:
+    node = flow.nodes[name]
+    if node.type == "agent" and _agent_done(flow, name, state):
+        return "accept" if flow.output(name) is Output.VERDICT else "ok"
+    if node.type == "group" and all(_agent_done(flow, m, state) for m in flow.groups[name]):
+        return "accept"
+    if node.type == "question" and name in (state.get("answers") or {}):
+        return "answered"
+    if node.type == "approval" and _approved(state, state.get("tree")):
+        return "approved"
+    return None
+
+
+def _approved(state: Mapping[str, Any], tree: Any) -> bool:
+    return bool(tree) and (state.get("approval") or {}).get("tree") == tree
+
+
+def _resolve(deps: GraphDeps, flow: Flow, target: str, state: Mapping[str, Any]) -> str:
+    """The next node that has work to do. Ends: a node with write access is never skipped, and without
+    those the document has no cycle (V5)."""
+    while (outcome_ := _skipped_outcome(flow, target, state)) is not None:
+        target = flow.edges[target, outcome_]
+    if flow.nodes[target].type == "integrate":
+        return GATE if deps.approval_required() else "commit"
+    return target
+
+
+def _route(deps: GraphDeps, flow: Flow, name: str, state: Mapping[str, Any]) -> str:
+    if state.get("ask"):
+        return "ask"
+    if state.get("redirect"):
+        return str(state["redirect"])
+    if state.get("worktree_repair") and flow.fixer:
+        return flow.fixer
+    result = str(state.get("outcome") or "")
+    if result == "again":
+        return name
+    engine = {
+        ("prepare", "ok"): flow.entry,
+        (GATE, "approved"): "commit",
+        ("commit", "ok"): "sync",
+        ("sync", "ok"): "integrate",
+        ("sync", "changed"): flow.checks,
+        ("integrate", "moved"): "sync",
+        ("integrate", "integrated"): "finish",
+        (flow.terminal, "reported"): "finish",
+    }.get((name, result))
+    if engine is not None:
+        return engine
+    if name == flow.checks and result == "pass" and state.get("checks_mode") == "merge" and state.get("checks"):
+        # Reviewed work merged cleanly with reviewed work, and the checks pass on the result.
+        return "integrate"
+    return _resolve(deps, flow, flow.edges[flow.terminal if name == "sync" else name, result], state)
+
+
+def _route_after_ask(state: GraphState) -> str:
+    if state.get("failed_reason"):
+        return "finish"
+    return str(state.get("resume_to") or "finish")
 
 
 # --- routing ----------------------------------------------------------------
-
-def _route_after_prepare(state: GraphState) -> str:
-    if state.get("ask"):
-        return "ask"
-    return "build" if state.get("worktree_repair") else "plan"
-
-
-def _route_after_plan(state: GraphState) -> str:
-    if state.get("ask"):
-        return "ask"
-    if state.get("worktree_repair"):
-        return "build"
-    return _next_pre(state, None)
-
-
-def _route_after_pre(state: GraphState, role: str) -> str:
-    if state.get("ask"):
-        return "ask"
-    if state.get("worktree_repair"):
-        return "build"
-    return _next_pre(state, role)
-
-
-def _route_after_build(state: GraphState) -> str:
-    if state.get("ask"):
-        return "ask"
-    if state.get("worktree_repair"):
-        return "build"
-    return "checks"
-
-
-def _route_after_checks(state: GraphState) -> str:
-    if state.get("ask"):
-        return "ask"
-    if state.get("worktree_repair"):
-        return "build"
-    result = state.get("checks_result") or {}
-    if not result.get("passed"):
-        return "build"
-    if state.get("checks_mode") == "merge":
-        if list(state.get("checks") or []):
-            return "integrate"
-        return _next_verifier(state)
-    return _next_verifier(state)
-
-
-def _route_after_verifier(state: GraphState, role: str) -> str:
-    if state.get("ask"):
-        return "ask"
-    if state.get("worktree_repair"):
-        return "build"
-    last = state.get("last") or {}
-    if last.get("role") == role:
-        if last.get("kind") == "invalid":
-            return role
-        if last.get("kind") == "reject":
-            return "build"
-    return _next_verifier(state)
-
-
-def _route_after_commit(state: GraphState) -> str:
-    if state.get("ask"):
-        return "ask"
-    if state.get("worktree_repair"):
-        return "build"
-    return "checks" if state.get("commit_error") else "sync"
-
-
-def _route_after_sync(state: GraphState) -> str:
-    if state.get("ask"):
-        return "ask"
-    if state.get("worktree_repair"):
-        return "build"
-    return str(state.get("sync_route") or "integrate")
-
-
-def _route_after_integrate(state: GraphState) -> str:
-    if state.get("ask"):
-        return "ask"
-    if state.get("worktree_repair"):
-        return "build"
-    return str(state.get("integrate_route") or "finish")
-
 
 def _route_after_ask(state: GraphState) -> str:
     if state.get("failed_reason"):
@@ -653,48 +755,91 @@ def _redact_result(deps: GraphDeps, result: RoleResult) -> RoleResult:
     )
 
 
+def _limit_reason(deps: GraphDeps, key: str, result: RoleResult) -> str:
+    parts = [str(h) for h in (result.handovers or ()) if str(h)]
+    if result.error:
+        error_text = str(result.error)
+        parts.append(f"{result.model}: {error_text}" if result.model else error_text)
+    elif result.text:
+        parts.append(str(result.text))
+    return deps.redact("; ".join(parts or [f"{key} unavailable"]))
+
+
+def _request(
+    deps: GraphDeps, state: Mapping[str, Any], key: str, session_key: str, task: str,
+) -> RoleRequest:
+    settings = deps.roles[key]
+    return RoleRequest(
+        ticket_id=str(state["ticket_id"]),
+        role=key,
+        instructions=deps.prompt_for(key),
+        task=task,
+        cwd=Path(str(state["ws_path"])),
+        access=settings.access,
+        output=settings.output,
+        session_id=_session_id(state, key, session_key),
+        model=deps.model_for(key),
+        timeout_s=int(settings.timeout_s),
+        max_turns=int(settings.max_turns),
+    )
+
+
+def _harness(deps: GraphDeps, state: Mapping[str, Any], key: str) -> Harness:
+    settings = deps.roles[key]
+    if settings.access is Access.WRITE:
+        after = int(getattr(settings, "escalate_after", 2))
+        if int(state.get("rejections") or 0) >= after:
+            stronger = deps.escalated_harness_for(key)
+            if stronger is not None:
+                return stronger
+    return deps.harness_for(key)
+
+
+_RUN_STATE = {Status.OK: "ok", Status.LIMIT: "limit", Status.TIMEOUT: "timeout"}
+
+
+def _execute(deps: GraphDeps, flow: Flow, state: Mapping[str, Any], request: RoleRequest) -> RoleResult:
+    """One role run with its record. Safe in a thread of a group."""
+    deps.recorder.run_started(
+        key=request.session_id, ticket_id=request.ticket_id, generation=int(state["generation"]),
+        node=flow.node(request.role), agent=flow.agent(request.role), role=flow.role(request.role),
+        round=int(state.get("round") or 0), tree=state.get("tree"),
+    )
+    result = _redact_result(deps, _harness(deps, state, request.role).run(request))
+    output = _parse_output(result, request.output)
+    run_state = _RUN_STATE.get(result.status, "failed")
+    error = result.error
+    if run_state == "ok" and output is None:
+        run_state, error = "failed", f"invalid or missing {request.output.value}"
+    deps.recorder.run_finished(
+        request.session_id, state=run_state, model=result.model, handovers=result.handovers,
+        output=output, error=error, usage=result.usage,
+    )
+    return result
+
+
 def _run_role(
     deps: GraphDeps,
+    flow: Flow,
     state: Mapping[str, Any],
     role: str,
     key: str,
     task: str,
 ) -> tuple[RoleRequest, RoleResult, str | None, str | None, str]:
-    settings = deps.roles[role]
-    session_id = _session_id(state, role, key)
-    request = RoleRequest(
-        ticket_id=str(state["ticket_id"]),
-        role=role,
-        instructions=deps.prompt_for(role),
-        task=task,
-        cwd=Path(str(state["ws_path"])),
-        access=settings.access,
-        output=settings.output,
-        session_id=session_id,
-        model=deps.model_for(role),
-        timeout_s=int(settings.timeout_s),
-        max_turns=int(settings.max_turns),
-    )
+    request = _request(deps, state, role, key, task)
     ws = _ws(state)
     before: str | None = None
-    if settings.access is not Access.WRITE:
+    if request.access is not Access.WRITE:
         before = deps.workspace.snapshot(ws)
-    result = _redact_result(deps, deps.harness_for(role).run(request))
+    result = _execute(deps, flow, state, request)
     after: str | None = None
     if before is not None:
         after = deps.workspace.snapshot(ws)
     if result.status is Status.LIMIT and (before is None or after == before):
-        parts = [str(h) for h in (result.handovers or ()) if str(h)]
-        if result.error:
-            error_text = str(result.error)
-            parts.append(f"{result.model}: {error_text}" if result.model else error_text)
-        elif result.text:
-            parts.append(str(result.text))
-        if not parts:
-            parts.append(f"{role} unavailable")
-        reason = deps.redact("; ".join(parts))
-        raise ProvidersUnavailable(reason, permanent=bool(getattr(result, "permanent", False)))
-    return request, result, before, after, session_id
+        raise ProvidersUnavailable(
+            _limit_reason(deps, role, result), permanent=bool(getattr(result, "permanent", False)),
+        )
+    return request, result, before, after, request.session_id
 
 
 def _run_entry(request: RoleRequest, result: RoleResult) -> dict[str, Any]:
@@ -723,6 +868,7 @@ def _append_run(state: Mapping[str, Any], run: dict[str, Any]) -> list[dict[str,
 
 
 def _role_failed_updates(
+    flow: Flow,
     state: Mapping[str, Any],
     role: str,
     result: RoleResult,
@@ -748,39 +894,36 @@ def _role_failed_updates(
     }
     if runs is not None:
         extra["runs"] = runs
-    return _ask_update("plan" if role == "lead" else role, payload, **extra)
+    return _ask_update(flow.node(role), payload, **extra)
+
+
+def _back_to_checks() -> dict[str, Any]:
+    """Nothing said about the old tree counts any more."""
+    return {"checks_mode": "review", "verdicts": {}, "approved_tree": None}
 
 
 def _tree_changed_updates(
-    state: Mapping[str, Any],
+    flow: Flow,
     role: str,
     updates: dict[str, Any],
     before: str | None,
     after: str | None,
+    *,
+    roles: Sequence[str] = (),
 ) -> dict[str, Any]:
-    payload = _ask_payload(
-        "tree_changed",
-        TREE_CHANGED_QUESTION,
-        {"role": role, "tree_before": before, "tree_after": after},
-    )
-    if role == "lead":
-        resume_to = "plan"
-    elif role in PRE_REPORT_ROLES:
-        resume_to = role
-    else:
-        resume_to = "checks"
+    context: dict[str, Any] = {"role": role, "tree_before": before, "tree_after": after}
+    if roles:
+        context["roles"] = list(roles)
+    payload = _ask_payload("tree_changed", TREE_CHANGED_QUESTION, context)
+    own = role == "lead" or role in flow.pre_reports or flow.checks is None
     result = dict(updates)
     result.update({
         "ask": payload,
-        "resume_to": resume_to,
+        "resume_to": flow.node(role) if own else flow.checks,
         "last": {"role": role, "kind": "tree_changed"},
     })
-    if resume_to == "checks":
-        result.update({
-            "checks_mode": "review",
-            "verdicts": {},
-            "approved_tree": None,
-        })
+    if not own:
+        result.update(_back_to_checks())
     return result
 
 
@@ -790,7 +933,8 @@ def _tree_changed(before: str | None, after: str | None) -> bool:
 
 # --- nodes ------------------------------------------------------------------
 
-def _prepare(deps: GraphDeps, state: GraphState) -> dict[str, Any]:
+def _prepare(deps: GraphDeps, state: GraphState, flow: Flow | None = None) -> dict[str, Any]:
+    flow = flow or classic()
     info = deps.workspace.prepare(str(state["ticket_id"]), str(state["title"]), Path(str(state["repo"])))
     round_limit = state.get("round_limit")
     conflict_limit = state.get("conflict_limit")
@@ -798,15 +942,21 @@ def _prepare(deps: GraphDeps, state: GraphState) -> dict[str, Any]:
         "ws_path": str(info.path),
         "ws_branch": str(info.branch),
         "ws_base": str(info.base_sha),
-        "round_limit": int(deps.limits.build_rounds) if round_limit is None else int(round_limit),
+        "round_limit": _rounds(deps, flow) if round_limit is None else int(round_limit),
         "conflict_limit": (
             int(deps.limits.conflict_rounds) if conflict_limit is None else int(conflict_limit)
         ),
+        "outcome": "ok",
         "last": {"node": "prepare", "kind": "ok"},
     }
 
 
-def _plan_node(deps: GraphDeps, state: GraphState) -> dict[str, Any]:
+def _rounds(deps: GraphDeps, flow: Flow) -> int:
+    """Rounds the user grants at a time. Each node with write access spends one when it runs."""
+    return int(deps.limits.build_rounds) * max(1, len(flow.writers))
+
+
+def _plan_node(deps: GraphDeps, flow: Flow, state: GraphState) -> dict[str, Any]:
     guidance = list(state.get("plan_guidance") or [])
     guidance_block = ""
     if guidance:
@@ -818,23 +968,25 @@ def _plan_node(deps: GraphDeps, state: GraphState) -> dict[str, Any]:
         + _join_notes(state, "lead", "Notes")
         + "Produce a plan. Ask a question only when a human decision is required first."
     )
-    request, result, before, after, session_id = _run_role(deps, state, "lead", str(state.get("round") or 0), task)
+    request, result, before, after, session_id = _run_role(
+        deps, flow, state, "lead", str(state.get("round") or 0), task
+    )
     run = _run_entry(request, result)
     runs = _append_run(state, run)
     if _tree_changed(before, after):
         return _tree_changed_updates(
-            state,
+            flow,
             "lead",
             {"attempts": _bumped_attempts(state, "lead"), "runs": runs},
             before,
             after,
         )
     if result.status is not Status.OK:
-        return _role_failed_updates(state, "lead", result, run=run, runs=runs)
+        return _role_failed_updates(flow, state, "lead", result, run=run, runs=runs)
     plan = _parse_output(result, Output.PLAN)
     if plan is None:
         return _role_failed_updates(
-            state, "lead", result, "lead returned an invalid or missing plan", run=run, runs=runs
+            flow, state, "lead", result, "lead returned an invalid or missing plan", run=run, runs=runs
         )
     follow_ups = _add_followups(deps, state, session_id, plan)
     attempts = _bumped_attempts(state, "lead")
@@ -846,7 +998,7 @@ def _plan_node(deps: GraphDeps, state: GraphState) -> dict[str, Any]:
             {"ticket_id": state["ticket_id"], "plan_summary": plan.get("summary", "")},
         )
         return _ask_update(
-            "plan",
+            flow.entry,
             payload,
             plan=plan,
             attempts=attempts,
@@ -861,73 +1013,34 @@ def _plan_node(deps: GraphDeps, state: GraphState) -> dict[str, Any]:
         "runs": runs,
         "ask": None,
         "resume_to": None,
+        "outcome": "ok",
         "last": {"role": "lead", "kind": "ok"},
     }
 
 
-def _report_node(deps: GraphDeps, state: GraphState, role: str, key: str) -> dict[str, Any]:
+def _report_node(deps: GraphDeps, flow: Flow, state: GraphState, role: str) -> dict[str, Any]:
+    """A report about the task, before anything is checked."""
     task = (
         _ticket_text(state)
         + "\n\n"
-        + "Plan:\n"
-        + _plan_text(state.get("plan"))
-        + "\n\n"
+        + (f"Plan:\n{_plan_text(state.get('plan'))}\n\n" if flow.kind != "research" else "")
+        + (_reports_text(state, flow.pre_reports) if flow.kind == "research" else "")
+        + _feedback_text(state)
         + _join_notes(state, role, "Notes")
         + "Produce your report."
     )
-    request, result, before, after, session_id = _run_role(deps, state, role, key, task)
-    run = _run_entry(request, result)
-    runs = _append_run(state, run)
-    if _tree_changed(before, after):
-        return _tree_changed_updates(
-            state,
-            role,
-            {"attempts": _bumped_attempts(state, role), "runs": runs},
-            before,
-            after,
-        )
-    if result.status is not Status.OK:
-        return _role_failed_updates(state, role, result, run=run, runs=runs)
-    report = _parse_output(result, deps.roles[role].output)
-    if report is None:
-        return _role_failed_updates(
-            state,
-            role,
-            result,
-            f"{role} returned an invalid or missing report",
-            run=run,
-            runs=runs,
-        )
-    attempts = _bumped_attempts(state, role)
-    follow_ups = _add_followups(deps, state, session_id, report)
-    reports = {k: dict(v) for k, v in (state.get("reports") or {}).items()}
-    reports[role] = {"tree": before, "report": report}
-    return {
-        "reports": reports,
-        "attempts": attempts,
-        "follow_ups": follow_ups,
-        "runs": runs,
-        "ask": None,
-        "resume_to": None,
-        "last": {"role": role, "kind": "ok"},
-    }
+    return _run_report(deps, flow, state, role, str(state.get("round") or 0), task)
 
 
-def _product_node(deps: GraphDeps, state: GraphState) -> dict[str, Any]:
-    return _report_node(deps, state, "product", str(state.get("round") or 0))
-
-
-def _architect_node(deps: GraphDeps, state: GraphState) -> dict[str, Any]:
-    return _report_node(deps, state, "architect", str(state.get("round") or 0))
-
-
-def _design_node(deps: GraphDeps, state: GraphState) -> dict[str, Any]:
-    return _report_node(deps, state, "design", str(state.get("round") or 0))
-
-
-def _release_node(deps: GraphDeps, state: GraphState) -> dict[str, Any]:
+def _release_node(deps: GraphDeps, flow: Flow, state: GraphState, role: str) -> dict[str, Any]:
+    """A report about the checked result."""
     tree = str(state.get("tree") or "")
-    task = (
+    task = _result_report_task(deps, flow, state, role)
+    return _run_report(deps, flow, state, role, tree[:12], task, expected_tree=tree)
+
+
+def _result_report_task(deps: GraphDeps, flow: Flow, state: GraphState, role: str) -> str:
+    return (
         _ticket_text(state)
         + "\n\n"
         + "Plan:\n"
@@ -937,55 +1050,43 @@ def _release_node(deps: GraphDeps, state: GraphState) -> dict[str, Any]:
         + "\n\n"
         + _files_text(deps, _ws(state), state)
         + "\n\n"
-        + _reports_text(state, PRE_REPORT_ROLES)
+        + _reports_text(state, flow.pre_reports)
         + _feedback_text(state)
-        + _join_notes(state, "release", "Notes")
-        + "Produce your release report."
+        + _join_notes(state, role, "Notes")
+        + f"Produce your {flow.role(role)} report."
     )
-    return _report_via_task(deps, state, "release", tree[:12], task)
 
 
-def _report_via_task(deps: GraphDeps, state: GraphState, role: str, key: str, task: str) -> dict[str, Any]:
-    expected_tree = state.get("tree")
-    request, result, before, after, session_id = _run_role(deps, state, role, key, task)
+def _run_report(
+    deps: GraphDeps, flow: Flow, state: GraphState, role: str, key: str, task: str,
+    *, expected_tree: str | None = None,
+) -> dict[str, Any]:
+    request, result, before, after, session_id = _run_role(deps, flow, state, role, key, task)
     run = _run_entry(request, result)
     runs = _append_run(state, run)
-    if before != expected_tree or _tree_changed(before, after):
+    if _tree_changed(before, after) or (expected_tree is not None and before != expected_tree):
         return _tree_changed_updates(
-            state,
-            role,
-            {"attempts": _bumped_attempts(state, role), "runs": runs},
-            before,
-            after,
+            flow, role, {"attempts": _bumped_attempts(state, role), "runs": runs}, before, after,
         )
-    if result.status is not Status.OK:
-        return _role_failed_updates(state, role, result, run=run, runs=runs)
     report = _parse_output(result, deps.roles[role].output)
-    if report is None:
-        return _role_failed_updates(
-            state,
-            role,
-            result,
-            f"{role} returned an invalid or missing report",
-            run=run,
-            runs=runs,
-        )
-    attempts = _bumped_attempts(state, role)
-    follow_ups = _add_followups(deps, state, session_id, report)
+    if result.status is not Status.OK or report is None:
+        message = None if result.status is not Status.OK else f"{role} returned an invalid or missing report"
+        return _role_failed_updates(flow, state, role, result, message, run=run, runs=runs)
     reports = {k: dict(v) for k, v in (state.get("reports") or {}).items()}
-    reports[role] = {"tree": expected_tree, "report": report}
+    reports[role] = {"tree": before, "report": report}
     return {
         "reports": reports,
-        "attempts": attempts,
-        "follow_ups": follow_ups,
+        "attempts": _bumped_attempts(state, role),
+        "follow_ups": _add_followups(deps, state, session_id, report),
         "runs": runs,
         "ask": None,
         "resume_to": None,
+        "outcome": "ok",
         "last": {"role": role, "kind": "ok"},
     }
 
 
-def _build_task(deps: GraphDeps, state: GraphState) -> str:
+def _build_task(deps: GraphDeps, flow: Flow, state: GraphState, key: str) -> str:
     plan = state.get("plan") or {}
     return (
         _ticket_text(state)
@@ -993,17 +1094,20 @@ def _build_task(deps: GraphDeps, state: GraphState) -> str:
         + "Plan:\n"
         + _plan_text(plan)
         + "\n\n"
-        + _reports_text(state, PRE_REPORT_ROLES, "Reports from product, architect and design")
+        + _reports_text(state, flow.pre_reports, "Reports from product, architect and design")
         + _feedback_text(state, "Feedback from earlier rounds")
-        + _join_notes(state, "build", "Notes")
+        + _join_notes(state, key, "Notes")
         + "Check git_diff first; the worktree may hold partial work. Do not redo finished work. "
         "Do not commit; make the changes in the worktree."
     )
 
 
-def _build_node(deps: GraphDeps, state: GraphState) -> dict[str, Any]:
+def _build_node(
+    deps: GraphDeps, state: GraphState, key: str = "build", flow: Flow | None = None,
+) -> dict[str, Any]:
+    flow = flow or classic()
     new_round = int(state.get("round") or 0) + 1
-    round_limit = int(state.get("round_limit") or deps.limits.build_rounds)
+    round_limit = int(state.get("round_limit") or _rounds(deps, flow))
     if new_round > round_limit:
         last = _last_feedback(state)
         last_line = f" Last feedback: {last}" if last else ""
@@ -1013,72 +1117,59 @@ def _build_node(deps: GraphDeps, state: GraphState) -> dict[str, Any]:
             "Answer with guidance to grant another set of rounds, or 'abandon'.",
             {"round": new_round, "limit": round_limit, "last_feedback": last},
         )
-        return _ask_update("build", payload, round=new_round, last={"role": "build", "kind": "limit"})
+        return _ask_update(key, payload, round=new_round, last={"role": key, "kind": "limit"})
 
-    reports = {
-        k: dict(v) for k, v in (state.get("reports") or {}).items()
-        if k in ("product", "architect", "design")
-    }
+    builders = [str(b) for b in state.get("builders") or []]
+    if flow.agent(key) not in builders:
+        builders.append(flow.agent(key))
     base_updates: dict[str, Any] = {
         "round": new_round,
-        "verdicts": {},
-        "reports": reports,
-        "approved_tree": None,
-        "checks_mode": "review",
+        "builders": builders,
+        # What was said about the old tree is over; what was said about the task is not.
+        "reports": {k: dict(v) for k, v in (state.get("reports") or {}).items() if k in flow.pre_reports},
         "commit_error": None,
         "commit_refusals": 0,
         "worktree_repair": False,
+        **_back_to_checks(),
     }
-    task = _build_task(deps, state)
+    task = _build_task(deps, flow, state, key)
     request, result, _before, _after, session_id = _run_role(
-        deps, state, "build", str(new_round), task
+        deps, flow, state, key, str(new_round), task
     )
     run = _run_entry(request, result)
     runs = _append_run(state, run)
-    if result.status is not Status.OK:
-        updates = _role_failed_updates(state, "build", result, run=run, runs=runs)
-        updates.update(base_updates)
-        return updates
     report = _parse_output(result, Output.REPORT)
-    if report is None:
-        updates = _role_failed_updates(
-            state,
-            "build",
-            result,
-            "build returned an invalid or missing report",
-            run=run,
-            runs=runs,
-        )
-        updates.update(base_updates)
-        return updates
-    attempts = _bumped_attempts(state, "build")
-    follow_ups = _add_followups(deps, state, session_id, report)
-    updates = dict(base_updates)
-    updates.update({
-        "attempts": attempts,
-        "follow_ups": follow_ups,
+    if result.status is not Status.OK or report is None:
+        message = None if result.status is not Status.OK else f"{key} returned an invalid or missing report"
+        return {**_role_failed_updates(flow, state, key, result, message, run=run, runs=runs), **base_updates}
+    return {
+        **base_updates,
+        "attempts": _bumped_attempts(state, key),
+        "follow_ups": _add_followups(deps, state, session_id, report),
         "runs": runs,
         "ask": None,
         "resume_to": None,
-        "last": {"role": "build", "kind": "ok"},
-    })
-    return updates
+        "outcome": "ok",
+        "last": {"role": key, "kind": "ok"},
+    }
 
 
-def _checks_node(deps: GraphDeps, state: GraphState) -> dict[str, Any]:
+def _checks_node(deps: GraphDeps, state: GraphState, flow: Flow) -> dict[str, Any]:
     ws = _ws(state)
     limits = deps.limits
     tree = deps.workspace.snapshot(ws)
     diff = deps.workspace.diff(ws, max_chars=int(limits.max_diff_chars))
-    if not diff.files:
+    # A merge may come out equal to the target, and its parts were reviewed one by one, whatever their size.
+    merge = flow.kind == "merge"
+    if not diff.files and not merge:
         payload = _ask_payload(
             "no_changes",
             "No changed files: nothing to land. Add a change and answer, or 'abandon'.",
             {"ticket_id": state["ticket_id"]},
         )
-        return _ask_update("build", payload, last={"node": "checks", "kind": "no_changes"})
+        return _ask_update(str(flow.fixer), payload, last={"node": "checks", "kind": "no_changes"})
     over_limit = bool(diff.truncated) or len(diff.text) > int(limits.max_diff_chars)
-    if over_limit and state.get("large_diff_consent_tree") != tree:
+    if over_limit and not merge and state.get("large_diff_consent_tree") != tree:
         payload = _ask_payload(
             "diff_too_large",
             f"Diff exceeds {limits.max_diff_chars} characters ({len(diff.text)} chars, "
@@ -1091,7 +1182,7 @@ def _checks_node(deps: GraphDeps, state: GraphState) -> dict[str, Any]:
                 "truncated": bool(diff.truncated),
             },
         )
-        return _ask_update("checks", payload, last={"node": "checks", "kind": "diff_too_large"})
+        return _ask_update(str(flow.checks), payload, last={"node": "checks", "kind": "diff_too_large"})
 
     configured = [str(c) for c in (state.get("checks") or [])]
     if not configured:
@@ -1124,7 +1215,7 @@ def _checks_node(deps: GraphDeps, state: GraphState) -> dict[str, Any]:
                     "output": raw_output[:2000],
                 },
             )
-            return _ask_update("checks", payload, last={"node": "checks", "kind": "check_unavailable"})
+            return _ask_update(str(flow.checks), payload, last={"node": "checks", "kind": "check_unavailable"})
         passed = command_result.exit_code == 0 and not command_result.timed_out
         output = raw_output or raw_error
         checks_result = {
@@ -1137,12 +1228,17 @@ def _checks_node(deps: GraphDeps, state: GraphState) -> dict[str, Any]:
             "note": "",
         }
 
+    deps.recorder.event("checks", {
+        "passed": bool(passed), "exit_code": checks_result["exit_code"], "timed_out": checks_result["timed_out"],
+        "commands": configured, "output": checks_result["output"],
+    }, ticket_id=str(state["ticket_id"]))
     updates: dict[str, Any] = {
         "tree": tree,
         "checked_tree": tree,
         "checks_result": checks_result,
         "ask": None,
         "resume_to": None,
+        "outcome": "pass" if passed else "fail",
         "last": {"node": "checks", "kind": "passed" if passed else "failed"},
     }
     if passed and state.get("checks_mode") == "merge" and not configured:
@@ -1158,8 +1254,9 @@ def _checks_node(deps: GraphDeps, state: GraphState) -> dict[str, Any]:
     return updates
 
 
-def _verifier_task(deps: GraphDeps, state: GraphState, role: str) -> str:
+def _verifier_task(deps: GraphDeps, flow: Flow, state: GraphState, role: str) -> str:
     ws = _ws(state)
+    base = flow.role(role)
     return (
         _ticket_text(state)
         + "\n\n"
@@ -1170,11 +1267,11 @@ def _verifier_task(deps: GraphDeps, state: GraphState, role: str) -> str:
         + "\n\n"
         + _files_text(deps, ws, state)
         + "\n\n"
-        + _reports_text(state, PRE_REPORT_ROLES, "Reports from product, architect and design")
-        + (_reports_text(state, ("release",), "Release report") if role == "review" else "")
+        + _reports_text(state, flow.pre_reports, "Reports from product, architect and design")
+        + (_reports_text(state, flow.post_reports, "Release report") if base == "review" else "")
         + _feedback_text(state)
         + _join_notes(state, role, "Notes")
-        + f"Judge the current snapshot and return your {role} verdict."
+        + f"Judge the current snapshot and return your {base} verdict."
     )
 
 
@@ -1197,6 +1294,7 @@ def _invalid_verdict_updates(
             "attempts": attempts,
             "ask": None,
             "resume_to": None,
+            "outcome": "again",
             "last": {"role": role, "kind": "invalid", "message": message},
         }
         if runs is not None:
@@ -1221,7 +1319,17 @@ def _invalid_verdict_updates(
     return _ask_update(role, payload, **extra)
 
 
-def _verdict_node(deps: GraphDeps, state: GraphState, role: str) -> dict[str, Any]:
+def _read_verdict(result: RoleResult) -> tuple[dict[str, Any] | None, str]:
+    """The verdict, or why it does not count."""
+    verdict = _parse_output(result, Output.VERDICT)
+    if verdict is None:
+        return None, "missing or invalid verdict output"
+    if verdict.get("verdict") == "accept" and not _is_accept(verdict):
+        return None, "accept verdict lists blocker/major findings"
+    return verdict, ""
+
+
+def _verdict_node(deps: GraphDeps, flow: Flow, state: GraphState, role: str) -> dict[str, Any]:
     expected_tree = state.get("tree")
     if not isinstance(expected_tree, str) or not expected_tree:
         payload = _ask_payload(
@@ -1230,96 +1338,285 @@ def _verdict_node(deps: GraphDeps, state: GraphState, role: str) -> dict[str, An
             {"role": role, "error": "missing tree"},
         )
         return _ask_update(role, payload, last={"role": role, "kind": "invalid"})
-    task = _verifier_task(deps, state, role)
+    task = _verifier_task(deps, flow, state, role)
     request, result, before, after, session_id = _run_role(
-        deps, state, role, expected_tree[:12], task
+        deps, flow, state, role, expected_tree[:12], task
     )
     run = _run_entry(request, result)
     runs = _append_run(state, run)
     if before != expected_tree or _tree_changed(before, after):
         return _tree_changed_updates(
-            state,
-            role,
-            {"attempts": _bumped_attempts(state, role), "runs": runs},
-            before,
-            after,
+            flow, role, {"attempts": _bumped_attempts(state, role), "runs": runs}, before, after,
         )
     if result.status is not Status.OK:
-        return _role_failed_updates(state, role, result, run=run, runs=runs)
-    verdict = _parse_output(result, Output.VERDICT)
+        return _role_failed_updates(flow, state, role, result, run=run, runs=runs)
+    verdict, problem = _read_verdict(result)
     if verdict is None:
-        return _invalid_verdict_updates(
-            deps, state, role, "missing or invalid verdict output", run=run, runs=runs
-        )
-    if verdict.get("verdict") == "accept" and not _is_accept(verdict):
-        return _invalid_verdict_updates(
-            deps,
-            state,
-            role,
-            "accept verdict lists blocker/major findings",
-            run=run,
-            runs=runs,
-        )
-    attempts = _bumped_attempts(state, role)
-    invalid = dict(state.get("invalid") or {})
-    invalid[role] = 0
-    follow_ups = _add_followups(deps, state, session_id, verdict)
+        return _invalid_verdict_updates(deps, state, role, problem, run=run, runs=runs)
     verdicts = {k: dict(v) for k, v in (state.get("verdicts") or {}).items()}
     verdicts[role] = {"tree": expected_tree, "verdict": verdict}
-    if _is_accept(verdict):
-        updates: dict[str, Any] = {
-            "verdicts": verdicts,
-            "invalid": invalid,
-            "attempts": attempts,
-            "follow_ups": follow_ups,
-            "runs": runs,
-            "ask": None,
-            "resume_to": None,
-            "last": {"role": role, "kind": "accept"},
-        }
-        if role == "review":
-            updates["approved_tree"] = expected_tree
-        return updates
-    feedback = list(state.get("feedback") or [])
-    feedback.append(_format_findings(role, verdict))
-    return {
+    accepted = _is_accept(verdict)
+    updates: dict[str, Any] = {
         "verdicts": verdicts,
-        "invalid": invalid,
-        "attempts": attempts,
-        "follow_ups": follow_ups,
+        "invalid": {**(state.get("invalid") or {}), role: 0},
+        "attempts": _bumped_attempts(state, role),
+        "follow_ups": _add_followups(deps, state, session_id, verdict),
         "runs": runs,
-        "feedback": feedback,
         "ask": None,
         "resume_to": None,
-        "last": {"role": role, "kind": "reject"},
+        "outcome": "accept" if accepted else "reject",
+        "last": {"role": role, "kind": "accept" if accepted else "reject"},
+    }
+    if not accepted:
+        updates["feedback"] = [*(state.get("feedback") or []), _format_findings(role, verdict)]
+        updates["rejections"] = int(state.get("rejections") or 0) + 1
+    elif flow.role(role) == "review":
+        updates["approved_tree"] = expected_tree
+    return updates
+
+
+def _group_node(deps: GraphDeps, flow: Flow, state: GraphState, group: str) -> dict[str, Any]:
+    """Several read-only agents judge the same tree at the same time.
+
+    One LangGraph node, not a fan-out: a user's answer, a lost provider or a reject then has one place to
+    be decided. A crash runs the node again with the same session ids, and members that had finished
+    return their stored result without a model call.
+    """
+    ws = _ws(state)
+    tree = str(state.get("tree") or "")
+    members = [m for m in flow.groups[group] if not _agent_done(flow, m, state)]
+    before = deps.workspace.snapshot(ws)
+    if before != tree:
+        return _tree_changed_updates(flow, group, {}, tree, before, roles=members)
+    requests = {}
+    for m in members:
+        verdict_role = flow.output(m) is Output.VERDICT
+        task = _verifier_task(deps, flow, state, m) if verdict_role else _result_report_task(deps, flow, state, m)
+        requests[m] = _request(deps, state, m, tree[:12], task)
+
+    done: queue.Queue[tuple[str, RoleResult | BaseException]] = queue.Queue()
+
+    def run(member: str) -> None:
+        try:
+            done.put((member, _execute(deps, flow, state, requests[member])))
+        except BaseException as exc:  # handed to the main thread, which decides
+            done.put((member, exc))
+
+    # Daemon threads: SIGTERM must end the worker at once, not after the slowest model.
+    for m in members:
+        threading.Thread(target=run, args=(m,), name=f"member-{m}", daemon=True).start()
+    ended = dict(done.get() for _ in members)
+    for value in ended.values():
+        if isinstance(value, BaseException):
+            raise value
+    results: dict[str, RoleResult] = {m: ended[m] for m in members}  # type: ignore[misc]
+
+    after = deps.workspace.snapshot(ws)
+    runs = [dict(r) for r in state.get("runs") or []]
+    for m in members:
+        runs = _append_run({"runs": runs}, _run_entry(requests[m], results[m]))
+    if after != before:
+        return _tree_changed_updates(
+            flow, group, {"attempts": _bumped_attempts(state, *members), "runs": runs}, before, after,
+            roles=members,
+        )
+
+    verdicts = {k: dict(v) for k, v in (state.get("verdicts") or {}).items()}
+    reports = {k: dict(v) for k, v in (state.get("reports") or {}).items()}
+    invalid = dict(state.get("invalid") or {})
+    follow_ups = {"follow_ups": state.get("follow_ups")}
+    rejected: list[str] = []
+    problems: dict[str, str] = {}
+    failed: dict[str, str] = {}
+    for m in members:
+        result = results[m]
+        if result.status is Status.LIMIT:
+            continue
+        if result.status is not Status.OK:
+            failed[m] = str(result.error or result.text or "no result")
+            continue
+        if flow.output(m) is Output.VERDICT:
+            output, problem = _read_verdict(result)
+            if output is None:
+                problems[m] = problem
+                continue
+            verdicts[m] = {"tree": tree, "verdict": output}
+            invalid[m] = 0
+            if not _is_accept(output):
+                rejected.append(_format_findings(m, output))
+        else:
+            output = _parse_output(result, Output.REPORT)
+            if output is None:
+                failed[m] = "invalid or missing report"
+                continue
+            reports[m] = {"tree": tree, "report": output}
+        follow_ups["follow_ups"] = _add_followups(
+            deps, {**state, **follow_ups}, requests[m].session_id, output,
+        )
+    limited = [m for m in members if results[m].status is Status.LIMIT]
+    if limited and not rejected:
+        raise ProvidersUnavailable(
+            "; ".join(_limit_reason(deps, m, results[m]) for m in limited),
+            permanent=any(bool(getattr(results[m], "permanent", False)) for m in limited),
+        )
+    updates: dict[str, Any] = {
+        "verdicts": verdicts,
+        "reports": reports,
+        "invalid": invalid,
+        "attempts": _bumped_attempts(state, *members),
+        "runs": runs,
+        **follow_ups,
+    }
+    if rejected:
+        # One reject is enough. What the others could not say, they say about the next tree.
+        return {
+            **updates,
+            "feedback": [*(state.get("feedback") or []), "\n\n".join(rejected)],
+            "rejections": int(state.get("rejections") or 0) + 1,
+            "ask": None,
+            "resume_to": None,
+            "outcome": "reject",
+            "last": {"role": group, "kind": "reject"},
+        }
+    if failed:
+        lines = "; ".join(f"{m} {results[m].status.value.upper()}: {text[:500]}" for m, text in failed.items())
+        payload = _ask_payload(
+            "retry",
+            f"{lines}. Suggested answer: retry (only these run again) or abandon.",
+            {"role": next(iter(failed)), "roles": list(failed), "node": group, "status": "FAILED",
+             "error": lines[:2000]},
+        )
+        return _ask_update(group, payload, **updates, last={"role": group, "kind": "failed"})
+    if problems:
+        for m in problems:
+            invalid[m] = int(invalid.get(m, 0)) + 1
+        if all(invalid[m] <= 1 for m in problems):
+            return {
+                **updates, "ask": None, "resume_to": None, "outcome": "again",
+                "last": {"role": group, "kind": "invalid"},
+            }
+        text = "; ".join(f"{m}: {problem}" for m, problem in problems.items())
+        payload = _ask_payload(
+            "invalid_verdict",
+            f"Invalid verdict twice ({text[:1000]}). Suggested answer: retry (new session) or abandon.",
+            {"role": next(iter(problems)), "roles": list(problems), "node": group, "error": text[:2000]},
+        )
+        return _ask_update(group, payload, **updates, last={"role": group, "kind": "invalid"})
+    if any(flow.roles[m] == "review" and _accepted(updates, m, tree) for m in flow.groups[group]):
+        updates["approved_tree"] = tree
+    return {
+        **updates, "ask": None, "resume_to": None, "outcome": "accept",
+        "last": {"role": group, "kind": "accept"},
     }
 
 
-def _qa_node(deps: GraphDeps, state: GraphState) -> dict[str, Any]:
-    return _verdict_node(deps, state, "qa")
+def _condition_node(deps: GraphDeps, flow: Flow, state: GraphState, name: str) -> dict[str, Any]:
+    test = flow.nodes[name].test
+    wanted = test.value if isinstance(test.value, list) else []
+    if test.field in ("template", "priority"):
+        yes = state.get(test.field) in wanted
+    elif test.field == "planned":
+        yes = bool(_plan_roles(state) & set(wanted))
+    elif test.field == "round":
+        yes = int(state.get("round") or 0) > int(test.value)
+    else:
+        diff = deps.workspace.diff(_ws(state), max_chars=int(deps.limits.max_diff_chars))
+        if test.field == "changed_files":
+            yes = any(fnmatchcase(str(f), pattern) for f in diff.files for pattern in wanted)
+        else:
+            yes = bool(diff.truncated) or len(diff.text) > int(test.value)
+    result = "yes" if yes else "no"
+    return {"outcome": result, "ask": None, "resume_to": None, "last": {"node": name, "kind": result}}
 
 
-def _security_node(deps: GraphDeps, state: GraphState) -> dict[str, Any]:
-    return _verdict_node(deps, state, "security")
+def _question_node(deps: GraphDeps, flow: Flow, state: GraphState, name: str) -> dict[str, Any]:
+    if name in (state.get("answers") or {}):
+        return {"outcome": "answered", "ask": None, "resume_to": None, "last": {"node": name, "kind": "ok"}}
+    payload = _ask_payload("question", flow.nodes[name].text, {"node": name})
+    return _ask_update(name, payload, last={"node": name, "kind": "question"})
 
 
-def _review_node(deps: GraphDeps, state: GraphState) -> dict[str, Any]:
-    return _verdict_node(deps, state, "review")
+def _approval_node(deps: GraphDeps, flow: Flow, state: GraphState, name: str) -> dict[str, Any]:
+    """The user's decision, bound to one tree. The answer comes back here and the tree is read again."""
+    ws = _ws(state)
+    tree = state.get("tree")
+    if not tree or deps.workspace.snapshot(ws) != tree:
+        return {
+            **_back_to_checks(), "redirect": flow.checks, "ask": None, "resume_to": None,
+            "last": {"node": name, "kind": "tree_changed"},
+        }
+    if _approved(state, tree):
+        return {"outcome": "approved", "ask": None, "resume_to": None, "last": {"node": name, "kind": "ok"}}
+    diff = deps.workspace.diff(ws, max_chars=int(deps.limits.max_diff_chars))
+    payload = _ask_payload(
+        "approval",
+        "The result is ready. Answer 'approve' to integrate it, 'abandon', or say what to change.",
+        {"tree": tree, "files": [str(f) for f in diff.files], "node": name},
+    )
+    return _ask_update(name, payload, last={"node": name, "kind": "approval"})
 
 
-def _commit_node(deps: GraphDeps, state: GraphState) -> dict[str, Any]:
+def _merge_node(deps: GraphDeps, flow: Flow, state: GraphState, name: str) -> dict[str, Any]:
+    """Entry of a merge ticket: bring the user's branch into the integration branch, in the worktree."""
+    updates = _sync_node(deps, state, flow)
+    updates["checks_mode"] = "review"
+    if updates.get("outcome") in ("ok", "changed"):
+        updates["outcome"] = "clean"
+    return updates
+
+
+def _report_end_node(deps: GraphDeps, flow: Flow, state: GraphState, name: str) -> dict[str, Any]:
+    """End of a research ticket: it may not leave a change behind."""
+    ws = _ws(state)
+    tree = deps.workspace.snapshot(ws)
+    diff = deps.workspace.diff(ws, max_chars=1000)
+    if diff.files:
+        payload = _ask_payload(
+            "tree_changed", TREE_CHANGED_QUESTION,
+            {"role": name, "tree_before": state.get("tree"), "tree_after": tree},
+        )
+        return _ask_update(name, payload, last={"node": name, "kind": "tree_changed"})
+    return {
+        "reported_tree": tree, "outcome": "reported", "ask": None, "resume_to": None,
+        "last": {"node": name, "kind": "ok"},
+    }
+
+
+def _guard_commit(flow: Flow, state: Mapping[str, Any]) -> str:
+    """The rule that nothing unreviewed lands, checked on the facts whatever the document says."""
     approved = state.get("approved_tree")
-    plan = state.get("plan") or {}
     verdicts = state.get("verdicts") or {}
-    required = {"review"} | {r for r in ("qa", "security") if r in _plan_roles(state)}
-    for role in sorted(required):
-        entry = verdicts.get(role)
+    for key in sorted(flow.must_accept):
+        if _unplanned(flow, key, state):
+            continue
+        entry = verdicts.get(key)
         if not entry or entry.get("tree") != approved:
-            raise RuntimeError(f"commit without {role} accept for approved tree")
+            raise RuntimeError(f"commit without {key} accept for approved tree")
         if not _is_accept(entry.get("verdict") or {}):
-            raise RuntimeError(f"commit with non-accept {role} verdict")
+            raise RuntimeError(f"commit with non-accept {key} verdict")
     if not approved:
         raise RuntimeError("commit without approved tree")
+    if state.get("checked_tree") != approved or not (state.get("checks_result") or {}).get("passed"):
+        raise RuntimeError("commit without passing checks for approved tree")
+    for key, entry in verdicts.items():
+        if entry.get("tree") == approved and not _is_accept(entry.get("verdict") or {}):
+            raise RuntimeError(f"commit with non-accept {key} verdict")
+    builders = set(state.get("builders") or [])
+    if not any(
+        flow.role(key) == "review" and flow.agent(key) not in builders and _accepted(state, key, approved)
+        for key in verdicts
+    ):
+        raise RuntimeError("commit without an independent review of approved tree")
+    return str(approved)
+
+
+def _commit_node(deps: GraphDeps, state: GraphState, flow: Flow | None = None) -> dict[str, Any]:
+    flow = flow or classic()
+    approved = _guard_commit(flow, state)
+    if deps.approval_required() and not _approved(state, approved):
+        # The project became manual after the last decision.
+        return {"redirect": GATE, "ask": None, "resume_to": None, "last": {"node": "commit", "kind": "unapproved"}}
+    plan = state.get("plan") or {}
     ws = _ws(state)
     try:
         sha = deps.workspace.commit(ws, str(plan.get("commit_message") or "factory change"), approved)
@@ -1330,6 +1627,13 @@ def _commit_node(deps: GraphDeps, state: GraphState) -> dict[str, Any]:
         error_text = deps.redact(str(exc))
         feedback = list(state.get("feedback") or [])
         feedback.append("Commit refused: " + json.dumps(error_text))
+        updates: dict[str, Any] = {
+            "commit_error": error_text,
+            "commit_refusals": refusals,
+            "commit_sha": None,
+            "feedback": feedback,
+            **_back_to_checks(),
+        }
         if refusals >= 2:
             payload = _ask_payload(
                 "commit_refused",
@@ -1338,25 +1642,11 @@ def _commit_node(deps: GraphDeps, state: GraphState) -> dict[str, Any]:
                 {"node": "commit", "error": error_text, "refusals": refusals},
             )
             return _ask_update(
-                "checks",
-                payload,
-                commit_error=error_text,
-                commit_refusals=refusals,
-                commit_sha=None,
-                checks_mode="review",
-                verdicts={},
-                approved_tree=None,
-                feedback=feedback,
-                last={"node": "commit", "kind": "refused_limit"},
+                str(flow.checks), payload, **updates, last={"node": "commit", "kind": "refused_limit"},
             )
         return {
-            "commit_error": error_text,
-            "commit_refusals": refusals,
-            "commit_sha": None,
-            "checks_mode": "review",
-            "verdicts": {},
-            "approved_tree": None,
-            "feedback": feedback,
+            **updates,
+            "redirect": flow.checks,
             "ask": None,
             "resume_to": None,
             "last": {"node": "commit", "kind": "mismatch"},
@@ -1367,6 +1657,7 @@ def _commit_node(deps: GraphDeps, state: GraphState) -> dict[str, Any]:
         "commit_sha": sha,
         "ask": None,
         "resume_to": None,
+        "outcome": "ok",
         "last": {"node": "commit", "kind": "ok"},
     }
 
@@ -1385,7 +1676,7 @@ def _merge_detail_updates(
     return {"result_notes": notes, "result": result}
 
 
-def _sync_node(deps: GraphDeps, state: GraphState) -> dict[str, Any]:
+def _sync_node(deps: GraphDeps, state: GraphState, flow: Flow) -> dict[str, Any]:
     ws = _ws(state)
     merge = deps.workspace.merge_integration(ws)
     note_updates = _merge_detail_updates(deps, state, merge.detail)
@@ -1409,10 +1700,9 @@ def _sync_node(deps: GraphDeps, state: GraphState) -> dict[str, Any]:
                 },
             )
             updates = _ask_update(
-                "build",
+                str(flow.fixer),
                 payload,
                 conflict_round=conflict_round,
-                sync_route="build",
                 last={"node": "sync", "kind": "conflict_limit"},
             )
             updates.update(note_updates)
@@ -1427,7 +1717,7 @@ def _sync_node(deps: GraphDeps, state: GraphState) -> dict[str, Any]:
             "conflict_round": conflict_round,
             "feedback": feedback,
             "checks_mode": "review",
-            "sync_route": "build",
+            "outcome": "conflict",
             "ask": None,
             "resume_to": None,
             "last": {"node": "sync", "kind": "conflict"},
@@ -1438,7 +1728,7 @@ def _sync_node(deps: GraphDeps, state: GraphState) -> dict[str, Any]:
     if snapshot != state.get("checked_tree"):
         updates = {
             "checks_mode": "merge",
-            "sync_route": "checks",
+            "outcome": "changed",
             "ask": None,
             "resume_to": None,
             "last": {"node": "sync", "kind": "merged"},
@@ -1446,7 +1736,7 @@ def _sync_node(deps: GraphDeps, state: GraphState) -> dict[str, Any]:
         updates.update(note_updates)
         return updates
     updates = {
-        "sync_route": "integrate",
+        "outcome": "ok",
         "ask": None,
         "resume_to": None,
         "last": {"node": "sync", "kind": "up_to_date"},
@@ -1466,11 +1756,12 @@ def _integrate_node(deps: GraphDeps, state: GraphState) -> dict[str, Any]:
                 {"detail": result.detail},
             )
             return _ask_update(
-                "sync", payload, integrate_route="ask", last={"node": "integrate", "kind": "error"}
+                "sync", payload, last={"node": "integrate", "kind": "error"}
             )
         return {
             "integrated_sha": result.sha,
-            "integrate_route": "finish",
+            "integrated_base": getattr(result, "base", None),
+            "outcome": "integrated",
             "ask": None,
             "resume_to": None,
             "last": {"node": "integrate", "kind": "integrated", "sha": result.sha},
@@ -1487,12 +1778,11 @@ def _integrate_node(deps: GraphDeps, state: GraphState) -> dict[str, Any]:
                 "sync",
                 payload,
                 moved_rounds=moved,
-                integrate_route="ask",
                 last={"node": "integrate", "kind": "moved_limit"},
             )
         return {
             "moved_rounds": moved,
-            "integrate_route": "sync",
+            "outcome": "moved",
             "ask": None,
             "resume_to": None,
             "last": {"node": "integrate", "kind": "moved"},
@@ -1504,11 +1794,11 @@ def _integrate_node(deps: GraphDeps, state: GraphState) -> dict[str, Any]:
         {"detail": result.detail},
     )
     return _ask_update(
-        "integrate", payload, integrate_route="ask", last={"node": "integrate", "kind": "blocked"}
+        "integrate", payload, last={"node": "integrate", "kind": "blocked"}
     )
 
 
-def _ask_node(deps: GraphDeps, state: GraphState) -> dict[str, Any]:
+def _ask_node(deps: GraphDeps, state: GraphState, flow: Flow) -> dict[str, Any]:
     request = state.get("ask") or {}
     payload = {
         "kind": request.get("kind", ""),
@@ -1516,16 +1806,25 @@ def _ask_node(deps: GraphDeps, state: GraphState) -> dict[str, Any]:
         "context": request.get("context") if isinstance(request.get("context"), dict) else {},
     }
     answer = interrupt(payload)
-    text = answer if isinstance(answer, str) else str(answer)
-    if text.strip().lower() == "abandon":
+    kind = str(payload.get("kind") or "")
+    decision = None
+    if isinstance(answer, Mapping):
+        text = str(answer.get("text") or "")
+        decision = answer.get("decision") if kind == "approval" else None
+    else:
+        text = answer if isinstance(answer, str) else str(answer)
+    if decision is None and text.strip().lower() == "abandon":
         return {
             "ask": None,
             "resume_to": None,
             "failed_reason": "abandoned by user",
             "last": {"node": "ask", "kind": "abandoned"},
         }
-    kind = str(payload.get("kind") or "")
-    resume_to = str(state.get("resume_to") or "plan")
+    context = payload["context"]
+    resume_to = str(state.get("resume_to") or flow.entry)
+    if kind == "approval":
+        approve = decision == "approve" if decision else text.strip().lower() == "approve"
+        return _decided(deps, flow, state, resume_to, str(context.get("tree") or ""), approve, text)
     updates: dict[str, Any] = {
         "ask": None,
         "resume_to": resume_to,
@@ -1533,42 +1832,60 @@ def _ask_node(deps: GraphDeps, state: GraphState) -> dict[str, Any]:
         "last": {"node": "ask", "kind": "answered"},
     }
     if kind == "round_limit":
-        updates["round_limit"] = int(state.get("round") or 0) + int(deps.limits.build_rounds)
+        updates["round_limit"] = int(state.get("round") or 0) + _rounds(deps, flow)
     elif kind == "conflict_limit":
         updates["conflict_limit"] = int(state.get("conflict_round") or 0) + int(deps.limits.conflict_rounds)
     elif kind == "moved_limit":
         updates["moved_rounds"] = 0
     elif kind == "diff_too_large":
-        context = payload.get("context") or {}
-        consent_tree = context.get("tree") if isinstance(context, dict) else None
-        updates["large_diff_consent_tree"] = str(consent_tree or state.get("tree") or "")
-        updates["resume_to"] = "checks"
-        resume_to = "checks"
+        updates["large_diff_consent_tree"] = str(context.get("tree") or state.get("tree") or "")
+        updates["resume_to"] = resume_to = str(flow.checks)
     elif kind == "tree_changed":
-        if resume_to == "checks":
-            updates["checks_mode"] = "review"
-            updates["verdicts"] = {}
-            updates["approved_tree"] = None
-            updates["resume_to"] = "checks"
+        if resume_to == flow.checks:
+            updates.update(_back_to_checks())
     elif kind == "commit_refused":
         updates["commit_refusals"] = 0
-    if resume_to == "plan":
-        guidance = list(state.get("plan_guidance") or [])
-        guidance.append(text)
-        updates["plan_guidance"] = guidance
-    elif resume_to == "build":
-        feedback = list(state.get("feedback") or [])
-        feedback.append(f"User guidance: {text}")
-        updates["feedback"] = feedback
+    asked = flow.nodes.get(resume_to)
+    if asked is not None and asked.type == "question":
+        updates["answers"] = {**(state.get("answers") or {}), resume_to: {"question": asked.text, "text": text}}
+    elif flow.roles.get(resume_to) == "lead":
+        updates["plan_guidance"] = [*(state.get("plan_guidance") or []), text]
+    elif resume_to in flow.writers:
+        updates["feedback"] = [*(state.get("feedback") or []), f"User guidance: {text}"]
     else:
+        # The answer to a group goes to the members it was about.
+        keys = [str(r) for r in context.get("roles") or []] if resume_to in flow.groups else [resume_to]
         notes = {k: list(v) for k, v in (state.get("notes") or {}).items()}
-        notes.setdefault(resume_to, []).append(text)
-        updates["notes"] = notes
         invalid = dict(state.get("invalid") or {})
-        if resume_to in invalid:
-            invalid[resume_to] = 0
-            updates["invalid"] = invalid
+        for key in keys:
+            notes.setdefault(key, []).append(text)
+            if key in invalid:
+                invalid[key] = 0
+        updates["notes"] = notes
+        updates["invalid"] = invalid
     return updates
+
+
+def _decided(
+    deps: GraphDeps, flow: Flow, state: Mapping[str, Any], node: str, tree: str, approve: bool, text: str,
+) -> dict[str, Any]:
+    if approve:
+        return {
+            "approval": {"tree": tree}, "ask": None, "resume_to": node,
+            "last": {"node": "ask", "kind": "approved"},
+        }
+    updates: dict[str, Any] = {
+        **_back_to_checks(),
+        "approval": None,
+        "feedback": [*(state.get("feedback") or []), f"The user rejected the result: {text}"],
+        "rejections": int(state.get("rejections") or 0) + 1,
+        # The user's own request never dies at the round limit.
+        "round_limit": max(int(state.get("round_limit") or 0), int(state.get("round") or 0) + 1),
+        "ask": None,
+        "last": {"node": "ask", "kind": "rejected"},
+    }
+    target = flow.edges.get((node, "rejected"), str(flow.fixer))
+    return {**updates, "resume_to": _resolve(deps, flow, target, {**state, **updates})}
 
 
 def _finish_node(deps: GraphDeps, state: GraphState) -> dict[str, Any]:
@@ -1579,8 +1896,9 @@ def _finish_node(deps: GraphDeps, state: GraphState) -> dict[str, Any]:
     checks_result = state.get("checks_result") or {}
     no_checks = not list(state.get("checks") or [])
     result = {
-        "status": "integrated" if sha else "failed",
+        "status": "integrated" if sha else "reported" if state.get("reported_tree") else "failed",
         "sha": sha if sha else None,
+        "diff": {"base": state["integrated_base"], "head": sha} if sha and state.get("integrated_base") else None,
         "reason": reason if reason else None,
         "no_checks": bool(no_checks),
         "checks_note": "no checks configured" if no_checks else "",
@@ -1590,92 +1908,164 @@ def _finish_node(deps: GraphDeps, state: GraphState) -> dict[str, Any]:
         "notes": [str(n) for n in (state.get("result_notes") or [])],
         "runs": [dict(r) for r in (state.get("runs") or [])],
     }
+    if state.get("reported_tree"):
+        result["reports"] = {k: dict(v)["report"] for k, v in (state.get("reports") or {}).items()}
     return {"finished": True, "result": result, "last": {"node": "finish", "kind": "done"}}
 
 
 # --- graph ------------------------------------------------------------------
 
-def build_graph(deps: GraphDeps, checkpointer: Any):
-    _disable_tracing()
+def _with_changes(flow: Flow, state: Mapping[str, Any], pending: Sequence[Any], effect: str) -> dict[str, Any]:
+    """The user's new wishes become part of the ticket, and everything said before them is void."""
+    known = [dict(c) for c in state.get("changes") or []]
+    return {
+        **_back_to_checks(),
+        "approval": None,
+        "commit_error": None,
+        "changes": known + [{"id": int(c.id), "text": str(c.text), "effect": effect} for c in pending],
+        # A role that was interrupted must not go on in a session that never saw the change.
+        "attempts": _bumped_attempts(state, *flow.agent_keys),
+    }
 
-    def node(name: str, fn: Callable[[GraphState], dict[str, Any]]):
-        def wrapped(state: GraphState) -> dict[str, Any]:
+
+def _pending_changes(deps: GraphDeps, state: Mapping[str, Any]) -> list[Any]:
+    known = {c["id"] for c in state.get("changes") or []}
+    return [c for c in deps.changes.pending(str(state["ticket_id"])) if int(c.id) not in known]
+
+
+def _changed(
+    deps: GraphDeps, flow: Flow, name: str, state: Mapping[str, Any],
+) -> tuple[dict[str, Any], bool]:
+    """Take in the changes the user asked for since the last node. Returns the updates, and whether the
+    node still runs."""
+    pending = _pending_changes(deps, state)
+    if not pending:
+        return {}, True
+    landing = name in ("commit", "sync", "integrate") or (
+        name == flow.checks and state.get("checks_mode") == "merge"
+    )
+    if landing or flow.kind == "merge":
+        # Too late for this ticket: what is reviewed goes in, the wish becomes the next one.
+        for change in pending:
+            deps.changes.move(str(state["ticket_id"]), change)
+        return {}, True
+    if name in ("prepare", flow.entry):
+        return _with_changes(flow, state, pending, "added"), True
+    if not state.get("round") or flow.fixer is None:
+        return {**_with_changes(flow, state, pending, "added"), "redirect": flow.entry}, False
+    text = "\n".join("- " + _indent_continuations(c.text, "  ") for c in pending)
+    return {
+        **_with_changes(flow, state, pending, "reopened"),
+        "redirect": flow.fixer,
+        "feedback": [*(state.get("feedback") or []), f"The user changed the ticket:\n{text}"],
+        "round_limit": max(int(state.get("round_limit") or 0), int(state.get("round") or 0) + 1),
+    }, False
+
+
+def build_graph(deps: GraphDeps, checkpointer: Any, pipeline: Compiled | None = None):
+    _disable_tracing()
+    flow = classic() if pipeline is None else Flow(pipeline)
+
+    def node(name: str, fn: Callable[[GraphState], dict[str, Any]], *, stage: str | None = None, record: bool = False):
+        def attempt(state: GraphState) -> dict[str, Any]:
             try:
-                updates = fn(state)
+                return fn(state)
             except WorktreeRepairable as exc:
-                updates = _worktree_repair_updates(state, exc, deps.redact)
+                if flow.fixer is None:
+                    return _workspace_error_updates(name, state, exc, deps.redact)
+                return _worktree_repair_updates(state, exc, deps.redact)
             except WorkspaceError as exc:
-                updates = _workspace_error_updates(name, state, exc, deps.redact)
+                return _workspace_error_updates(name, state, exc, deps.redact)
+
+        def wrapped(state: GraphState) -> dict[str, Any]:
+            step = int(state.get("steps") or 0) + 1
+            fresh: dict[str, Any] = {"steps": step, "outcome": None, "redirect": None}
+            changed, runs = ({}, True) if stage is None else _changed(deps, flow, name, state)
+            if not runs:
+                return {
+                    **fresh, **changed, "ask": None, "resume_to": None,
+                    "last": {"node": name, "kind": "ticket_changed"},
+                }
+            current = {**state, **changed}
+            key = f"{state['ticket_id']}-g{state['generation']}-{name}-{step}"
+            if stage is not None:
+                deps.recorder.event(
+                    "stage", {"node": stage, "round": int(state.get("round") or 0)},
+                    ticket_id=str(state["ticket_id"]),
+                )
+            if record:
+                deps.recorder.run_started(
+                    key=key, ticket_id=str(state["ticket_id"]), generation=int(state["generation"]),
+                    node=name, agent=None, role=None, round=int(state.get("round") or 0), tree=state.get("tree"),
+                )
+            updates = attempt(current)
+            if record:
+                ask = updates.get("ask")
+                deps.recorder.run_finished(
+                    key, state="failed" if ask else "ok", error=str(ask.get("question")) if ask else None,
+                    output=_engine_output(flow, name, updates),
+                )
             _after_side_effects(name)
-            return updates
+            return {**fresh, **changed, **updates}
         wrapped.__name__ = f"node_{name}"
         return wrapped
 
     builder = StateGraph(GraphState)
-    builder.add_node("prepare", node("prepare", lambda s: _prepare(deps, s)))
-    builder.add_node("plan", node("plan", lambda s: _plan_node(deps, s)))
-    builder.add_node("product", node("product", lambda s: _product_node(deps, s)))
-    builder.add_node("architect", node("architect", lambda s: _architect_node(deps, s)))
-    builder.add_node("design", node("design", lambda s: _design_node(deps, s)))
-    builder.add_node("build", node("build", lambda s: _build_node(deps, s)))
-    builder.add_node("checks", node("checks", lambda s: _checks_node(deps, s)))
-    builder.add_node("qa", node("qa", lambda s: _qa_node(deps, s)))
-    builder.add_node("security", node("security", lambda s: _security_node(deps, s)))
-    builder.add_node("release", node("release", lambda s: _release_node(deps, s)))
-    builder.add_node("review", node("review", lambda s: _review_node(deps, s)))
-    builder.add_node("commit", node("commit", lambda s: _commit_node(deps, s)))
-    builder.add_node("sync", node("sync", lambda s: _sync_node(deps, s)))
-    builder.add_node("integrate", node("integrate", lambda s: _integrate_node(deps, s)))
-    builder.add_node("ask", node("ask", lambda s: _ask_node(deps, s)))
-    builder.add_node("finish", node("finish", lambda s: _finish_node(deps, s)))
+    names: list[str] = []
 
-    def conditional(
-        source: str, path: Callable[[GraphState], str], targets: tuple[str, ...]
-    ) -> None:
-        builder.add_conditional_edges(source, path, {target: target for target in targets})
+    def add(name: str, fn: Callable[[GraphState], dict[str, Any]], **options: Any) -> None:
+        names.append(name)
+        builder.add_node(name, node(name, fn, **options))
 
+    def agent(name: str) -> Callable[[GraphState], dict[str, Any]]:
+        if flow.roles[name] == "lead":
+            return lambda s: _plan_node(deps, flow, s)
+        if name in flow.writers:
+            return lambda s: _build_node(deps, s, name, flow)
+        if flow.output(name) is Output.VERDICT:
+            return lambda s: _verdict_node(deps, flow, s, name)
+        run = _report_node if name in flow.pre_reports else _release_node
+        return lambda s: run(deps, flow, s, name)
+
+    def drawn(fn: Callable[..., dict[str, Any]], name: str) -> Callable[[GraphState], dict[str, Any]]:
+        return lambda s: fn(deps, flow, s, name)
+
+    add("prepare", lambda s: _prepare(deps, s, flow), stage="prepare")
+    for name, item in flow.nodes.items():
+        if item.type == "integrate" or (item.type == "agent" and item.group):
+            continue
+        if item.type == "agent":
+            add(name, agent(name), stage=name)
+        elif item.type == "checks":
+            add(name, lambda s: _checks_node(deps, s, flow), stage=name, record=True)
+        else:
+            fn = {
+                "group": _group_node, "condition": _condition_node, "question": _question_node,
+                "approval": _approval_node, "merge": _merge_node, "report": _report_end_node,
+            }[item.type]
+            add(name, drawn(fn, name), stage=name, record=item.type == "merge")
+    if flow.kind != "research":
+        add(GATE, drawn(_approval_node, GATE), stage=GATE)
+        # The drawing shows these three as one piece.
+        add("commit", lambda s: _commit_node(deps, s, flow), stage="integrate")
+        add("sync", lambda s: _sync_node(deps, s, flow), stage="integrate")
+        add("integrate", lambda s: _integrate_node(deps, s), stage="integrate", record=True)
+    add("ask", lambda s: _ask_node(deps, s, flow))
+    add("finish", lambda s: _finish_node(deps, s))
+
+    targets = {name: name for name in names}
     builder.add_edge(START, "prepare")
-    conditional("prepare", _route_after_prepare, ("ask", "plan", "build"))
-    conditional("plan", _route_after_plan, ("ask", "product", "architect", "design", "build"))
-    conditional("product", lambda s: _route_after_pre(s, "product"), ("ask", "architect", "design", "build"))
-    conditional("architect", lambda s: _route_after_pre(s, "architect"), ("ask", "design", "build"))
-    conditional("design", lambda s: _route_after_pre(s, "design"), ("ask", "build"))
-    conditional("build", _route_after_build, ("ask", "build", "checks"))
-    conditional(
-        "checks",
-        _route_after_checks,
-        ("ask", "build", "integrate", "qa", "security", "release", "review", "commit"),
-    )
-    conditional(
-        "qa",
-        lambda s: _route_after_verifier(s, "qa"),
-        ("ask", "qa", "build", "security", "release", "review", "commit"),
-    )
-    conditional(
-        "security",
-        lambda s: _route_after_verifier(s, "security"),
-        ("ask", "security", "build", "release", "review", "commit"),
-    )
-    conditional(
-        "release",
-        lambda s: _route_after_verifier(s, "release"),
-        ("ask", "build", "review", "commit"),
-    )
-    conditional(
-        "review",
-        lambda s: _route_after_verifier(s, "review"),
-        ("ask", "review", "build", "commit"),
-    )
-    conditional("commit", _route_after_commit, ("ask", "build", "checks", "sync"))
-    conditional("sync", _route_after_sync, ("ask", "build", "checks", "integrate"))
-    conditional("integrate", _route_after_integrate, ("ask", "build", "finish", "sync"))
-    conditional(
-        "ask",
-        _route_after_ask,
-        (
-            "finish", "prepare", "plan", "product", "architect", "design", "build",
-            "checks", "qa", "security", "release", "review", "commit", "sync", "integrate",
-        ),
-    )
+    for name in names:
+        if name == "finish":
+            continue
+        path = _route_after_ask if name == "ask" else (lambda s, n=name: _route(deps, flow, n, s))
+        builder.add_conditional_edges(name, path, targets)
     builder.add_edge("finish", END)
     return builder.compile(checkpointer=checkpointer)
+
+
+def _engine_output(flow: Flow, name: str, updates: Mapping[str, Any]) -> dict[str, Any] | None:
+    if name == flow.checks:
+        result = updates.get("checks_result")
+        return dict(result) if isinstance(result, dict) else None
+    return dict(updates.get("last") or {}) or None

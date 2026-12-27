@@ -5,7 +5,7 @@ import json
 import os
 import threading
 import time
-from collections.abc import Mapping
+from collections.abc import Callable, Mapping
 from pathlib import Path
 from typing import Any
 
@@ -37,6 +37,7 @@ class Core:
     def __init__(
         self, queue: TicketQueue, config: config_module.Config, *, config_path: str | None, state_dir: Path,
         scheduler: Any = None, env: Mapping[str, str] | None = None,
+        on_config: Callable[[config_module.Config], None] | None = None,
     ) -> None:
         self.queue = queue
         self.config = config
@@ -45,6 +46,7 @@ class Core:
         self.env = os.environ if env is None else env
         self.config_dir = config_module.resolve_config_path(config_path, self.env).parent
         self.scheduler = scheduler
+        self._on_config = on_config
         self.docs = DocStore(self.config_dir, lambda: self.config)
         self.projects = ProjectStore(self.docs)
         self.bundles = BundleStore(self.docs)
@@ -61,6 +63,8 @@ class Core:
         new = config_module.load(self.config_path, self.env)
         if new.sandbox.mode == "off":
             raise config_module.ConfigError("sandbox.mode: the service refuses mode 'off'")
+        if self._on_config is not None:
+            self._on_config(new)
         self.config = new
         return new
 
