@@ -1,0 +1,1761 @@
+"""Single source for the API: strict models, method table and generated files.
+
+`python -m factory_graph.api.schema` prints the schema document; `--gen`
+writes the generated files consumed by the UI and the Tauri bridge.
+"""
+from __future__ import annotations
+
+import argparse
+import json
+import sys
+import warnings
+from dataclasses import dataclass
+from pathlib import Path
+from typing import Annotated, Any, Literal, Union
+
+from pydantic import BaseModel, ConfigDict, Field, model_validator
+
+# Pydantic warns when a field shadows BaseModel.schema; the protocol key is "schema".
+warnings.filterwarnings(
+    "ignore", message='Field name "schema".*', category=UserWarning, module=__name__
+)
+
+ID_PATTERN = r"^[a-z][a-z0-9-]{0,31}$"
+HASH_PATTERN = r"^[0-9a-f]{64}$"
+SHA_PATTERN = r"^[0-9a-f]{40}(?:[0-9a-f]{24})?$"
+TIMESTAMP_PATTERN = (
+    r"^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d{6})?(?:\+00:00|Z)$"
+)
+MODEL_REF_PATTERN = r"^[^/\s]+/\S+$"
+
+Id = Annotated[str, Field(pattern=ID_PATTERN)]
+NodeId = Annotated[str, Field(pattern=ID_PATTERN)]
+Hash = Annotated[str, Field(pattern=HASH_PATTERN)]
+Sha = Annotated[str, Field(pattern=SHA_PATTERN)]
+Timestamp = Annotated[str, Field(pattern=TIMESTAMP_PATTERN)]
+ModelRefStr = Annotated[str, Field(pattern=MODEL_REF_PATTERN)]
+
+
+class _Strict(BaseModel):
+    model_config = ConfigDict(
+        extra="forbid", strict=True, validate_by_name=True, validate_by_alias=True
+    )
+
+
+class _Loose(BaseModel):
+    model_config = ConfigDict(extra="allow", strict=True)
+
+
+# --- enums as literals -------------------------------------------------------
+
+TicketKind = Literal["work", "research", "merge"]
+TicketTemplate = Literal["free", "feature", "bug", "refactor", "research"]
+Priority = Literal["high", "normal", "low"]
+TicketState = Literal["queued", "running", "needs_you", "failed", "done", "cancelled"]
+TicketStart = Literal["auto", "now", "hold"]
+ChangeState = Literal["pending", "applied", "moved"]
+ChangeEffect = Literal["added", "reopened", "new_ticket"]
+RunState = Literal["running", "ok", "failed", "limit", "timeout", "interrupted"]
+JobKind = Literal["chat", "preflight"]
+JobState = Literal["queued", "running", "done", "failed", "cancelled"]
+MergeState = Literal["preparing", "ready", "merged", "stale", "discarded"]
+ProposalState = Literal["pending", "confirmed", "dismissed"]
+ProposalKind = Literal[
+    "ticket.create", "ticket.change", "ticket.start", "ticket.cancel",
+    "ticket.retry", "ticket.priority",
+]
+PipelineKind = Literal["work", "research", "merge"]
+BaseRole = Literal[
+    "lead", "product", "architect", "design", "build", "qa", "security",
+    "release", "review", "chat", "intake",
+]
+Effort = Literal["low", "medium", "high", "xhigh", "max"]
+AccessLevel = Literal["read", "verify", "write"]
+Outcome = Literal[
+    "ok", "accept", "reject", "pass", "fail", "yes", "no", "answered",
+    "approved", "rejected", "clean", "conflict",
+]
+ConditionField = Literal[
+    "template", "priority", "planned", "round", "changed_files", "diff_chars",
+]
+ConditionOp = Literal["in", "any_glob", "gt"]
+MergeReason = Literal[
+    "nothing", "no_target", "target_moved", "dirty", "untracked",
+    "in_progress", "failed",
+]
+RepoErrorReason = Literal[
+    "not_git", "no_commits", "lfs", "bare", "duplicate", "branch",
+]
+KeysErrorReason = Literal["unknown_name", "bad_value", "store_failed"]
+NoticeCode = Literal[
+    "ticket_done", "ticket_needs_you", "ticket_failed",
+    "providers_unavailable", "project_paused", "merge_ready",
+]
+
+EventKind = Literal[
+    "created", "claimed", "needs_you", "answered", "released", "done", "failed",
+    "cancelled", "cancel_requested", "new_generation", "secured", "secure_error",
+    "cleanup_error", "stage", "run_started", "run_finished", "tool", "text",
+    "usage", "checks", "change", "project", "document", "settings", "job",
+    "chat", "merge", "try", "notice",
+]
+
+
+# --- shared types (3.3) ------------------------------------------------------
+
+class Issue(_Strict):
+    path: str
+    code: str
+    message: str
+    node_id: Id | None = None
+    severity: Literal["error", "warning"]
+
+
+class ProjectDocInput(_Strict):
+    schema: Literal[1]
+    name: str
+    repo: str
+    mode: Literal["manual", "auto"]
+    checks: list[str]
+    network: bool | None = None
+    extra_ro_paths: list[str]
+    integration_branch: str
+    target_branch: str | None = None
+    pipeline: Id
+    research_pipeline: Id
+    devops_pipeline: Id
+    try_command: str | None = None
+    try_network: bool
+
+
+class ProjectDoc(ProjectDocInput):
+    id: Id
+
+
+class ProjectCounts(_Strict):
+    queued: int
+    running: int
+    needs_you: int
+    failed: int
+
+
+class Question(_Strict):
+    interrupt_id: str | None = None
+    kind: str
+    question: str
+    context: dict[str, Any]
+
+
+class Change(_Strict):
+    id: int
+    text: str
+    state: ChangeState
+    effect: ChangeEffect | None = None
+    new_ticket_id: Id | None = None
+    created_at: Timestamp
+    applied_at: Timestamp | None = None
+
+
+class TicketRow(_Strict):
+    id: Id
+    project_id: Id | None = None
+    title: str
+    kind: TicketKind
+    template: TicketTemplate
+    priority: Priority
+    state: TicketState
+    start: TicketStart
+    stage: str | None = None
+    question_kind: str | None = None
+    created_at: Timestamp
+    updated_at: Timestamp
+    parent_id: Id | None = None
+    not_before: Timestamp | None = None
+    error: str | None = None
+
+
+class TicketPipeline(_Strict):
+    hash: Hash
+    id: Id
+    name: str
+
+
+class Ticket(TicketRow):
+    details: str
+    fields: dict[str, Any]
+    assumptions: list[str]
+    plan_assumptions: list[str]
+    checks: list[str]
+    question: Question | None = None
+    result: dict[str, Any] | None = None
+    pipeline: TicketPipeline | None = None
+    changes: list[Change]
+    generation: int
+    attempts: int
+
+
+class Usage(_Strict):
+    model: str
+    calls: int
+    input_tokens: int
+    output_tokens: int
+    cache_read_tokens: int
+
+
+class Run(_Strict):
+    id: int
+    node: str
+    agent: Id | None = None
+    role: BaseRole | None = None
+    round: int
+    tree: Sha | None = None
+    state: RunState
+    resumes: int
+    started_at: Timestamp
+    ended_at: Timestamp | None = None
+    model: str | None = None
+    handovers: list[str]
+    output: dict[str, Any] | None = None
+    error: str | None = None
+    usage: list[Usage]
+
+
+class Event(_Strict):
+    seq: int
+    at: Timestamp
+    project_id: Id | None = None
+    ticket_id: Id | None = None
+    run_id: int | None = None
+    kind: EventKind
+    data: dict[str, Any]
+
+
+class DocRow(_Strict):
+    id: Id
+    name: str
+    hash: Hash
+    builtin: bool
+    modified: bool
+    issues: list[Issue]
+
+
+class Job(_Strict):
+    id: Id
+    kind: JobKind
+    state: JobState
+    result: dict[str, Any] | None = None
+    error: str | None = None
+
+
+class MergeTicket(_Strict):
+    id: Id
+    title: str
+
+
+class MergeBlocked(_Strict):
+    reason: str
+    files: list[str] | None = None
+    path: str | None = None
+    command: str | None = None
+
+
+class Merge(_Strict):
+    ticket_id: Id
+    state: MergeState
+    target_branch: str
+    target_sha: Sha
+    integration_sha: Sha
+    merge_sha: Sha | None = None
+    blocked: MergeBlocked | None = None
+
+
+class MergeStatus(_Strict):
+    ahead: int
+    behind: int
+    tickets: list[MergeTicket]
+    current: Merge | None = None
+
+
+class Project(_Strict):
+    doc: ProjectDoc
+    hash: Hash
+    paused: bool
+    pause_reason: str | None = None
+    counts: ProjectCounts
+    active_ticket: Id | None = None
+    merge: MergeStatus
+    issues: list[Issue]
+
+
+class PreflightQuestion(_Strict):
+    question: str
+    why: str
+    suggestion: str
+
+
+class Preflight(_Strict):
+    understood: list[str] = Field(max_length=8)
+    assumptions: list[str] = Field(max_length=8)
+    questions: list[PreflightQuestion] = Field(max_length=5)
+
+
+class Proposal(_Strict):
+    id: int
+    kind: ProposalKind
+    params: dict[str, Any]
+    state: ProposalState
+    result: Any | None = None
+
+
+# --- pipelines as data (4.1) -------------------------------------------------
+
+class PipelineLimits(_Strict):
+    build_rounds: int = Field(ge=1, le=10)
+    conflict_rounds: int = Field(ge=0, le=5)
+
+
+class Point(_Strict):
+    x: int | float
+    y: int | float
+
+
+class AgentNode(_Strict):
+    id: NodeId
+    type: Literal["agent"]
+    agent: Id
+    optional: bool
+    group: Id | None = None
+
+
+class GroupNode(_Strict):
+    id: NodeId
+    type: Literal["group"]
+    label: str
+
+
+class ChecksNode(_Strict):
+    id: NodeId
+    type: Literal["checks"]
+
+
+class QuestionNode(_Strict):
+    id: NodeId
+    type: Literal["question"]
+    text: str
+
+
+class ApprovalNode(_Strict):
+    id: NodeId
+    type: Literal["approval"]
+
+
+class ConditionTest(_Strict):
+    field: ConditionField
+    op: ConditionOp
+    value: list[str] | int
+
+
+class ConditionNode(_Strict):
+    id: NodeId
+    type: Literal["condition"]
+    test: ConditionTest
+
+
+class MergeNode(_Strict):
+    id: NodeId
+    type: Literal["merge"]
+
+
+class IntegrateNode(_Strict):
+    id: NodeId
+    type: Literal["integrate"]
+
+
+class ReportNode(_Strict):
+    id: NodeId
+    type: Literal["report"]
+
+
+PipelineNode = Annotated[
+    Union[
+        AgentNode, GroupNode, ChecksNode, QuestionNode, ApprovalNode,
+        ConditionNode, MergeNode, IntegrateNode, ReportNode,
+    ],
+    Field(discriminator="type"),
+]
+
+
+class Edge(_Strict):
+    from_: NodeId = Field(alias="from")
+    on: Outcome
+    to: NodeId
+
+
+class PipelineDoc(_Strict):
+    schema: Literal[1]
+    id: Id
+    name: str
+    kind: PipelineKind
+    nodes: list[PipelineNode] = Field(max_length=40)
+    edges: list[Edge]
+    fixer: Id | None = None
+    limits: PipelineLimits
+    layout: dict[Id, Point]
+
+
+# --- agents as documents (5) -------------------------------------------------
+
+class Look(_Strict):
+    head: Literal["round", "square", "long"]
+    hair: Literal["none", "short", "parted", "curly", "long", "bun", "mohawk"]
+    gear: Literal[
+        "none", "helmet", "visor", "loupe", "beret", "headset", "cap",
+        "goggles", "pencil", "glasses",
+    ]
+    shirt: Literal["plain", "stripes", "band", "sash", "halves", "hoops"]
+    face: Literal["calm", "smile", "stern", "moustache", "beard"]
+    skin: int = Field(ge=0, le=5)
+    hairColor: int = Field(ge=0, le=5)
+    colorA: int = Field(ge=0, le=11)
+    colorB: int = Field(ge=0, le=11)
+
+
+class AgentDoc(_Strict):
+    schema: Literal[1]
+    id: Id
+    name: str
+    look: Look
+    personality: str = Field(max_length=120)
+    role: BaseRole
+    prompt: str | None = Field(default=None, max_length=32768)
+    models: list[ModelRefStr] = Field(min_length=1, max_length=5)
+    escalation: list[ModelRefStr] = Field(max_length=3)
+    escalate_after: int = Field(ge=1, le=5)
+    effort: Effort | None
+    access: AccessLevel
+    timeout_s: int = Field(ge=60, le=14400)
+    max_turns: int = Field(ge=1, le=500)
+    skills: list[Id] = Field(max_length=4)
+
+
+# --- 3.4 system, settings, doctor -------------------------------------------
+
+class SystemHelloParams(_Strict):
+    client: str
+    version: str
+    notify: bool
+
+
+class SystemHelloResult(_Strict):
+    api: Literal[1]
+    version: str
+    pid: int
+    started_at: Timestamp
+    cursor: int
+
+
+class WorkerInfo(_Strict):
+    ticket_id: Id
+    project_id: Id
+    pid: int
+    started_at: Timestamp
+
+
+class SystemStatusParams(_Strict):
+    pass
+
+
+class SystemStatusResult(_Strict):
+    workers: list[WorkerInfo]
+    jobs: int
+    socket: str
+    db_version: int
+    unscheduled_repos: list[str]
+
+
+class Availability(_Strict):
+    available: bool
+
+
+class ServiceInfo(_Strict):
+    unit: str | None = None
+
+
+class SystemDoctorParams(_Strict):
+    pass
+
+
+class SystemDoctorResult(_Strict):
+    git: dict[str, Any]
+    sandbox: dict[str, Any]
+    keys: list[dict[str, Any]]
+    claude_code: list[dict[str, Any]]
+    roles: list[dict[str, Any]]
+    keyring: Availability
+    notify: Availability
+    service: ServiceInfo
+
+
+class SystemPathParams(_Strict):
+    kind: Literal["repo", "integration", "try"]
+    id: Id
+
+
+class SystemPathResult(_Strict):
+    path: str
+
+
+class SettingsGetParams(_Strict):
+    pass
+
+
+class SettingsResult(_Strict):
+    values: dict[str, Any]
+    defaults: dict[str, Any]
+    pinned: list[str]
+    hash: Hash
+
+
+class SettingsSetParams(_Strict):
+    changes: dict[str, Any]
+    base_hash: Hash
+
+
+class SettingsSetResult(SettingsResult):
+    pass
+
+
+# --- 3.5 projects ------------------------------------------------------------
+
+class ProjectProbeParams(_Strict):
+    path: str
+
+
+class ProjectProbeResult(_Strict):
+    repo: str
+    branches: list[str]
+    current_branch: str | None = None
+    dirty: bool
+    suggested: ProjectDoc
+
+
+class ProjectListParams(_Strict):
+    pass
+
+
+class UnregisteredRepo(_Strict):
+    repo: str
+    tickets: int
+
+
+class ProjectListResult(_Strict):
+    projects: list[Project]
+    unregistered: list[UnregisteredRepo]
+    cursor: int
+
+
+class ProjectAddParams(_Strict):
+    doc: ProjectDocInput
+
+
+class ProjectAddResult(Project):
+    pass
+
+
+class ProjectUpdateParams(_Strict):
+    doc: ProjectDoc
+    base_hash: Hash
+
+
+class ProjectUpdateResult(Project):
+    pass
+
+
+class ProjectRemoveParams(_Strict):
+    id: Id
+
+
+class ProjectRemoveResult(_Strict):
+    pass
+
+
+class ProjectPauseParams(_Strict):
+    id: Id
+    paused: bool
+
+
+class ProjectPauseResult(Project):
+    pass
+
+
+# --- 3.6 tickets -------------------------------------------------------------
+
+class TicketListParams(_Strict):
+    project_id: Id | None = None
+    states: list[TicketState] | None = None
+    limit: int = Field(ge=1, le=200)
+    before: Id | None = None
+
+
+class TicketListResult(_Strict):
+    tickets: list[TicketRow]
+    cursor: int
+
+
+class TicketGetParams(_Strict):
+    id: Id
+
+
+class TicketGetResult(_Strict):
+    ticket: Ticket
+    runs: list[Run]
+    cursor: int
+
+
+class TicketPreflightParams(_Strict):
+    project_id: Id
+    template: TicketTemplate
+    title: str
+    fields: dict[str, Any]
+
+
+class TicketPreflightResult(_Strict):
+    job_id: Id
+
+
+class TicketAnswer(_Strict):
+    question: str
+    answer: str
+
+
+class TicketCreateParams(_Strict):
+    project_id: Id
+    template: TicketTemplate
+    title: str
+    fields: dict[str, Any]
+    priority: Priority
+    assumptions: list[str]
+    answers: list[TicketAnswer]
+    start: bool
+    client_key: str | None = None
+
+
+class TicketCreateResult(Ticket):
+    pass
+
+
+class TicketUpdateParams(_Strict):
+    id: Id
+    title: str
+    fields: dict[str, Any]
+    assumptions: list[str]
+
+
+class TicketUpdateResult(Ticket):
+    pass
+
+
+class TicketStartParams(_Strict):
+    id: Id
+
+
+class TicketStartResult(TicketRow):
+    pass
+
+
+class TicketInterruptParams(_Strict):
+    id: Id
+
+
+class TicketInterruptResult(TicketRow):
+    pass
+
+
+class TicketChangeParams(_Strict):
+    id: Id
+    text: str
+    now: bool
+
+
+PredictedEffect = Literal["added", "reopened", "new_ticket"]
+
+
+class TicketChangeResult(_Strict):
+    change: Change
+    predicted: PredictedEffect
+    ticket_id: Id
+
+
+class TicketAnswerParams(_Strict):
+    id: Id
+    interrupt_id: str | None = None
+    text: str
+
+
+class TicketAnswerResult(TicketRow):
+    pass
+
+
+class TicketApproveParams(_Strict):
+    id: Id
+    interrupt_id: str
+    tree: Sha
+
+
+class TicketApproveResult(TicketRow):
+    pass
+
+
+class TicketRejectParams(_Strict):
+    id: Id
+    interrupt_id: str
+    tree: Sha
+    feedback: str
+
+
+class TicketRejectResult(TicketRow):
+    pass
+
+
+class TicketCancelParams(_Strict):
+    id: Id
+
+
+class TicketCancelResult(TicketRow):
+    pass
+
+
+class TicketRetryParams(_Strict):
+    id: Id
+
+
+class TicketRetryResult(TicketRow):
+    pass
+
+
+class TicketPriorityParams(_Strict):
+    id: Id
+    priority: Priority
+
+
+class TicketPriorityResult(TicketRow):
+    pass
+
+
+class TicketDiffParams(_Strict):
+    id: Id
+    path: str | None = None
+    offset: int = Field(ge=0)
+    limit: int = Field(ge=0, le=200000)
+
+
+class TicketDiffResult(_Strict):
+    files: list[str]
+    text: str
+    total: int
+    truncated: bool
+    live: bool
+
+
+class TicketTryParams(_Strict):
+    id: Id
+    run: bool
+
+
+class TicketTryResult(_Strict):
+    path: str
+    running: bool
+
+
+class TicketTryStopParams(_Strict):
+    id: Id
+
+
+class TicketTryStopResult(_Strict):
+    pass
+
+
+# --- 3.7 runs and events -----------------------------------------------------
+
+class RunGetParams(_Strict):
+    id: int
+
+
+class RunGetResult(Run):
+    pass
+
+
+class EventListParams(_Strict):
+    ticket_id: Id | None = None
+    project_id: Id | None = None
+    run_id: int | None = None
+    kinds: list[str] | None = None
+    before: int | None = None
+    after: int | None = None
+    limit: int = Field(ge=1, le=500)
+
+
+class EventListResult(_Strict):
+    events: list[Event]
+    cursor: int
+
+
+class EventSubscribeParams(_Strict):
+    cursor: int | None = None
+    ticket_id: Id | None = None
+    project_id: Id | None = None
+    kinds: list[str] | None = None
+
+
+class EventSubscribeResult(_Strict):
+    subscription: int
+    cursor: int
+
+
+class EventUnsubscribeParams(_Strict):
+    subscription: int
+
+
+class EventUnsubscribeResult(_Strict):
+    pass
+
+
+# --- 3.8 pipelines, agents, skills, import ----------------------------------
+
+class PipelineListParams(_Strict):
+    pass
+
+
+class PipelineRow(DocRow):
+    kind: PipelineKind
+
+
+class PipelineDefaults(_Strict):
+    work: Id
+    research: Id
+    merge: Id
+
+
+class PipelineListResult(_Strict):
+    pipelines: list[PipelineRow]
+    defaults: PipelineDefaults
+
+
+class PipelineGetParams(_Strict):
+    id: Id | None = None
+    hash: Hash | None = None
+
+    @model_validator(mode="after")
+    def _one_selector(self) -> "PipelineGetParams":
+        if (self.id is None) == (self.hash is None):
+            raise ValueError("exactly one of id or hash is required")
+        return self
+
+
+class PipelineGetResult(_Strict):
+    doc: PipelineDoc
+    hash: Hash
+    builtin: bool
+    agents: dict[str, AgentDoc]
+    issues: list[Issue]
+
+
+class PipelineValidateParams(_Strict):
+    doc: PipelineDoc
+
+
+class PipelineValidateResult(_Strict):
+    issues: list[Issue]
+
+
+class PipelineSaveParams(_Strict):
+    doc: PipelineDoc
+    base_hash: Hash | None = None
+
+
+class PipelineSaveResult(_Strict):
+    hash: Hash
+    issues: list[Issue]
+
+
+class PipelineDeleteParams(_Strict):
+    id: Id
+
+
+class PipelineDeleteResult(_Strict):
+    pass
+
+
+class PipelineSetDefaultParams(_Strict):
+    kind: PipelineKind
+    id: Id
+
+
+class PipelineSetDefaultResult(_Strict):
+    pass
+
+
+class AgentListParams(_Strict):
+    pass
+
+
+class AgentListResult(_Strict):
+    agents: list[DocRow]
+
+
+class AgentGetParams(_Strict):
+    id: Id | None = None
+    hash: Hash | None = None
+
+    @model_validator(mode="after")
+    def _one_selector(self) -> "AgentGetParams":
+        if (self.id is None) == (self.hash is None):
+            raise ValueError("exactly one of id or hash is required")
+        return self
+
+
+class AgentGetResult(_Strict):
+    doc: AgentDoc
+    hash: Hash
+    builtin: bool
+    issues: list[Issue]
+
+
+class AgentSaveParams(_Strict):
+    doc: AgentDoc
+    base_hash: Hash | None = None
+
+
+class AgentSaveResult(_Strict):
+    hash: Hash
+    issues: list[Issue]
+
+
+class AgentDeleteParams(_Strict):
+    id: Id
+
+
+class AgentDeleteResult(_Strict):
+    pass
+
+
+class SkillRow(_Strict):
+    id: Id
+    name: str
+    description: str
+    hash: Hash
+    origin: str
+
+
+class SkillListParams(_Strict):
+    pass
+
+
+class SkillListResult(_Strict):
+    skills: list[SkillRow]
+
+
+class SkillGetParams(_Strict):
+    id: Id
+
+
+class SkillGetResult(_Strict):
+    id: Id
+    text: str
+    hash: Hash
+    origin: str
+
+
+class SkillDeleteParams(_Strict):
+    id: Id
+
+
+class SkillDeleteResult(_Strict):
+    pass
+
+
+class ExportGetParams(_Strict):
+    kind: Literal["pipeline", "agent"]
+    id: Id
+
+
+class ExportGetResult(_Strict):
+    name: str
+    content: str
+
+
+class ImportItem(_Strict):
+    kind: Literal["pipeline", "agent", "skill"]
+    id: Id
+    action: Literal["create", "replace"]
+    name: str
+
+
+class ImportAccess(_Strict):
+    agent: Id
+    from_: str | None = Field(default=None, alias="from")
+    to: str
+
+
+class ImportModel(_Strict):
+    agent: Id
+    from_: list[str] = Field(alias="from")
+    to: list[str]
+    sends_code_to: list[str]
+
+
+class PromptText(_Strict):
+    agent: Id
+    text: str
+
+
+class SkillText(_Strict):
+    id: Id
+    text: str
+
+
+class Bundle(_Strict):
+    factory_graph_bundle: Literal[1]
+    pipelines: list[PipelineDoc]
+    agents: list[AgentDoc]
+    skills: list[SkillText]
+
+
+class ImportPreview(_Strict):
+    preview_hash: Hash
+    items: list[ImportItem]
+    access: list[ImportAccess]
+    models: list[ImportModel]
+    prompts: list[PromptText]
+    skills: list[SkillText]
+    commands: list[Any]
+    network: list[Any]
+    issues: list[Issue]
+
+
+class ImportPreviewParams(_Strict):
+    content: str = Field(max_length=1_048_576)
+
+
+class ImportPreviewResult(ImportPreview):
+    pass
+
+
+class SavedDoc(_Strict):
+    kind: Literal["pipeline", "agent", "skill"]
+    id: Id
+
+
+class ImportApplyParams(_Strict):
+    content: str = Field(max_length=1_048_576)
+    preview_hash: Hash
+
+
+class ImportApplyResult(_Strict):
+    saved: list[SavedDoc]
+
+
+# --- 3.9 providers and keys --------------------------------------------------
+
+class ClaudeStatus(_Strict):
+    binary_exists: bool
+    signed_in: bool
+
+
+class ProviderInfo(_Strict):
+    id: Id
+    harness: str
+    kind: Literal["openai", "anthropic"] | None = None
+    base_url: str | None = None
+    api_key_env: str | None = None
+    key: Literal["present", "missing", "not_needed"]
+    key_store: str | None = None
+    claude: ClaudeStatus | None = None
+    pinned: bool
+
+
+class ProviderListParams(_Strict):
+    pass
+
+
+class ProviderListResult(_Strict):
+    providers: list[ProviderInfo]
+
+
+class ProviderSaveParams(_Strict):
+    id: Id
+    kind: Literal["openai", "anthropic"]
+    base_url: str | None = None
+    api_key_env: str
+    session_header: str | None = None
+    supports_reasoning_effort: bool | None = None
+
+
+class ProviderSaveResult(ProviderInfo):
+    pass
+
+
+class ProviderRemoveParams(_Strict):
+    id: Id
+
+
+class ProviderRemoveResult(_Strict):
+    pass
+
+
+class KeySetParams(_Strict):
+    name: str
+    value: str
+
+
+class KeySetResult(_Strict):
+    name: str
+    store: str
+
+
+class KeyClearParams(_Strict):
+    name: str
+
+
+class KeyClearResult(_Strict):
+    pass
+
+
+# --- 3.10 chat ---------------------------------------------------------------
+
+class ThreadInfo(_Strict):
+    id: Id
+    title: str
+    created_at: Timestamp
+    last_at: Timestamp
+
+
+class ChatThreadsParams(_Strict):
+    project_id: Id
+
+
+class ChatThreadsResult(_Strict):
+    threads: list[ThreadInfo]
+
+
+class ChatCreateParams(_Strict):
+    project_id: Id
+
+
+class ChatCreateResult(ThreadInfo):
+    pass
+
+
+class ChatArchiveParams(_Strict):
+    thread_id: Id
+
+
+class ChatArchiveResult(_Strict):
+    pass
+
+
+class ChatMessage(_Strict):
+    id: int
+    author: Literal["user", "factory"]
+    text: str
+    created_at: Timestamp
+    proposals: list[Proposal]
+
+
+class ChatMessagesParams(_Strict):
+    thread_id: Id
+    before: int | None = None
+    limit: int = Field(ge=1, le=100)
+
+
+class ChatMessagesResult(_Strict):
+    messages: list[ChatMessage]
+    pending_job: Job | None = None
+    cursor: int
+
+
+class ChatSendParams(_Strict):
+    thread_id: Id
+    text: str = Field(max_length=32768)
+
+
+class ChatSendResult(_Strict):
+    message_id: int
+    job_id: Id
+
+
+class JobGetParams(_Strict):
+    id: Id
+
+
+class JobGetResult(Job):
+    pass
+
+
+class JobCancelParams(_Strict):
+    id: Id
+
+
+class JobCancelResult(Job):
+    pass
+
+
+class ProposalConfirmParams(_Strict):
+    id: int
+    params: dict[str, Any] | None = None
+
+
+class ProposalConfirmResult(_Strict):
+    proposal: Proposal
+    result: Any
+
+
+class ProposalDismissParams(_Strict):
+    id: int
+
+
+class ProposalDismissResult(Proposal):
+    pass
+
+
+# --- 3.11 merges -------------------------------------------------------------
+
+class MergeStatusParams(_Strict):
+    project_id: Id
+
+
+class MergeStatusResult(MergeStatus):
+    pass
+
+
+class MergePrepareParams(_Strict):
+    project_id: Id
+
+
+class MergePrepareResult(Merge):
+    pass
+
+
+class MergeApplyParams(_Strict):
+    ticket_id: Id
+    merge_sha: Sha
+
+
+class MergeApplyResult(Merge):
+    pass
+
+
+class MergeDiscardParams(_Strict):
+    ticket_id: Id
+
+
+class MergeDiscardResult(_Strict):
+    pass
+
+
+# --- errors (3.2) ------------------------------------------------------------
+
+class EmptyErrorData(_Strict):
+    pass
+
+
+class InternalErrorData(_Strict):
+    log_id: str
+
+
+class InvalidParamsErrorData(_Strict):
+    issues: list[Issue]
+
+
+class NotFoundErrorData(_Strict):
+    what: str
+    id: str
+
+
+class BadStateErrorData(_Strict):
+    state: str
+    allowed: list[str]
+
+
+class ConflictErrorData(_Strict):
+    hash: Hash
+
+
+class InvalidDocumentErrorData(_Strict):
+    issues: list[Issue]
+
+
+class InUseErrorData(_Strict):
+    by: list[str]
+
+
+class RepoErrorData(_Strict):
+    reason: RepoErrorReason
+
+
+class KeysErrorData(_Strict):
+    reason: KeysErrorReason
+
+
+class MergeErrorData(_Strict):
+    reason: MergeReason
+    files: list[str] | None = None
+    path: str | None = None
+    command: str | None = None
+
+
+class PinnedErrorData(_Strict):
+    paths: list[str]
+
+
+class LimitErrorData(_Strict):
+    what: str
+
+
+@dataclass(frozen=True)
+class ErrorSpec:
+    code: int
+    data: type[BaseModel]
+
+
+ERRORS: dict[str, ErrorSpec] = {
+    "PARSE": ErrorSpec(-32700, EmptyErrorData),
+    "INVALID_REQUEST": ErrorSpec(-32600, EmptyErrorData),
+    "UNKNOWN_METHOD": ErrorSpec(-32601, EmptyErrorData),
+    "INTERNAL": ErrorSpec(-32603, InternalErrorData),
+    "INVALID_PARAMS": ErrorSpec(-32602, InvalidParamsErrorData),
+    "HELLO_REQUIRED": ErrorSpec(-32001, EmptyErrorData),
+    "NOT_FOUND": ErrorSpec(-32002, NotFoundErrorData),
+    "BAD_STATE": ErrorSpec(-32003, BadStateErrorData),
+    "CONFLICT": ErrorSpec(-32004, ConflictErrorData),
+    "INVALID_DOCUMENT": ErrorSpec(-32005, InvalidDocumentErrorData),
+    "IN_USE": ErrorSpec(-32006, InUseErrorData),
+    "REPO": ErrorSpec(-32007, RepoErrorData),
+    "KEYS": ErrorSpec(-32008, KeysErrorData),
+    "MERGE": ErrorSpec(-32009, MergeErrorData),
+    "PINNED": ErrorSpec(-32010, PinnedErrorData),
+    "LIMIT": ErrorSpec(-32011, LimitErrorData),
+}
+ERROR_CODES: dict[str, int] = {kind: spec.code for kind, spec in ERRORS.items()}
+ErrorKind = Literal[
+    "PARSE", "INVALID_REQUEST", "UNKNOWN_METHOD", "INTERNAL", "INVALID_PARAMS",
+    "HELLO_REQUIRED", "NOT_FOUND", "BAD_STATE", "CONFLICT", "INVALID_DOCUMENT",
+    "IN_USE", "REPO", "KEYS", "MERGE", "PINNED", "LIMIT",
+]
+
+
+# --- events (2.3) ------------------------------------------------------------
+
+class TicketEventData(_Loose):
+    """Existing ticket events keep their unchanged, free-form data."""
+
+
+class StageEventData(_Strict):
+    node: str
+    round: int
+
+
+class ToolEventData(_Strict):
+    name: str
+    args: dict[str, Any]
+    ok: bool
+    note: str | None = None
+    result: str
+    ms: int | float = Field(ge=0)
+
+
+class TextEventData(_Strict):
+    text: str
+
+
+class UsageEventData(_Strict):
+    model: str
+    input_tokens: int
+    output_tokens: int
+    cache_read_tokens: int
+
+
+class ChecksEventData(_Strict):
+    passed: bool
+    exit_code: int
+    timed_out: bool
+    commands: list[str]
+    output: str
+
+
+class ChangeEventData(_Strict):
+    id: int
+    state: ChangeState
+    effect: ChangeEffect | None = None
+    new_ticket_id: Id | None = None
+
+
+class ReloadEventData(_Strict):
+    id: Id | None = None
+    action: str
+
+
+class ProjectEventData(ReloadEventData):
+    pass
+
+
+class DocumentEventData(ReloadEventData):
+    pass
+
+
+class SettingsEventData(ReloadEventData):
+    pass
+
+
+class JobEventData(_Strict):
+    id: Id
+    kind: JobKind
+    state: JobState
+
+
+class ChatEventData(_Strict):
+    thread_id: Id
+    message_id: int
+
+
+class MergeEventData(_Strict):
+    ticket_id: Id
+    state: MergeState
+
+
+class TryEventData(_Strict):
+    state: str
+    exit_code: int | None = None
+    output: str | None = None
+
+
+class NoticeEventData(_Strict):
+    level: Literal["info", "attention", "error"]
+    code: NoticeCode
+    params: dict[str, str]
+
+
+EVENT_DATA: dict[str, type[BaseModel]] = {
+    "created": TicketEventData,
+    "claimed": TicketEventData,
+    "needs_you": TicketEventData,
+    "answered": TicketEventData,
+    "released": TicketEventData,
+    "done": TicketEventData,
+    "failed": TicketEventData,
+    "cancelled": TicketEventData,
+    "cancel_requested": TicketEventData,
+    "new_generation": TicketEventData,
+    "secured": TicketEventData,
+    "secure_error": TicketEventData,
+    "cleanup_error": TicketEventData,
+    "stage": StageEventData,
+    "run_started": Run,
+    "run_finished": Run,
+    "tool": ToolEventData,
+    "text": TextEventData,
+    "usage": UsageEventData,
+    "checks": ChecksEventData,
+    "change": ChangeEventData,
+    "project": ProjectEventData,
+    "document": DocumentEventData,
+    "settings": SettingsEventData,
+    "job": JobEventData,
+    "chat": ChatEventData,
+    "merge": MergeEventData,
+    "try": TryEventData,
+    "notice": NoticeEventData,
+}
+
+
+# --- templates (3.6) ---------------------------------------------------------
+
+TEMPLATE_FIELDS: dict[str, dict[str, Any]] = {
+    "feature": {
+        "kind": "work",
+        "fields": {
+            "description": {"type": "text", "required": True},
+            "acceptance": {"type": "list", "required": False},
+            "motivation": {"type": "text", "required": False},
+            "context": {"type": "text", "required": False},
+        },
+    },
+    "bug": {
+        "kind": "work",
+        "fields": {
+            "description": {"type": "text", "required": True},
+            "actual": {"type": "text", "required": True},
+            "expected": {"type": "text", "required": True},
+            "steps": {"type": "text", "required": False},
+            "acceptance": {"type": "list", "required": False},
+            "context": {"type": "text", "required": False},
+        },
+    },
+    "refactor": {
+        "kind": "work",
+        "fields": {
+            "description": {"type": "text", "required": True},
+            "target": {"type": "text", "required": True},
+            "motivation": {"type": "text", "required": True},
+            "acceptance": {"type": "list", "required": False},
+            "context": {"type": "text", "required": False},
+        },
+    },
+    "research": {
+        "kind": "research",
+        "fields": {
+            "description": {"type": "text", "required": True},
+            "question": {"type": "text", "required": True},
+            "hypotheses": {"type": "list", "required": False},
+            "scope": {"type": "text", "required": False},
+            "motivation": {"type": "text", "required": False},
+            "context": {"type": "text", "required": False},
+        },
+    },
+    "free": {
+        "kind": "work",
+        "fields": {
+            "description": {"type": "text", "required": False},
+        },
+    },
+}
+
+
+# --- methods (3.1) -----------------------------------------------------------
+
+@dataclass(frozen=True)
+class Method:
+    params: type[BaseModel]
+    result: type[BaseModel]
+    errors: tuple[str, ...]
+    mutates: bool
+
+
+METHODS: dict[str, Method] = {
+    "system.hello": Method(SystemHelloParams, SystemHelloResult, (), False),
+    "system.status": Method(SystemStatusParams, SystemStatusResult, (), False),
+    "system.doctor": Method(SystemDoctorParams, SystemDoctorResult, (), False),
+    "system.path": Method(SystemPathParams, SystemPathResult, ("NOT_FOUND",), False),
+    "settings.get": Method(SettingsGetParams, SettingsResult, (), False),
+    "settings.set": Method(
+        SettingsSetParams, SettingsSetResult,
+        ("CONFLICT", "INVALID_DOCUMENT", "PINNED"), True,
+    ),
+    "project.probe": Method(ProjectProbeParams, ProjectProbeResult, ("REPO",), False),
+    "project.list": Method(ProjectListParams, ProjectListResult, (), False),
+    "project.add": Method(
+        ProjectAddParams, ProjectAddResult, ("REPO", "INVALID_DOCUMENT"), True,
+    ),
+    "project.update": Method(
+        ProjectUpdateParams, ProjectUpdateResult,
+        ("CONFLICT", "INVALID_DOCUMENT", "REPO", "BAD_STATE"), True,
+    ),
+    "project.remove": Method(
+        ProjectRemoveParams, ProjectRemoveResult, ("BAD_STATE",), True,
+    ),
+    "project.pause": Method(ProjectPauseParams, ProjectPauseResult, (), True),
+    "ticket.list": Method(TicketListParams, TicketListResult, (), False),
+    "ticket.get": Method(TicketGetParams, TicketGetResult, (), False),
+    "ticket.preflight": Method(
+        TicketPreflightParams, TicketPreflightResult,
+        ("LIMIT", "INVALID_PARAMS"), True,
+    ),
+    "ticket.create": Method(
+        TicketCreateParams, TicketCreateResult, ("INVALID_PARAMS",), True,
+    ),
+    "ticket.update": Method(TicketUpdateParams, TicketUpdateResult, ("BAD_STATE",), True),
+    "ticket.start": Method(TicketStartParams, TicketStartResult, ("BAD_STATE",), True),
+    "ticket.interrupt": Method(
+        TicketInterruptParams, TicketInterruptResult, ("BAD_STATE",), True,
+    ),
+    "ticket.change": Method(TicketChangeParams, TicketChangeResult, ("BAD_STATE",), True),
+    "ticket.answer": Method(
+        TicketAnswerParams, TicketAnswerResult, ("BAD_STATE", "CONFLICT"), True,
+    ),
+    "ticket.approve": Method(
+        TicketApproveParams, TicketApproveResult, ("BAD_STATE", "CONFLICT"), True,
+    ),
+    "ticket.reject": Method(
+        TicketRejectParams, TicketRejectResult, ("BAD_STATE", "CONFLICT"), True,
+    ),
+    "ticket.cancel": Method(TicketCancelParams, TicketCancelResult, ("BAD_STATE",), True),
+    "ticket.retry": Method(TicketRetryParams, TicketRetryResult, ("BAD_STATE",), True),
+    "ticket.priority": Method(
+        TicketPriorityParams, TicketPriorityResult, ("BAD_STATE",), True,
+    ),
+    "ticket.diff": Method(TicketDiffParams, TicketDiffResult, ("NOT_FOUND",), False),
+    "ticket.try": Method(
+        TicketTryParams, TicketTryResult, ("BAD_STATE", "LIMIT"), True,
+    ),
+    "ticket.try_stop": Method(TicketTryStopParams, TicketTryStopResult, (), True),
+    "run.get": Method(RunGetParams, RunGetResult, (), False),
+    "event.list": Method(EventListParams, EventListResult, (), False),
+    "event.subscribe": Method(EventSubscribeParams, EventSubscribeResult, (), False),
+    "event.unsubscribe": Method(
+        EventUnsubscribeParams, EventUnsubscribeResult, (), False,
+    ),
+    "pipeline.list": Method(PipelineListParams, PipelineListResult, (), False),
+    "pipeline.get": Method(PipelineGetParams, PipelineGetResult, ("NOT_FOUND",), False),
+    "pipeline.validate": Method(
+        PipelineValidateParams, PipelineValidateResult, (), False,
+    ),
+    "pipeline.save": Method(
+        PipelineSaveParams, PipelineSaveResult,
+        ("CONFLICT", "INVALID_DOCUMENT"), True,
+    ),
+    "pipeline.delete": Method(PipelineDeleteParams, PipelineDeleteResult, ("IN_USE",), True),
+    "pipeline.set_default": Method(
+        PipelineSetDefaultParams, PipelineSetDefaultResult, ("INVALID_DOCUMENT",), True,
+    ),
+    "agent.list": Method(AgentListParams, AgentListResult, (), False),
+    "agent.get": Method(AgentGetParams, AgentGetResult, ("NOT_FOUND",), False),
+    "agent.save": Method(
+        AgentSaveParams, AgentSaveResult, ("CONFLICT", "INVALID_DOCUMENT"), True,
+    ),
+    "agent.delete": Method(AgentDeleteParams, AgentDeleteResult, ("IN_USE",), True),
+    "skill.list": Method(SkillListParams, SkillListResult, (), False),
+    "skill.get": Method(SkillGetParams, SkillGetResult, (), False),
+    "skill.delete": Method(SkillDeleteParams, SkillDeleteResult, ("IN_USE",), True),
+    "export.get": Method(ExportGetParams, ExportGetResult, (), False),
+    "import.preview": Method(
+        ImportPreviewParams, ImportPreviewResult, ("INVALID_DOCUMENT",), False,
+    ),
+    "import.apply": Method(ImportApplyParams, ImportApplyResult, ("CONFLICT",), True),
+    "provider.list": Method(ProviderListParams, ProviderListResult, (), False),
+    "provider.save": Method(
+        ProviderSaveParams, ProviderSaveResult, ("PINNED", "INVALID_DOCUMENT"), True,
+    ),
+    "provider.remove": Method(
+        ProviderRemoveParams, ProviderRemoveResult, ("IN_USE", "PINNED"), True,
+    ),
+    "key.set": Method(KeySetParams, KeySetResult, ("KEYS",), True),
+    "key.clear": Method(KeyClearParams, KeyClearResult, ("KEYS",), True),
+    "chat.threads": Method(ChatThreadsParams, ChatThreadsResult, (), False),
+    "chat.create": Method(ChatCreateParams, ChatCreateResult, (), True),
+    "chat.archive": Method(ChatArchiveParams, ChatArchiveResult, (), True),
+    "chat.messages": Method(ChatMessagesParams, ChatMessagesResult, (), False),
+    "chat.send": Method(ChatSendParams, ChatSendResult, ("BAD_STATE",), True),
+    "job.get": Method(JobGetParams, JobGetResult, (), False),
+    "job.cancel": Method(JobCancelParams, JobCancelResult, (), True),
+    "proposal.confirm": Method(
+        ProposalConfirmParams, ProposalConfirmResult,
+        ("BAD_STATE", "INVALID_PARAMS"), True,
+    ),
+    "proposal.dismiss": Method(
+        ProposalDismissParams, ProposalDismissResult, (), True,
+    ),
+    "merge.status": Method(MergeStatusParams, MergeStatusResult, (), False),
+    "merge.prepare": Method(
+        MergePrepareParams, MergePrepareResult, ("MERGE", "BAD_STATE"), True,
+    ),
+    "merge.apply": Method(
+        MergeApplyParams, MergeApplyResult,
+        ("MERGE", "BAD_STATE", "CONFLICT"), True,
+    ),
+    "merge.discard": Method(
+        MergeDiscardParams, MergeDiscardResult, ("BAD_STATE",), True,
+    ),
+}
+
+
+# --- schema document ---------------------------------------------------------
+
+def _all_models() -> list[type[BaseModel]]:
+    models: dict[str, type[BaseModel]] = {}
+    for value in globals().values():
+        if (
+            isinstance(value, type)
+            and issubclass(value, BaseModel)
+            and value.__module__ == __name__
+            and not value.__name__.startswith("_")
+        ):
+            models[value.__name__] = value
+    return [models[name] for name in sorted(models)]
+
+
+def _definitions() -> dict[str, dict[str, Any]]:
+    defs: dict[str, dict[str, Any]] = {}
+    for model in _all_models():
+        raw = model.model_json_schema(ref_template="#/$defs/{model}")
+        nested = raw.pop("$defs", {})
+        defs[model.__name__] = raw
+        for name, schema in nested.items():
+            defs.setdefault(name, schema)
+    return {name: defs[name] for name in sorted(defs)}
+
+
+def schema_document() -> dict[str, Any]:
+    defs = _definitions()
+    methods: dict[str, Any] = {}
+    for name in sorted(METHODS):
+        method = METHODS[name]
+        methods[name] = {
+            "params": {"$ref": f"#/$defs/{method.params.__name__}"},
+            "result": {"$ref": f"#/$defs/{method.result.__name__}"},
+            "errors": list(method.errors),
+            "mutates": method.mutates,
+        }
+    events = {
+        kind: {"$ref": f"#/$defs/{EVENT_DATA[kind].__name__}"}
+        for kind in sorted(EVENT_DATA)
+    }
+    errors = {
+        kind: {"code": ERRORS[kind].code, "data": {"$ref": f"#/$defs/{ERRORS[kind].data.__name__}"}}
+        for kind in sorted(ERRORS)
+    }
+    return {
+        "methods": methods,
+        "events": events,
+        "errors": errors,
+        "template_fields": TEMPLATE_FIELDS,
+        "$defs": defs,
+    }
+
+
+def schema_json() -> str:
+    return json.dumps(schema_document(), indent=2, sort_keys=True, ensure_ascii=False) + "\n"
+
+
+def methods_allowlist() -> list[str]:
+    return sorted(METHODS)
+
+
+def write_generated(root: Path = Path("ui")) -> list[Path]:
+    from . import tsgen
+
+    doc = schema_document()
+    root = Path(root)
+    schema_path = root / "src" / "api" / "schema.gen.json"
+    types_path = root / "src" / "api" / "types.gen.ts"
+    methods_path = root / "src-tauri" / "methods.gen.json"
+    for path in (schema_path, types_path, methods_path):
+        path.parent.mkdir(parents=True, exist_ok=True)
+    schema_path.write_text(
+        json.dumps(doc, indent=2, sort_keys=True, ensure_ascii=False) + "\n",
+        encoding="utf-8",
+    )
+    types_path.write_text(tsgen.generate(doc), encoding="utf-8")
+    methods_path.write_text(
+        json.dumps(methods_allowlist(), indent=2, ensure_ascii=False) + "\n",
+        encoding="utf-8",
+    )
+    return [schema_path, types_path, methods_path]
+
+
+def _main(argv: list[str] | None = None) -> int:
+    parser = argparse.ArgumentParser(prog="python -m factory_graph.api.schema")
+    parser.add_argument(
+        "--gen", nargs="?", const="ui", metavar="ROOT",
+        help="write the generated UI and bridge files under ROOT (default: ui)",
+    )
+    args = parser.parse_args(argv)
+    if args.gen is not None:
+        for path in write_generated(Path(args.gen)):
+            print(path)
+        return 0
+    sys.stdout.write(schema_json())
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(_main())
