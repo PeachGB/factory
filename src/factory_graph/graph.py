@@ -1897,8 +1897,6 @@ def _finish_node(deps: GraphDeps, state: GraphState) -> dict[str, Any]:
     no_checks = not list(state.get("checks") or [])
     result = {
         "status": "integrated" if sha else "reported" if state.get("reported_tree") else "failed",
-        "sha": sha if sha else None,
-        "diff": {"base": state["integrated_base"], "head": sha} if sha and state.get("integrated_base") else None,
         "reason": reason if reason else None,
         "no_checks": bool(no_checks),
         "checks_note": "no checks configured" if no_checks else "",
@@ -1908,6 +1906,9 @@ def _finish_node(deps: GraphDeps, state: GraphState) -> dict[str, Any]:
         "notes": [str(n) for n in (state.get("result_notes") or [])],
         "runs": [dict(r) for r in (state.get("runs") or [])],
     }
+    if sha:
+        result["sha"] = sha
+        result["diff"] = {"base": state["integrated_base"], "head": sha} if state.get("integrated_base") else None
     if state.get("reported_tree"):
         result["reports"] = {k: dict(v)["report"] for k, v in (state.get("reports") or {}).items()}
     return {"finished": True, "result": result, "last": {"node": "finish", "kind": "done"}}
