@@ -17,6 +17,7 @@ from .integration import Integration
 from .keys import default_stores
 from .mergeflow import MergeDesk, MergeWorkspace, merge_plan
 from .pipeline import InvalidPipeline
+from .projects import ProjectStore
 from .queue import Claim, StateError, TicketQueue
 from .worker import Terminated, Worker, signal_guard
 
@@ -60,11 +61,12 @@ def run_ticket(
     )
     config_dir = config_module.resolve_config_path(config_path, env).parent
     docs = DocStore(config_dir, lambda: config)
+    projects = ProjectStore(docs)
     ticket = queue.get(ticket_id)
     if ticket is None or ticket.project_id is None:
         return _fail(f"no ticket {ticket_id} with a project")
     try:
-        project = docs.get_project(ticket.project_id)
+        project = projects.get(ticket.project_id).doc
     except NotFound:
         return _fail(f"the project {ticket.project_id} does not exist")
 
@@ -75,7 +77,7 @@ def run_ticket(
                 if claim is None:
                     return NOTHING_TO_CLAIM
                 with claim:
-                    _run(claim, project, config, queue, docs, state_dir, config_dir, harness, env)
+                    _run(claim, project, config, queue, docs, projects, state_dir, config_dir, harness, env)
         except BlockingIOError:
             return NOTHING_TO_CLAIM
         except Terminated:
@@ -86,7 +88,7 @@ def run_ticket(
 
 def _run(
     claim: Claim, project: ProjectDoc, config: config_module.Config, queue: TicketQueue, docs: DocStore,
-    state_dir: Path, config_dir: Path, harness: str | None, env: Mapping[str, str],
+    projects: ProjectStore, state_dir: Path, config_dir: Path, harness: str | None, env: Mapping[str, str],
 ) -> None:
     ticket = claim.ticket
     if ticket.start == "hold":
@@ -120,7 +122,7 @@ def _run(
         return
     worker = Worker(assignment.config, state_dir, app=app, queue=queue, env=env)
     worker.pipeline = assignment.pipeline
-    worker.approval_required = _gate(docs, project, ticket.kind)
+    worker.approval_required = _gate(projects, project, ticket.kind)
     if merge is not None:
         worker.plan = merge_plan(merge, project.integration_branch)
     try:
@@ -136,13 +138,13 @@ def _run(
         integration.refresh_after(project)
 
 
-def _gate(docs: DocStore, project: ProjectDoc, kind: str):
+def _gate(projects: ProjectStore, project: ProjectDoc, kind: str):
     """Read at the gate, not at the start: the user can switch the mode while the ticket runs."""
     def required() -> bool:
         if kind == "merge":
             return False            # nothing of the user's moves before their own click on the merge
         try:
-            return docs.get_project(project.id).mode == "manual"
+            return projects.get(project.id).doc.mode == "manual"
         except Exception:
             return True
     return required
