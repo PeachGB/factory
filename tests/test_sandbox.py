@@ -7,7 +7,9 @@ from pathlib import Path
 
 import pytest
 
+from factory_graph import sandbox as sandbox_module
 from factory_graph.contracts import Access
+from factory_graph.proc import ProcResult
 from factory_graph.sandbox import CHILD_ENV, SandboxRunner, SandboxSettings
 
 BWRAP_MISSING = shutil.which("bwrap") is None
@@ -236,6 +238,87 @@ def test_extra_ro_paths_rejects_home_state_and_root(tmp_path):
             SandboxRunner(settings, state)
     inside_home = SandboxSettings(extra_ro_paths=(str(home / "some-toolchain"),))
     assert SandboxRunner(inside_home, state) is not None
+
+
+def test_extra_ro_paths_rejects_config_state_and_runtime_overlaps(
+    tmp_path, monkeypatch,
+):
+    home = tmp_path / "home"
+    home.mkdir()
+    config_root = tmp_path / "config"
+    config_dir = config_root / "factory-graph"
+    config_dir.mkdir(parents=True)
+    runtime = tmp_path / "runtime"
+    runtime.mkdir()
+    state = tmp_path / "state"
+    state.mkdir()
+    monkeypatch.setenv("HOME", str(home))
+    monkeypatch.setenv("XDG_CONFIG_HOME", str(config_root))
+    monkeypatch.setenv("XDG_RUNTIME_DIR", str(runtime))
+    monkeypatch.delenv("FACTORY_GRAPH_CONFIG", raising=False)
+    bad = [
+        str(config_dir),
+        str(config_dir / "projects"),
+        str(config_root),
+        str(state),
+        str(state / "sessions"),
+        str(runtime),
+        str(runtime / "factory-graph"),
+    ]
+    for path in bad:
+        settings = SandboxSettings(extra_ro_paths=(path,))
+        with pytest.raises(ValueError):
+            SandboxRunner(settings, state)
+    allowed = [
+        str(home / ".cargo" / "bin"),
+        "~/.cargo/bin",
+        str(tmp_path / "tools"),
+    ]
+    for path in allowed:
+        settings = SandboxSettings(extra_ro_paths=(path,))
+        assert SandboxRunner(settings, state) is not None
+
+
+def test_argv_matches_run_argv_in_both_modes(tmp_path, monkeypatch):
+    seen: list[list[str]] = []
+
+    def fake_run(argv, *, env, cwd=None, timeout_s, max_output=1_000_000,
+                 merge_stderr=False, stdin=None):
+        seen.append(list(argv))
+        if "--help" in argv:
+            return ProcResult(
+                exit_code=0, stdout=b"--overlay-src --tmp-overlay\n",
+                stderr=b"", timed_out=False, truncated=False,
+            )
+        return ProcResult(
+            exit_code=0, stdout=b"ok\n", stderr=b"", timed_out=False, truncated=False,
+        )
+
+    monkeypatch.setattr(sandbox_module.proc, "run", fake_run)
+    off_runner, worktree, _ = _make_runner(tmp_path, mode="off")
+    assert off_runner.argv("echo hi", worktree, Access.WRITE) == [
+        "/bin/sh", "-c", "echo hi",
+    ]
+    seen.clear()
+    result = off_runner.run("echo hi", worktree, Access.WRITE)
+    assert result.exit_code == 0
+    assert seen == [off_runner.argv("echo hi", worktree, Access.WRITE)]
+    assert off_runner.run("echo hi", worktree, Access.VERIFY).exit_code is None
+    with pytest.raises(ValueError):
+        off_runner.argv("echo hi", worktree, Access.VERIFY)
+    with pytest.raises(ValueError):
+        off_runner.argv("echo hi", worktree, Access.READ)
+
+    sandboxed, sandbox_worktree, _ = _make_runner(tmp_path, bwrap="/bin/true")
+    for access in (Access.WRITE, Access.VERIFY):
+        sandboxed._checked = True
+        sandboxed._ready_error = None
+        seen.clear()
+        result = sandboxed.run("echo hi", sandbox_worktree, access)
+        assert result.exit_code == 0
+        run_args = [args for args in seen if "--help" not in args]
+        assert run_args == [sandboxed.argv("echo hi", sandbox_worktree, access)]
+    assert "--overlay-src" in sandboxed.argv("echo hi", sandbox_worktree, Access.VERIFY)
 
 
 @needs_bwrap

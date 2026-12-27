@@ -199,8 +199,10 @@ What is enforced by code:
 
 What this does **not** protect you from:
 
-- **Claude Code runs outside our sandbox, as you.** Its roles get only its read, search and glob tools under
-  its own `--restricted` mode, which limits them to the worktree. That protection is Claude Code's.
+- **Claude Code runs outside our sandbox, as you.** The `claude` process gets no built-in tools: its roles
+  reach the worktree only through our own file tools and sandboxed commands, served over MCP from an empty
+  private working directory. The `claude` process itself still relies on its own `--restricted` confinement;
+  its protection is Claude Code's.
 - Bugs in the kernel or in bubblewrap.
 - Heavy use of CPU, memory, disk or processes. Only time and output are limited.
 - Anything readable in `/usr`, `/etc` and your `extra_ro_paths`.
