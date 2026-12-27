@@ -351,7 +351,6 @@ models = ["claude-code/sonnet"]
     assert cfg.roles["qa"].access is Access.VERIFY
     assert cfg.roles["qa"].models == (ModelRef("claude-code", "sonnet"),)
 
-
 @pytest.mark.parametrize(
     ("snippet", "expected_path"),
     [
