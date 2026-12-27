@@ -30,6 +30,7 @@ from .api.schema import (
     ImportPreview,
     ImportPromptChange,
     ImportProvider,
+    ImportSkillChange,
     Issue,
     PipelineDoc,
     PromptText,
@@ -305,10 +306,8 @@ def _flow_changes(
     return changes
 
 
-def _pipeline_meaning(
-    doc: PipelineDoc, agents: dict[str, AgentDoc], skill_texts: dict[str, str],
-) -> Any:
-    """Everything that decides what an imported pipeline does, ignoring layout and names."""
+def _pipeline_meaning(doc: PipelineDoc, agents: dict[str, AgentDoc]) -> Any:
+    """The flow of a pipeline, ignoring layout, names and agent non-flow settings."""
     nodes: list[Any] = []
     used: set[str] = set()
     for node in sorted(doc.nodes, key=lambda item: item.id):
@@ -326,16 +325,10 @@ def _pipeline_meaning(
         else:
             nodes.append((node.type, node.id))
     edges = sorted((edge.from_, edge.on, edge.to) for edge in doc.edges)
-    agent_meanings: list[Any] = []
+    agent_roles: list[Any] = []
     for agent_id in sorted(used):
         agent = agents.get(agent_id)
-        if agent is None:
-            agent_meanings.append((agent_id, None))
-            continue
-        skills = tuple((skill_id, skill_texts.get(skill_id)) for skill_id in agent.skills)
-        agent_meanings.append((
-            agent_id, agent.role, agent.access, agent.prompt, skills,
-        ))
+        agent_roles.append((agent_id, agent.role if agent is not None else None))
     return (
         doc.kind,
         doc.fixer,
@@ -343,17 +336,17 @@ def _pipeline_meaning(
         doc.limits.conflict_rounds,
         tuple(nodes),
         tuple(edges),
-        tuple(agent_meanings),
+        tuple(agent_roles),
     )
 
 
 def _route_changed(
-    old_doc: PipelineDoc, old_agents: dict[str, AgentDoc], old_skills: dict[str, str],
-    new_doc: PipelineDoc, new_agents: dict[str, AgentDoc], new_skills: dict[str, str],
+    old_doc: PipelineDoc, old_agents: dict[str, AgentDoc],
+    new_doc: PipelineDoc, new_agents: dict[str, AgentDoc],
 ) -> bool:
-    """The single meaning check behind the safety-net entry; specific lists do not affect it."""
-    return _pipeline_meaning(old_doc, old_agents, old_skills) != _pipeline_meaning(
-        new_doc, new_agents, new_skills,
+    """The single flow check behind route_changes; other lists do not affect it."""
+    return _pipeline_meaning(old_doc, old_agents) != _pipeline_meaning(
+        new_doc, new_agents,
     )
 
 
@@ -513,8 +506,7 @@ class BundleStore:
                 name, _description, _ = parse_front_matter(skill.text)
                 skill_names[skill.id] = name or skill.id
 
-        old_skill_texts = store.skills.texts()
-        all_skill_texts = dict(old_skill_texts)
+        all_skill_texts = store.skills.texts()
         for skill in bundle.skills:
             all_skill_texts[skill.id] = skill.text
 
@@ -794,34 +786,27 @@ class BundleStore:
                 pipeline_id, existing_doc, existing_doc, old_agents, candidate_agents,
             ))
 
-        mentioned = (
-            {item.pipeline for item in approvals}
-            | {item.pipeline for item in optionals}
-            | {item.pipeline for item in lost_controls}
-            | {item.pipeline for item in condition_changes}
-        )
         route_changes: list[str] = []
         for doc in bundle.pipelines:
-            if doc.id in unreadable_pipelines or doc.id in mentioned:
+            if doc.id in unreadable_pipelines:
                 continue
             previous_doc = previous_pipelines.get(doc.id)
             if previous_doc is None:
                 continue
             if _route_changed(
-                previous_doc, old_agents, old_skill_texts,
-                doc, candidate_agents, all_skill_texts,
+                previous_doc, old_agents, doc, candidate_agents,
             ):
                 route_changes.append(doc.id)
         for pipeline_id, existing_doc in store._all_pipelines():
-            if pipeline_id in seen_pipelines or pipeline_id in mentioned:
+            if pipeline_id in seen_pipelines:
                 continue
             if _route_changed(
-                existing_doc, old_agents, old_skill_texts,
-                existing_doc, candidate_agents, all_skill_texts,
+                existing_doc, old_agents, existing_doc, candidate_agents,
             ):
                 route_changes.append(pipeline_id)
 
         prompt_changes: list[ImportPromptChange] = []
+        skill_changes: list[ImportSkillChange] = []
         escalations: list[ImportEscalationChange] = []
         for agent in bundle.agents:
             previous = previous_agents[agent.id]
@@ -837,6 +822,14 @@ class BundleStore:
                 prompt_changes.append(
                     ImportPromptChange(
                         agent=agent.id, action=action, from_=old_prompt, to=new_prompt,
+                    )
+                )
+            old_skills = list(previous.skills) if previous is not None else []
+            new_skills = list(agent.skills)
+            if old_skills != new_skills:
+                skill_changes.append(
+                    ImportSkillChange(
+                        agent=agent.id, from_=old_skills, to=new_skills,
                     )
                 )
             old_escalation = list(previous.escalation) if previous is not None else []
@@ -928,6 +921,7 @@ class BundleStore:
             route_changes=route_changes,
             unreadable_pipelines=unreadable_pipelines,
             prompt_changes=prompt_changes,
+            skill_changes=skill_changes,
             models=models,
             escalations=escalations,
             providers=providers,

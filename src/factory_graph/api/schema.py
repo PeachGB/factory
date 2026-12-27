@@ -1055,6 +1055,12 @@ class ImportEscalationChange(_Strict):
     to: list[str]
 
 
+class ImportSkillChange(_Strict):
+    agent: Id
+    from_: list[Id] = Field(alias="from")
+    to: list[Id]
+
+
 class ImportProvider(_Strict):
     provider: Id
     base_url: str | None = None
@@ -1089,6 +1095,7 @@ class ImportPreview(_Strict):
     route_changes: list[Id]
     unreadable_pipelines: list[Id]
     prompt_changes: list[ImportPromptChange]
+    skill_changes: list[ImportSkillChange]
     models: list[ImportModel]
     escalations: list[ImportEscalationChange]
     providers: list[ImportProvider]

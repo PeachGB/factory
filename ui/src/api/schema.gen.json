@@ -2120,6 +2120,13 @@
           "title": "Route Changes",
           "type": "array"
         },
+        "skill_changes": {
+          "items": {
+            "$ref": "#/$defs/ImportSkillChange"
+          },
+          "title": "Skill Changes",
+          "type": "array"
+        },
         "skills": {
           "items": {
             "$ref": "#/$defs/SkillText"
@@ -2147,6 +2154,7 @@
         "route_changes",
         "unreadable_pipelines",
         "prompt_changes",
+        "skill_changes",
         "models",
         "escalations",
         "providers",
@@ -2293,6 +2301,13 @@
           "title": "Route Changes",
           "type": "array"
         },
+        "skill_changes": {
+          "items": {
+            "$ref": "#/$defs/ImportSkillChange"
+          },
+          "title": "Skill Changes",
+          "type": "array"
+        },
         "skills": {
           "items": {
             "$ref": "#/$defs/SkillText"
@@ -2320,6 +2335,7 @@
         "route_changes",
         "unreadable_pipelines",
         "prompt_changes",
+        "skill_changes",
         "models",
         "escalations",
         "providers",
@@ -2416,6 +2432,39 @@
         "used_by"
       ],
       "title": "ImportProvider",
+      "type": "object"
+    },
+    "ImportSkillChange": {
+      "additionalProperties": false,
+      "properties": {
+        "agent": {
+          "pattern": "^[a-z][a-z0-9-]{0,31}$",
+          "title": "Agent",
+          "type": "string"
+        },
+        "from": {
+          "items": {
+            "pattern": "^[a-z][a-z0-9-]{0,31}$",
+            "type": "string"
+          },
+          "title": "From",
+          "type": "array"
+        },
+        "to": {
+          "items": {
+            "pattern": "^[a-z][a-z0-9-]{0,31}$",
+            "type": "string"
+          },
+          "title": "To",
+          "type": "array"
+        }
+      },
+      "required": [
+        "agent",
+        "from",
+        "to"
+      ],
+      "title": "ImportSkillChange",
       "type": "object"
     },
     "InUseErrorData": {

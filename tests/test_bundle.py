@@ -1187,6 +1187,7 @@ def test_r3_agent_only_role_change_on_conditional_branch(
         (item.pipeline, item.node, item.control)
         for item in preview.lost_controls
     }
+    assert "mine" in preview.route_changes
 
 
 def test_preview_route_fallback_for_unspecified_semantic_change(env: Env) -> None:
@@ -1204,14 +1205,70 @@ def test_preview_route_fallback_for_unspecified_semantic_change(env: Env) -> Non
     assert preview.approvals == [] and preview.optionals == []
 
 
-def test_preview_route_fallback_for_agent_only_command_change(env: Env) -> None:
+def test_agent_prompt_change_is_not_route_and_in_prompt_changes(env: Env) -> None:
     store = env.store
     old = _raw_doc(store)
     _save_raw(store, old)
-    build = _agent_json(store, "build", prompt="Different instructions")
-    preview = env.bundles.preview(_content(agents=[build]))
-    assert {"classic", "default", "mine"} <= set(preview.route_changes)
-    assert preview.lost_controls == []
+    build, digest, _, _ = store.get_agent("build")
+    store.save_agent(
+        build.model_copy(update={"prompt": "Old instructions"}), base_hash=digest,
+    )
+    updated = build.model_copy(update={"prompt": "New instructions"}).model_dump(
+        mode="json", by_alias=True,
+    )
+    preview = env.bundles.preview(_content(agents=[updated]))
+    assert preview.route_changes == []
+    assert any(
+        item.agent == "build" and item.action == "changed"
+        and item.from_ == "Old instructions" and item.to == "New instructions"
+        for item in preview.prompt_changes
+    )
+
+
+def test_agent_access_change_is_not_route_and_in_access(env: Env) -> None:
+    store = env.store
+    old = _raw_doc(store)
+    _save_raw(store, old)
+    qa = _agent_json(store, "qa", access="read")
+    preview = env.bundles.preview(_content(agents=[qa]))
+    assert preview.route_changes == []
+    assert any(
+        item.agent == "qa" and item.from_ == "verify" and item.to == "read"
+        for item in preview.access
+    )
+
+
+def test_agent_skill_selection_change_is_not_route_and_in_skill_changes(env: Env) -> None:
+    store = env.store
+    store.save_skill("rules", _skill(name="Rules", body="Revisá todo."))
+    old = _raw_doc(store)
+    _save_raw(store, old)
+    qa, digest, _, _ = store.get_agent("qa")
+    previous = list(qa.skills)
+    updated = qa.model_copy(update={"skills": previous + ["rules"]})
+    payload = updated.model_dump(mode="json", by_alias=True)
+    preview = env.bundles.preview(_content(agents=[payload]))
+    assert preview.route_changes == []
+    assert any(
+        item.agent == "qa" and item.from_ == previous and item.to == previous + ["rules"]
+        for item in preview.skill_changes
+    )
+
+
+def test_agent_skill_text_change_is_not_route_and_in_skills(env: Env) -> None:
+    store = env.store
+    store.save_skill("rules", _skill(name="Rules", body="Texto viejo."))
+    qa, digest, _, _ = store.get_agent("qa")
+    store.save_agent(
+        qa.model_copy(update={"skills": ["rules"]}), base_hash=digest,
+    )
+    old = _raw_doc(store)
+    _save_raw(store, old)
+    new_text = _skill(name="Rules", body="Texto nuevo.")
+    preview = env.bundles.preview(_content(skills=[{"id": "rules", "text": new_text}]))
+    assert preview.route_changes == []
+    assert any(item.id == "rules" and item.text == new_text for item in preview.skills)
+    assert any(item.kind == "skill" and item.id == "rules" for item in preview.items)
 
 
 def test_preview_reports_unreadable_stored_pipeline(env: Env) -> None:
@@ -1223,6 +1280,71 @@ def test_preview_reports_unreadable_stored_pipeline(env: Env) -> None:
     )
     preview = env.bundles.preview(_content(pipelines=[_raw_doc(store)]))
     assert preview.unreadable_pipelines == ["mine"]
+
+
+def _decoy_base(store: DocStore) -> dict[str, Any]:
+    doc = _raw_doc(store)
+    _add_approval(doc, "ok")
+    _add_agent_node(doc, "sec2", "security")
+    _edge(doc, "verify", "accept")["to"] = "c1"
+    _add_condition(doc, "c1", GLOB, "ok", "sec2")
+    return doc
+
+
+def _flow_edit(doc: dict[str, Any]) -> None:
+    _edge(doc, "ok", "approved")["to"] = "sec2"
+
+
+def _route_with_decoy(env: Env, old: dict[str, Any], new: dict[str, Any]) -> Any:
+    _save_raw(env.store, old)
+    preview = env.bundles.preview(_content(pipelines=[new]))
+    assert "mine" in preview.route_changes
+    return preview
+
+
+def test_decoy_added_approval_does_not_hide_route_change(env: Env) -> None:
+    old = _decoy_base(env.store)
+    new = copy.deepcopy(old)
+    _flow_edit(new)
+    _edge(new, "sec2", "accept")["to"] = "second"
+    _add_approval(new, "second")
+    preview = _route_with_decoy(env, old, new)
+    assert any(item.node == "second" for item in preview.approvals)
+
+
+def test_decoy_condition_edit_does_not_hide_route_change(env: Env) -> None:
+    old = _decoy_base(env.store)
+    new = copy.deepcopy(old)
+    _flow_edit(new)
+    node = next(item for item in new["nodes"] if item["id"] == "c1")
+    node["test"] = {**GLOB, "value": ["*.rs"]}
+    preview = _route_with_decoy(env, old, new)
+    assert any(item.node == "c1" and item.action == "changed"
+               for item in preview.condition_changes)
+
+
+def test_decoy_question_reword_does_not_hide_route_change(env: Env) -> None:
+    old = _decoy_base(env.store)
+    original = _edge(old, "plan", "ok")
+    to = original["to"]
+    original["to"] = "q"
+    old["nodes"].append({"id": "q", "type": "question", "text": "¿Seguro?"})
+    old["edges"].append({"from": "q", "on": "answered", "to": to})
+    new = copy.deepcopy(old)
+    _flow_edit(new)
+    next(item for item in new["nodes"] if item["id"] == "q")["text"] = "¿En serio?"
+    preview = _route_with_decoy(env, old, new)
+    assert any(item.node == "q" and item.action == "changed"
+               for item in preview.condition_changes)
+
+
+def test_decoy_optional_change_does_not_hide_route_change(env: Env) -> None:
+    old = _decoy_base(env.store)
+    new = copy.deepcopy(old)
+    _flow_edit(new)
+    next(item for item in new["nodes"] if item["id"] == "qa")["optional"] = True
+    preview = _route_with_decoy(env, old, new)
+    assert any(item.node == "qa" for item in preview.optionals)
 
 
 def _crossed_controls(doc: dict[str, Any], answers: dict[str, str],
@@ -1297,13 +1419,59 @@ def _random_old_pipeline(store: DocStore, rnd: Any) -> dict[str, Any]:
     return doc
 
 
-def _mentions(preview: Any, pipeline_id: str = "mine") -> bool:
+def _add_listed_decoy(
+    doc: dict[str, Any], rnd: Any, agents: dict[str, Any],
+    validate: Any,
+) -> tuple[dict[str, Any] | None, str | None]:
+    choices = ["approval", "condition", "optional"]
+    rnd.shuffle(choices)
+    for kind in choices:
+        candidate = copy.deepcopy(doc)
+        if kind == "approval":
+            edge = next(
+                (item for item in candidate["edges"]
+                 if item["from"] == "ok" and item["on"] == "approved"),
+                None,
+            )
+            if edge is None or edge["to"] in ("decoy-ok", "build"):
+                continue
+            target = edge["to"]
+            edge["to"] = "decoy-ok"
+            candidate["nodes"].append({"id": "decoy-ok", "type": "approval"})
+            candidate["edges"].extend([
+                {"from": "decoy-ok", "on": "approved", "to": target},
+                {"from": "decoy-ok", "on": "rejected", "to": "build"},
+            ])
+        elif kind == "condition":
+            conditions = [
+                item for item in candidate["nodes"] if item["type"] == "condition"
+            ]
+            if not conditions:
+                continue
+            node = rnd.choice(conditions)
+            if node["test"]["op"] != "any_glob":
+                continue
+            node["test"] = {
+                **node["test"], "value": [*node["test"]["value"], "decoy/*"],
+            }
+        else:
+            node = next(
+                (item for item in candidate["nodes"] if item["id"] == "qa"), None,
+            )
+            if node is None:
+                continue
+            node["optional"] = not node["optional"]
+        if any(issue.severity == "error" for issue in validate(candidate, agents)):
+            continue
+        return candidate, kind
+    return None, None
+
+
+def _listed_decoy(preview: Any, pipeline_id: str = "mine") -> bool:
     return bool(
-        pipeline_id in preview.route_changes
-        or any(item.pipeline == pipeline_id for item in preview.lost_controls)
-        or any(item.pipeline == pipeline_id for item in preview.condition_changes)
-        or any(item.pipeline == pipeline_id for item in preview.approvals)
+        any(item.pipeline == pipeline_id for item in preview.approvals)
         or any(item.pipeline == pipeline_id for item in preview.optionals)
+        or any(item.pipeline == pipeline_id for item in preview.condition_changes)
     )
 
 
@@ -1315,45 +1483,55 @@ def test_import_preview_property_no_silent_semantic_edits(env: Env) -> None:
     agents = store.effective_agents()
     roles = {agent_id: agent.role for agent_id, agent in agents.items()}
     seeds = (7, 19)
-    per_seed = 250
+    per_seed = 150
     edits = 0
     changed_edits = 0
-    for seed in seeds:
-        rnd = random.Random(seed)
-        count = 0
-        while count < per_seed:
-            old = _random_old_pipeline(store, rnd)
-            if any(issue.severity == "error" for issue in pm.validate(old, agents)):
-                continue
-            new = copy.deepcopy(old)
-            movable = [
-                edge for edge in new["edges"]
-                if (edge["from"], edge["on"]) in {
-                    ("c1", "yes"), ("c1", "no"), ("c2", "yes"), ("c2", "no"),
-                    ("ok", "approved"), ("sec2", "accept"), ("verify", "accept"),
-                }
-            ]
-            for edge in rnd.sample(movable, rnd.choice([1, 2, 2, 3])):
-                edge["to"] = rnd.choice(["ok", "sec2", "integrate", "c1", "c2"])
-            if new["edges"] == old["edges"]:
-                continue
-            if any(issue.severity == "error" for issue in pm.validate(new, agents)):
-                continue
-            truth = _lost_truth(old, new, roles)
-            if truth is None:
-                continue
-            _save_raw(store, old)
-            preview = env.bundles.preview(_content(pipelines=[new]))
-            assert _mentions(preview), (
-                f"seed={seed} edit={count}: semantic change is silent; "
-                f"old={old['edges']} new={new['edges']}"
-            )
-            if truth:
-                assert _mentions(preview), f"seed={seed} edit={count}: lost {truth}"
-            edits += 1
-            count += 1
-            if old["edges"] != new["edges"]:
-                changed_edits += 1
+    for decoy_mode in (False, True):
+        for seed in seeds:
+            rnd = random.Random(seed)
+            count = 0
+            while count < per_seed:
+                old = _random_old_pipeline(store, rnd)
+                if any(issue.severity == "error" for issue in pm.validate(old, agents)):
+                    continue
+                new = copy.deepcopy(old)
+                movable = [
+                    edge for edge in new["edges"]
+                    if (edge["from"], edge["on"]) in {
+                        ("c1", "yes"), ("c1", "no"), ("c2", "yes"), ("c2", "no"),
+                        ("ok", "approved"), ("sec2", "accept"), ("verify", "accept"),
+                    }
+                ]
+                for edge in rnd.sample(movable, rnd.choice([1, 2, 2, 3])):
+                    edge["to"] = rnd.choice(["ok", "sec2", "integrate", "c1", "c2"])
+                if new["edges"] == old["edges"]:
+                    continue
+                if any(issue.severity == "error" for issue in pm.validate(new, agents)):
+                    continue
+                truth = _lost_truth(old, new, roles)
+                if truth is None:
+                    continue
+                decoy = None
+                if decoy_mode:
+                    new, decoy = _add_listed_decoy(new, rnd, agents, pm.validate)
+                    if new is None:
+                        continue
+                    if any(issue.severity == "error" for issue in pm.validate(new, agents)):
+                        continue
+                _save_raw(store, old)
+                preview = env.bundles.preview(_content(pipelines=[new]))
+                assert "mine" in preview.route_changes, (
+                    f"seed={seed} decoy={decoy}: flow change missing from "
+                    f"route_changes; old={old['edges']} new={new['edges']}"
+                )
+                if decoy_mode:
+                    assert _listed_decoy(preview), (
+                        f"seed={seed}: decoy {decoy} was not listed"
+                    )
+                edits += 1
+                count += 1
+                if old["edges"] != new["edges"]:
+                    changed_edits += 1
     assert edits >= 500 and changed_edits >= 500
 
     rnd = random.Random(101)
@@ -1373,4 +1551,9 @@ def test_import_preview_property_no_silent_semantic_edits(env: Env) -> None:
         assert preview.condition_changes == []
         assert preview.approvals == []
         assert preview.optionals == []
+        assert preview.prompt_changes == []
+        assert preview.skill_changes == []
+        assert preview.access == []
+        assert preview.models == []
+        assert preview.escalations == []
         assert preview.unreadable_pipelines == []

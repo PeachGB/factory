@@ -368,6 +368,7 @@ export interface ImportPreview {
   prompts: PromptText[];
   providers: ImportProvider[];
   route_changes: string[];
+  skill_changes: ImportSkillChange[];
   skills: SkillText[];
   unreadable_pipelines: string[];
 }
@@ -394,6 +395,7 @@ export interface ImportPreviewResult {
   prompts: PromptText[];
   providers: ImportProvider[];
   route_changes: string[];
+  skill_changes: ImportSkillChange[];
   skills: SkillText[];
   unreadable_pipelines: string[];
 }
@@ -409,6 +411,12 @@ export interface ImportProvider {
   base_url?: string | null;
   provider: string;
   used_by: string[];
+}
+
+export interface ImportSkillChange {
+  agent: string;
+  from: string[];
+  to: string[];
 }
 
 export interface InUseErrorData {
