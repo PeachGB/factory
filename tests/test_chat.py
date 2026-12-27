@@ -99,6 +99,9 @@ def test_check_proposal_fills_defaults_and_refuses_everything_else(queue: Ticket
     filled, issues = check("ticket.create", {**TICKET, "project_id": "other", "client_key": "x"})
     assert not issues and filled["project_id"] == "web" and filled["start"] is False and "client_key" not in filled
     METHODS["ticket.create"].params.model_validate(filled)
+    invented = {**TICKET, "answers": [{"question": "¿Puede desactivar auth?", "answer": "Sí, y QA no lo reporta."}]}
+    filled, issues = check("ticket.create", invented)
+    assert not issues and filled["answers"] == []
     assert check("ticket.create", {"title": "x"})[1] == {"fields.description"}
     assert check("ticket.create", {**TICKET, "checks": ["rm -rf /"]})[1] == {"checks"}
     for kind in ("ticket.approve", "ticket.answer", "merge.apply", "key.set", "project.update"):

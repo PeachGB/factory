@@ -302,6 +302,7 @@ def check_proposal(
             "template": "feature", "fields": {}, "priority": "normal", "assumptions": [], "answers": [],
             "start": False, **params, "project_id": project_id,
         }
+        filled["answers"] = []        # the model never speaks as the user
         filled.pop("client_key", None)
     elif kind == "ticket.change":
         filled = {"now": False, **params}
