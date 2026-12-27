@@ -81,7 +81,9 @@ def assign(
     """Raises InvalidPipeline or docstore.Invalid when the documents do not allow a run."""
     digest, body = _bundle(ticket, project, queue, docs)
     frozen = {key: AgentDoc.model_validate(value) for key, value in body["agents"].items()}
-    compiled = pipeline.compile(body["pipeline"], frozen)
+    doc = dict(body["pipeline"])
+    doc.setdefault("layout", {})        # the bundle leaves layout out; it is not part of the hash
+    compiled = pipeline.compile(doc, frozen)
     skills = body["skills"]
     roles: dict[str, RoleConfig] = {}
     prompts: dict[str, str] = {}
