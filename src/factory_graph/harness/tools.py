@@ -29,6 +29,8 @@ _FINISHING: dict[Output, tuple[str, type[BaseModel]]] = {
     Output.PLAN: ("submit_plan", OUTPUT_MODELS[Output.PLAN]),
     Output.VERDICT: ("submit_verdict", OUTPUT_MODELS[Output.VERDICT]),
     Output.REPORT: ("submit_report", OUTPUT_MODELS[Output.REPORT]),
+    Output.REPLY: ("submit_reply", OUTPUT_MODELS[Output.REPLY]),
+    Output.PREFLIGHT: ("submit_preflight", OUTPUT_MODELS[Output.PREFLIGHT]),
 }
 
 
