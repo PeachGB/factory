@@ -5,6 +5,7 @@ const browser = await chromium.launch({ executablePath: "/usr/bin/chromium" });
 const page = await browser.newPage({ viewport: { width: +w, height: +h } });
 page.on("console", (m) => m.type() === "error" && console.error("console:", m.text()));
 page.on("pageerror", (e) => console.error("pageerror:", e.message));
-await page.goto(url, { waitUntil: "networkidle" });
+await page.goto(url);
+await page.waitForSelector(".shell, .gate button", { timeout: 15000 });
 await page.screenshot({ path: out });
 await browser.close();

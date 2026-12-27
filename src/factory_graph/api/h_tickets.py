@@ -43,7 +43,8 @@ def runs(queue: TicketQueue, *, ticket_id: str | None = None, run_id: int | None
             usage.setdefault(u["run_id"], []).append({k: u[k] for k in u.keys() if k != "run_id"})
     return [{
         **{k: r[k] for k in (
-            "id", "node", "agent", "role", "round", "tree", "state", "resumes", "started_at", "ended_at", "model", "error",
+            "id", "generation", "node", "agent", "role", "round", "tree", "state", "resumes", "started_at",
+            "ended_at", "model", "error",
         )},
         "handovers": json.loads(r["handovers_json"]),
         "output": None if r["output_json"] is None else json.loads(r["output_json"]),

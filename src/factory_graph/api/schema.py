@@ -97,7 +97,8 @@ EventKind = Literal[
     "cancelled", "cancel_requested", "new_generation", "secured", "secure_error",
     "cleanup_error", "stage", "run_started", "run_finished", "tool", "text",
     "usage", "checks", "change", "project", "document", "settings", "job",
-    "chat", "merge", "try", "notice",
+    "chat", "merge", "try", "notice", "retried", "priority", "started",
+    "interrupted", "warning",
 ]
 
 
@@ -204,6 +205,7 @@ class Usage(_Strict):
 
 class Run(_Strict):
     id: int
+    generation: int
     node: str
     agent: Id | None = None
     role: BaseRole | None = None
@@ -1492,6 +1494,11 @@ EVENT_DATA: dict[str, type[BaseModel]] = {
     "secured": TicketEventData,
     "secure_error": TicketEventData,
     "cleanup_error": TicketEventData,
+    "retried": TicketEventData,
+    "priority": TicketEventData,
+    "started": TicketEventData,
+    "interrupted": TicketEventData,
+    "warning": TicketEventData,
     "stage": StageEventData,
     "run_started": Run,
     "run_finished": Run,

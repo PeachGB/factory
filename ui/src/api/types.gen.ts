@@ -222,7 +222,7 @@ export interface EmptyErrorData {
 export interface Event {
   at: string;
   data: Record<string, unknown>;
-  kind: "created" | "claimed" | "needs_you" | "answered" | "released" | "done" | "failed" | "cancelled" | "cancel_requested" | "new_generation" | "secured" | "secure_error" | "cleanup_error" | "stage" | "run_started" | "run_finished" | "tool" | "text" | "usage" | "checks" | "change" | "project" | "document" | "settings" | "job" | "chat" | "merge" | "try" | "notice";
+  kind: "created" | "claimed" | "needs_you" | "answered" | "released" | "done" | "failed" | "cancelled" | "cancel_requested" | "new_generation" | "secured" | "secure_error" | "cleanup_error" | "stage" | "run_started" | "run_finished" | "tool" | "text" | "usage" | "checks" | "change" | "project" | "document" | "settings" | "job" | "chat" | "merge" | "try" | "notice" | "retried" | "priority" | "started" | "interrupted" | "warning";
   project_id?: string | null;
   run_id?: number | null;
   seq: number;
@@ -947,6 +947,7 @@ export interface Run {
   agent?: string | null;
   ended_at?: string | null;
   error?: string | null;
+  generation: number;
   handovers: string[];
   id: number;
   model?: string | null;
@@ -969,6 +970,7 @@ export interface RunGetResult {
   agent?: string | null;
   ended_at?: string | null;
   error?: string | null;
+  generation: number;
   handovers: string[];
   id: number;
   model?: string | null;
@@ -1646,23 +1648,28 @@ export type EventKind =
   | "document"
   | "done"
   | "failed"
+  | "interrupted"
   | "job"
   | "merge"
   | "needs_you"
   | "new_generation"
   | "notice"
+  | "priority"
   | "project"
   | "released"
+  | "retried"
   | "run_finished"
   | "run_started"
   | "secure_error"
   | "secured"
   | "settings"
   | "stage"
+  | "started"
   | "text"
   | "tool"
   | "try"
-  | "usage";
+  | "usage"
+  | "warning";
 
 export type ErrorKind =
   | "BAD_STATE"

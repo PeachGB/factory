@@ -727,3 +727,96 @@ def test_a_tracked_symlink_replaced_by_a_folder_can_be_applied(e: Env) -> None:
     applied = e("merge.apply", ticket_id=merge["ticket_id"], merge_sha=merge["merge_sha"])
     assert applied["state"] == "merged"
     assert (repo / "lnk" / "a.py").is_file()
+
+
+def test_pipeline_get_returns_the_frozen_pipeline_of_a_claimed_ticket(e: Env) -> None:
+    repo = _new_repo(e.tmp / "web")
+    pid = e.add(repo)["doc"]["id"]
+    ticket = e.q.add("ran", repo=str(repo), project_id=pid, start="now")
+    project = e.core.projects.get(pid).doc
+    assignment = assign(ticket, project, config=e.core.config, queue=e.q, docs=e.core.docs)
+    with e.q.claim(ticket.id) as claim:
+        assert claim is not None
+        claim.done({"status": "integrated", "sha": "a" * 40})
+    stored = e.q.get(ticket.id)
+    assert stored is not None and stored.pipeline_hash == assignment.pipeline_hash
+    got = e("pipeline.get", hash=assignment.pipeline_hash)
+    assert got["hash"] == assignment.pipeline_hash
+    assert got["doc"]["layout"] == {}
+    assert got["doc"]["kind"] == "work"
+    assert got["doc"]["nodes"]
+
+
+def test_ticket_actions_emit_events_that_the_service_reader_keeps(e: Env) -> None:
+    repo = _new_repo(e.tmp / "web")
+    pid = e.add(repo)["doc"]["id"]
+    ticket = e.q.add("events", repo=str(repo), project_id=pid)
+    e("ticket.priority", id=ticket.id, priority="high")
+    e("ticket.start", id=ticket.id)
+    e("ticket.interrupt", id=ticket.id)
+    e("ticket.cancel", id=ticket.id)
+    e("ticket.retry", id=ticket.id)
+    from factory_graph.service import QueueEventSource
+
+    events = QueueEventSource(e.q).read(0, 200, server.EventFilter(ticket_id=ticket.id))
+    kinds = [event.kind for event in events]
+    for kind in ("priority", "started", "interrupted", "retried"):
+        assert kind in kinds, kinds
+
+
+def test_add_warning_writes_an_event_and_reaches_question_and_error(e: Env) -> None:
+    repo = _new_repo(e.tmp / "web")
+    pid = e.add(repo)["doc"]["id"]
+    ticket = e.q.add("warn", repo=str(repo), project_id=pid)
+    e.q.add_warning(ticket.id, "The worktree may not be safe for git: x. Do not run git there.")
+    assert e.q.events(ticket.id)[-1].kind == "warning"
+    assert "worktree may not be safe" in (e("ticket.get", id=ticket.id)["ticket"]["error"] or "")
+
+    waiting = e.q.add("waiting", repo=str(repo), project_id=pid)
+    with e.q.claim(waiting.id) as claim:
+        assert claim is not None
+        claim.needs_you({"interrupt_id": None, "kind": "question", "question": "?", "context": {}})
+    e.q.add_warning(waiting.id, "The worktree may not be safe for git: y. Do not run git there.")
+    from factory_graph.service import QueueEventSource
+
+    events = QueueEventSource(e.q).read(0, 200, server.EventFilter(ticket_id=waiting.id))
+    assert any(event.kind == "warning" for event in events)
+    got = e("ticket.get", id=waiting.id)["ticket"]
+    assert "worktree may not be safe" in got["question"]["context"]["warning"]
+
+
+def test_project_remove_refuses_a_running_ticket_and_keeps_queued_tickets(e: Env) -> None:
+    repo = _new_repo(e.tmp / "web")
+    pid = e.add(repo)["doc"]["id"]
+    ticket = e.q.add("running", repo=str(repo), project_id=pid, start="now")
+    with e.q.claim(ticket.id) as claim:
+        assert claim is not None
+        with pytest.raises(server.RpcError) as caught:
+            e("project.remove", id=pid)
+        assert caught.value.kind == "BAD_STATE"
+        assert caught.value.data["state"] == "running"
+        claim.release("done with test")
+    # Per ARCHITECTURE 3.5 only a running ticket blocks removal; tickets stay after it.
+    e("project.remove", id=pid)
+    assert e.q.get(ticket.id) is not None
+
+
+def test_ticket_get_runs_include_generation(e: Env) -> None:
+    from factory_graph.runlog import Recorder
+
+    repo = _new_repo(e.tmp / "web")
+    pid = e.add(repo)["doc"]["id"]
+    ticket = e.q.add("runs", repo=str(repo), project_id=pid)
+    recorder = Recorder(e.state / "queue.db")
+    try:
+        recorder.run_started(
+            key="generation-run", ticket_id=ticket.id, generation=2, node="build",
+            agent="build", role="build", round=0, tree=None,
+        )
+        recorder.run_finished("generation-run", state="ok", model="p/m")
+    finally:
+        recorder.close()
+    got = e("ticket.get", id=ticket.id)
+    assert got["runs"][0]["generation"] == 2
+    run = e("run.get", id=got["runs"][0]["id"])
+    assert run["generation"] == 2

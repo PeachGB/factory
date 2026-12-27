@@ -680,6 +680,7 @@ class TicketQueue:
                     f"{ticket.state}",
                 )
             self._transition(ticket_id, ("queued",), "queued", conn=conn, start="now")
+            self._append_event(conn, ticket_id, "started", {"start": "now"})
             updated = self._get_on(conn, ticket_id)
         assert updated is not None
         return updated
@@ -701,6 +702,7 @@ class TicketQueue:
             self._transition(
                 ticket_id, (ticket.state,), ticket.state, conn=conn, start="hold",
             )
+            self._append_event(conn, ticket_id, "interrupted", {"start": "hold"})
             updated = self._get_on(conn, ticket_id)
         assert updated is not None
         return updated
@@ -911,6 +913,7 @@ class TicketQueue:
                     "UPDATE tickets SET error = ?, updated_at = ? WHERE id = ?",
                     (new_error, _now(), ticket_id),
                 )
+            self._append_event(conn, ticket_id, "warning", {"warning": warning})
             updated = self._get_on(conn, ticket_id)
         return updated
 

@@ -53,9 +53,30 @@ fn listen_for_notices(app: &tauri::AppHandle) {
     ONCE.call_once(|| {
         let handle = app.clone();
         let sink = Box::new(move |batch: serde_json::Value| {
-            for event in batch["events"].as_array().into_iter().flatten() {
-                notify::show(&handle, &event["data"]);
+            let events: Vec<serde_json::Value> = batch["events"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .map(|event| event["data"].clone())
+                .collect();
+            if events.is_empty() {
+                return true;
             }
+            let handle = handle.clone();
+            tauri::async_runtime::spawn(async move {
+                let tx = handle.state::<Link>().tx.clone();
+                let (reply, answer) = oneshot::channel();
+                if tx.send(Command::Call { method: "settings.get".into(), params: json!({}), reply }).is_err() {
+                    return;
+                }
+                if let Ok(Ok(settings)) = answer.await {
+                    if notify::enabled(&settings) {
+                        for data in &events {
+                            notify::show(&handle, data);
+                        }
+                    }
+                }
+            });
             true
         });
         let (reply, _) = oneshot::channel();

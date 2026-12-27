@@ -2,16 +2,16 @@ import { call, useAction, useQuery } from "../api/client";
 import type { Project, TicketRow } from "../api/types.gen";
 import { useToast, usePipeline } from "../app/crew";
 import { format, go } from "../app/route";
-import { slotStates } from "../table/layout";
+import { currentRuns, slotStates } from "../table/layout";
 import { Table } from "../table/Table";
-import { PRIORITY, TEMPLATE, ago, errorText, lasted, plural, ticketState } from "../text/es";
+import { MERGE, PRIORITY, TEMPLATE, ago, backendText, errorText, lasted, plural, ticketState } from "../text/es";
 import { Icon } from "../ui/Icon";
 import { Button, Empty, Segments, Tag } from "../ui/kit";
 import { ErrorNote, Loaded, useNow } from "../ui/kit-extra";
 import { Chat } from "./Chat";
 
 const RANK = { high: 0, normal: 1, low: 2 };
-const CHANGES_ROWS = new Set(["created", "claimed", "needs_you", "answered", "released", "done", "failed", "cancelled", "cancel_requested", "new_generation", "stage", "change", "ticket"]);
+const CHANGES_ROWS = new Set(["created", "claimed", "needs_you", "answered", "released", "done", "failed", "cancelled", "cancel_requested", "new_generation", "stage", "change", "ticket", "retried", "priority", "started", "interrupted", "warning"]);
 
 export function ProjectHome({ project }: { project: Project }) {
   const id = project.doc.id;
@@ -44,14 +44,43 @@ export function ProjectHome({ project }: { project: Project }) {
 
 function MergeNotice({ project }: { project: Project }) {
   const { merge, doc } = project;
-  if (!merge.ahead) return null;
+  const current = merge.current;
+  const preparingId = current?.state === "preparing" && !current.ticket_id.startsWith("m-") ? current.ticket_id : null;
+  const found = useQuery("ticket.get", preparingId ? { id: preparingId } : null, (e) => !!preparingId && e.ticket_id === preparingId);
+  if (!doc.target_branch) return (
+    <div className="notice notice-call">
+      <Icon name="warn" />
+      <span className="grow">{MERGE.no_target}</span>
+      <Button small onClick={() => go({ at: "project-settings", project: doc.id })}>Elegir la rama</Button>
+    </div>
+  );
+  const ticketState = preparingId ? found.data?.ticket.state : null;
+  if (current?.state === "preparing" && ticketState === "failed") return (
+    <div className="notice notice-bad">
+      <Icon name="warn" /><span className="grow">El merge falló.</span>
+      <Button small onClick={() => go({ at: "merge", project: doc.id })}>Ver el merge</Button>
+    </div>
+  );
+  if (current?.state === "preparing" && ticketState === "needs_you") return (
+    <div className="notice notice-call">
+      <Icon name="bell" /><span className="grow">DevOps te necesita para seguir con el merge.</span>
+      <Button small onClick={() => go({ at: "merge", project: doc.id })}>Ver el merge</Button>
+    </div>
+  );
+  if (current?.state === "preparing" && ticketState === "cancelled") return (
+    <div className="notice notice-call">
+      <Icon name="warn" /><span className="grow">El merge se canceló.</span>
+      <Button small onClick={() => go({ at: "merge", project: doc.id })}>Ver el merge</Button>
+    </div>
+  );
+  if (!merge.ahead && !current) return null;
   const count = merge.tickets.length;
   return (
-    <div className="notice notice-ok">
-      <Icon name="merge" />
+    <div className={`notice ${current?.state === "preparing" ? "" : "notice-ok"}`}>
+      <Icon name={current?.state === "preparing" ? "spin" : "merge"} />
       <span className="grow">
-        {merge.current?.state === "preparing" ? <>DevOps está preparando el merge a <code>{doc.target_branch}</code>.</>
-          : <>{count ? plural(count, "ticket terminado espera", "tickets terminados esperan") : "Hay trabajo terminado que espera"} para pasar a <code>{doc.target_branch ?? "tu rama"}</code>. Tu rama no se tocó.</>}
+        {current?.state === "preparing" ? <>DevOps está preparando el merge a <code>{doc.target_branch}</code>.</>
+          : <>{count ? plural(count, "ticket terminado espera", "tickets terminados esperan") : "Hay trabajo terminado que espera"} para pasar a <code>{doc.target_branch}</code>.</>}
       </span>
       <Button small onClick={() => go({ at: "merge", project: doc.id })}>Ver el merge</Button>
     </div>
@@ -91,7 +120,8 @@ function Playing({ t, project }: { t: TicketRow; project: Project }) {
   const { data } = useQuery("ticket.get", { id: t.id }, (e) => e.ticket_id === t.id && e.kind !== "checks");
   const pipeline = usePipeline(data ? (data.ticket.pipeline ? { hash: data.ticket.pipeline.hash } : { id: project.doc.pipeline }) : null, project.doc.mode === "manual");
   const now = useNow();
-  const run = data?.runs.findLast((r) => r.state === "running");
+  const runs = data ? currentRuns(data.ticket, data.runs) : [];
+  const run = runs.findLast((r) => r.state === "running");
   const who = run && pipeline ? pipeline.bars.flatMap((b) => b.slots).find((s) => s.id === run.node)?.label : null;
   return (
     <a className="playing sheet" href={format({ at: "ticket", project: project.doc.id, ticket: t.id })}>
@@ -99,7 +129,7 @@ function Playing({ t, project }: { t: TicketRow; project: Project }) {
         <strong className="grow wrap-anywhere playing-title">{t.title}</strong>
         <Tag tone="run" icon="spin">{who ? `${who}, ${lasted(run!.started_at, null, now)}` : "trabajando"}</Tag>
       </span>
-      {pipeline && data ? <Table compact bars={pipeline.bars} states={slotStates(pipeline.bars, data.ticket, data.runs)} label="Etapas del ticket" /> : null}
+      {pipeline && data ? <Table compact bars={pipeline.bars} states={slotStates(pipeline.bars, data.ticket, runs)} label="Etapas del ticket" /> : null}
     </a>
   );
 }
@@ -114,7 +144,7 @@ function Row({ t, manual, project }: { t: TicketRow; manual: boolean; project: P
         <span className="ticket-title">{t.title}</span>
         <span className="small muted">
           {t.kind === "merge" ? "merge" : TEMPLATE[t.template]}{t.priority !== "normal" && `, prioridad ${PRIORITY[t.priority]}`}, {ago(t.updated_at)}
-          {t.state === "failed" && t.error && <span className="wrap-anywhere">. {t.error.slice(0, 160)}</span>}
+          {t.state === "failed" && t.error && <span className="wrap-anywhere">. {backendText(t.error).slice(0, 160)}</span>}
         </span>
         <ErrorNote error={start.error} />
       </a>

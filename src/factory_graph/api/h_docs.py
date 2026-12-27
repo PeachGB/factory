@@ -37,7 +37,8 @@ def pipeline_get(ctx: RequestContext, params: s.PipelineGetParams) -> Any:
     body = ctx.context.queue.get_document(params.hash)
     if body is None:
         raise RpcError("NOT_FOUND", "no ticket ran that version", what="pipeline", id=params.hash)
-    return {"doc": body["pipeline"], "hash": params.hash, "builtin": False, "agents": body["agents"], "issues": []}
+    # The frozen bundle leaves layout out (it is not part of the hash); the API document requires it.
+    return {"doc": {"layout": {}, **body["pipeline"]}, "hash": params.hash, "builtin": False, "agents": body["agents"], "issues": []}
 
 
 @handler("pipeline.validate")

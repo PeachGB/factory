@@ -1185,7 +1185,12 @@
             "chat",
             "merge",
             "try",
-            "notice"
+            "notice",
+            "retried",
+            "priority",
+            "started",
+            "interrupted",
+            "warning"
           ],
           "title": "Kind",
           "type": "string"
@@ -5314,6 +5319,10 @@
           "default": null,
           "title": "Error"
         },
+        "generation": {
+          "title": "Generation",
+          "type": "integer"
+        },
         "handovers": {
           "items": {
             "type": "string"
@@ -5427,6 +5436,7 @@
       },
       "required": [
         "id",
+        "generation",
         "node",
         "round",
         "state",
@@ -5493,6 +5503,10 @@
           "default": null,
           "title": "Error"
         },
+        "generation": {
+          "title": "Generation",
+          "type": "integer"
+        },
         "handovers": {
           "items": {
             "type": "string"
@@ -5606,6 +5620,7 @@
       },
       "required": [
         "id",
+        "generation",
         "node",
         "round",
         "state",
@@ -9471,6 +9486,9 @@
     "failed": {
       "$ref": "#/$defs/TicketEventData"
     },
+    "interrupted": {
+      "$ref": "#/$defs/TicketEventData"
+    },
     "job": {
       "$ref": "#/$defs/JobEventData"
     },
@@ -9486,10 +9504,16 @@
     "notice": {
       "$ref": "#/$defs/NoticeEventData"
     },
+    "priority": {
+      "$ref": "#/$defs/TicketEventData"
+    },
     "project": {
       "$ref": "#/$defs/ProjectEventData"
     },
     "released": {
+      "$ref": "#/$defs/TicketEventData"
+    },
+    "retried": {
       "$ref": "#/$defs/TicketEventData"
     },
     "run_finished": {
@@ -9510,6 +9534,9 @@
     "stage": {
       "$ref": "#/$defs/StageEventData"
     },
+    "started": {
+      "$ref": "#/$defs/TicketEventData"
+    },
     "text": {
       "$ref": "#/$defs/TextEventData"
     },
@@ -9521,6 +9548,9 @@
     },
     "usage": {
       "$ref": "#/$defs/UsageEventData"
+    },
+    "warning": {
+      "$ref": "#/$defs/TicketEventData"
     }
   },
   "methods": {

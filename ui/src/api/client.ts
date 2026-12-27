@@ -21,7 +21,7 @@ export async function call<M extends Method>(method: M, params: Params<M>): Prom
 const SUMMARY_KINDS = [
   "created", "claimed", "needs_you", "answered", "released", "done", "failed", "cancelled", "cancel_requested", "new_generation",
   "secure_error", "stage", "run_started", "run_finished", "checks", "change", "project", "document", "settings", "job", "chat",
-  "merge", "try", "notice",
+  "merge", "try", "notice", "retried", "priority", "started", "interrupted", "warning",
 ];
 
 type Listener = (events: Event[]) => void;
@@ -88,6 +88,13 @@ export function useQuery<M extends Method>(method: M, params: Params<M> | null, 
   }, [method]);
 
   useEffect(() => { if (key !== null) void load(); }, [key, load]);
+  const { connected } = useBridge();
+  const wasConnected = useRef(connected);
+  useEffect(() => {
+    const before = wasConnected.current;
+    wasConnected.current = connected;
+    if (connected && !before && key !== null) void load();
+  }, [connected, key, load]);
   useEvents((events) => { if (key !== null && events.some(matters)) void load(); });
   const fresh = state.key === key;
   return { data: fresh ? state.data : undefined, error: fresh ? state.error : null, loading: key !== null && !fresh, reload: load };

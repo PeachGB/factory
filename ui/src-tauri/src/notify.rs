@@ -24,6 +24,11 @@ fn text(data: &Value) -> Option<(&'static str, String)> {
     Some((title, body))
 }
 
+/// Whether `service.notify` is on in a `settings.get` answer.
+pub fn enabled(settings: &Value) -> bool {
+    settings["values"]["service"]["notify"].as_bool().unwrap_or(false)
+}
+
 pub fn show(app: &AppHandle, data: &Value) {
     if let Some((title, body)) = text(data) {
         let _ = app.notification().builder().title(title).body(body).show();
@@ -34,6 +39,13 @@ pub fn show(app: &AppHandle, data: &Value) {
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn notices_are_shown_only_when_the_switch_is_on() {
+        assert!(enabled(&json!({"values": {"service": {"notify": true}}})));
+        assert!(!enabled(&json!({"values": {"service": {"notify": false}}})));
+        assert!(!enabled(&json!({"values": {}})));
+    }
 
     #[test]
     fn markup_and_control_characters_do_not_reach_the_desktop() {
