@@ -47,6 +47,11 @@ class SecretStore:
                 taken[name] = value
         return taken
 
+    def put(self, name: str, value: str) -> None:
+        """Keep a loaded key in memory so it is redacted like one taken from the environment."""
+        if value:
+            self._values[name] = value
+
     def get(self, name: str) -> str | None:
         return self._values.get(name)
 

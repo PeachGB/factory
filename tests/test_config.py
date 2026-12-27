@@ -11,11 +11,15 @@ import pytest
 from factory_graph import config as config_module
 from factory_graph.config import (
     ConfigError,
+    DefaultPipelines,
     Limits,
+    ServiceConfig,
     load,
     load_contract,
     load_prompt,
+    load_settings,
     resolve_config_path,
+    resolve_settings_path,
     resolve_state_dir,
 )
 from factory_graph.contracts import Access, ModelRef, Output
@@ -30,6 +34,8 @@ ROLE_OUTPUTS = {
     "security": Output.VERDICT,
     "release": Output.REPORT,
     "review": Output.VERDICT,
+    "chat": Output.REPLY,
+    "intake": Output.PREFLIGHT,
 }
 ROLE_ACCESS = {
     "lead": Access.READ,
@@ -41,6 +47,8 @@ ROLE_ACCESS = {
     "security": Access.READ,
     "release": Access.READ,
     "review": Access.READ,
+    "chat": Access.READ,
+    "intake": Access.READ,
 }
 FINISH_TOOL = {
     "lead": "submit_plan",
@@ -52,6 +60,8 @@ FINISH_TOOL = {
     "security": "submit_verdict",
     "release": "submit_report",
     "review": "submit_verdict",
+    "chat": "submit_reply",
+    "intake": "submit_preflight",
 }
 
 
@@ -77,18 +87,32 @@ def test_defaults_shape_roles_providers_and_new_settings(tmp_path: Path) -> None
         assert cfg.roles[role].output is ROLE_OUTPUTS[role]
     claude_chain = (ModelRef("claude-code", "opus"), ModelRef("opencode-go", "glm-5.3"))
     security_chain = (ModelRef("claude-code", "opus"), ModelRef("opencode-go", "step-5"))
+    sonnet_fallback = ModelRef("claude-code", "sonnet")
     for role in ("lead", "architect", "review"):
         assert cfg.roles[role].models == claude_chain
     assert cfg.roles["security"].models == security_chain
-    assert cfg.roles["build"].models == (ModelRef("opencode-go", "deepseek-v4.1-flash"),)
-    assert cfg.roles["release"].models == (ModelRef("opencode-go", "deepseek-v4.1-flash"),)
-    assert cfg.roles["qa"].models == (ModelRef("opencode-go", "glm-5.3"),)
-    assert cfg.roles["product"].models == (ModelRef("opencode-go", "glm-5.3"),)
-    assert cfg.roles["design"].models == (
-        ModelRef("opencode-go", "qwen3.7-plus"),
-        ModelRef("opencode-go", "glm-5.3"),
+    assert cfg.roles["build"].models == (
+        ModelRef("opencode-go", "deepseek-v4.1-flash"), sonnet_fallback,
     )
+    assert cfg.roles["release"].models == (
+        ModelRef("opencode-go", "deepseek-v4.1-flash"), sonnet_fallback,
+    )
+    assert cfg.roles["qa"].models == (ModelRef("opencode-go", "glm-5.3"), sonnet_fallback)
+    assert cfg.roles["product"].models == (ModelRef("opencode-go", "glm-5.3"), sonnet_fallback)
+    assert cfg.roles["design"].models == (
+        ModelRef("opencode-go", "qwen3.7-plus"), sonnet_fallback,
+    )
+    assert cfg.roles["chat"].models == (ModelRef("opencode-go", "glm-5.3"), sonnet_fallback)
+    assert cfg.roles["intake"].models == (ModelRef("opencode-go", "glm-5.3"), sonnet_fallback)
+    for role in cfg.roles.values():
+        assert len({model.provider for model in role.models}) >= 2
     assert all(model.provider != "anthropic" for role in cfg.roles.values() for model in role.models)
+    assert cfg.roles["build"].escalation == (ModelRef("claude-code", "opus"),)
+    assert cfg.roles["build"].escalate_after == 2
+    for name, role in cfg.roles.items():
+        if name != "build":
+            assert role.escalation == ()
+        assert role.escalate_after == 2
 
     claude = cfg.providers["claude-code"]
     assert claude.harness == "claude-code"
@@ -129,6 +153,10 @@ def test_defaults_shape_roles_providers_and_new_settings(tmp_path: Path) -> None
     )
     assert cfg.git.integration_branch == "dev"
     assert cfg.repos == {}
+    assert cfg.service == ServiceConfig(max_parallel=2, event_days=30, notify=True)
+    assert cfg.default_pipelines == DefaultPipelines(
+        work="default", research="research", merge="devops",
+    )
 
 
 def test_deep_merge_overrides_and_list_replacement(tmp_path: Path) -> None:
@@ -176,7 +204,10 @@ extra_ro_paths = ["~/.cargo/bin"]
     assert cfg.roles["lead"].access is Access.READ
     assert cfg.roles["build"].access is Access.READ
     assert cfg.roles["build"].effort == "low"
-    assert cfg.roles["build"].models == (ModelRef("opencode-go", "deepseek-v4.1-flash"),)
+    assert cfg.roles["build"].models == (
+        ModelRef("opencode-go", "deepseek-v4.1-flash"),
+        ModelRef("claude-code", "sonnet"),
+    )
     assert cfg.roles["qa"].models == (ModelRef("custom", "org/model-v1"),)
     assert cfg.roles["qa"].access is Access.VERIFY
     opencode = cfg.providers["opencode-go"]
@@ -304,22 +335,21 @@ def test_provider_validation_errors(
     assert expected_path in str(excinfo.value)
 
 
-def test_claude_code_provider_allows_write_and_verify_roles(tmp_path: Path) -> None:
+def test_claude_code_provider_allowed_for_every_access(tmp_path: Path) -> None:
     cfg = _load_text(
         tmp_path,
         """
 [roles.build]
-models = ["claude-code/haiku"]
+models = ["claude-code/sonnet"]
 
 [roles.qa]
-models = ["claude-code/haiku"]
+models = ["claude-code/sonnet"]
 """,
     )
     assert cfg.roles["build"].access is Access.WRITE
-    assert cfg.roles["build"].models == (ModelRef("claude-code", "haiku"),)
+    assert cfg.roles["build"].models == (ModelRef("claude-code", "sonnet"),)
     assert cfg.roles["qa"].access is Access.VERIFY
-    assert cfg.roles["qa"].models == (ModelRef("claude-code", "haiku"),)
-
+    assert cfg.roles["qa"].models == (ModelRef("claude-code", "sonnet"),)
 
 @pytest.mark.parametrize(
     ("snippet", "expected_path"),
@@ -342,6 +372,16 @@ models = ["claude-code/haiku"]
         ('[roles.lead]\nmodels = ["noslash"]\n', "roles.lead.models[0]"),
         ("[roles.lead]\nmodels = []\n", "roles.lead.models"),
         ('[roles.lead]\nmodels = "opencode-go/glm-5.3"\n', "roles.lead.models"),
+        ('[roles.lead]\nescalation = ["missing/model"]\n', "roles.lead.escalation[0]"),
+        ('[roles.lead]\nescalation = ["a/b", "a/c", "a/d", "a/e"]\n', "roles.lead.escalation"),
+        ("[roles.lead]\nescalate_after = 0\n", "roles.lead.escalate_after"),
+        ("[roles.lead]\nescalate_after = 6\n", "roles.lead.escalate_after"),
+        ("[service]\nmax_parallel = 0\n", "service.max_parallel"),
+        ("[service]\nevent_days = 0\n", "service.event_days"),
+        ('[service]\nnotify = "yes"\n', "service.notify"),
+        ("[service]\nunknown = 1\n", "service.unknown"),
+        ('[default_pipelines]\nwork = ""\n', "default_pipelines.work"),
+        ("[default_pipelines]\nunknown = 1\n", "default_pipelines.unknown"),
         ('[harnesses]\ncustom = "nocolon"\n', "harnesses.custom"),
         ('[sandbox]\nmode = "maybe"\n', "sandbox.mode"),
         ('[git]\nintegration_branch = ""\n', "git.integration_branch"),
@@ -412,6 +452,46 @@ extra_ro_paths = [{json.dumps(str(home))}]
         )
     assert "extra_ro_paths[0]" in str(excinfo.value)
     assert "repos./abs/repo" in str(excinfo.value)
+
+
+def test_extra_ro_paths_reject_config_state_and_runtime_overlaps(tmp_path: Path) -> None:
+    env = _env(tmp_path)
+    runtime = tmp_path / "runtime"
+    env["XDG_RUNTIME_DIR"] = str(runtime)
+    config_dir = Path(env["XDG_CONFIG_HOME"]) / "factory-graph"
+    state_dir = Path(env["XDG_STATE_HOME"]) / "factory-graph"
+    for directory in (config_dir, state_dir, runtime):
+        directory.mkdir(parents=True)
+    bad = [
+        str(config_dir),
+        str(config_dir / "projects"),
+        str(config_dir.parent),
+        str(state_dir),
+        str(state_dir / "sessions"),
+        str(state_dir.parent),
+        str(runtime),
+        str(runtime / "factory-graph"),
+    ]
+    for path in bad:
+        with pytest.raises(ConfigError) as excinfo:
+            _load_text_with_env(tmp_path, env, path)
+        assert "extra_ro_paths[0]" in str(excinfo.value)
+
+    good = _load_text_with_env(tmp_path, env, str(tmp_path / "tools"))
+    assert good.sandbox.extra_ro_paths == (str(tmp_path / "tools"),)
+    inside_home = _load_text_with_env(tmp_path, env, "~/.cargo/bin")
+    assert inside_home.sandbox.extra_ro_paths == ("~/.cargo/bin",)
+
+
+def _load_text_with_env(tmp_path: Path, env: dict[str, str], path: str):
+    config_dir = Path(env["XDG_CONFIG_HOME"]) / "factory-graph"
+    config_dir.mkdir(parents=True, exist_ok=True)
+    config_file = config_dir / "config.toml"
+    config_file.write_text(
+        f"[sandbox]\nextra_ro_paths = [{json.dumps(path)}]\n",
+        encoding="utf-8",
+    )
+    return load(config_file, env)
 
 
 def test_config_path_resolution_xdg_env_and_explicit(tmp_path: Path) -> None:
@@ -526,6 +606,8 @@ def test_prompts_cover_roles_tools_followups_and_constraints() -> None:
     assert "choose only the roles needed" in lead
     assert "set `question` only" in lead
     assert "human decision" in lead
+    assert "assumptions" in lead
+    assert "do not turn them into questions" in lead
     build = load_prompt("build")
     assert "fresh session" in build
     assert "`git_diff` first" in build
@@ -561,6 +643,133 @@ def test_owned_files_have_no_forbidden_references() -> None:
         path.name for path in resources.files("factory_graph").joinpath("prompts").iterdir()
     }
     assert prompt_names == {"contract.md", *[f"{role}.md" for role in ROLE_OUTPUTS]}
+
+
+def test_settings_json_layer_defaults_then_settings_then_config(tmp_path: Path) -> None:
+    env = _env(tmp_path)
+    config_file = resolve_config_path(None, env)
+    settings_file = resolve_settings_path(None, env)
+    assert settings_file == config_file.parent / "settings.json"
+    config_file.parent.mkdir(parents=True)
+    settings_file.write_text(
+        json.dumps(
+            {
+                "limits": {"build_rounds": 5},
+                "service": {"max_parallel": 4, "notify": False},
+                "default_pipelines": {"work": "custom"},
+                "sandbox": {"network": True, "extra_ro_paths": ["~/.cargo/bin"]},
+                "providers": {
+                    "custom": {
+                        "kind": "openai",
+                        "base_url": "https://example.invalid/v1",
+                        "api_key_env": "CUSTOM_KEY",
+                    },
+                },
+            },
+        ),
+        encoding="utf-8",
+    )
+    cfg = load(None, env)
+    assert cfg.limits.build_rounds == 5
+    assert cfg.limits.conflict_rounds == 2
+    assert cfg.service == ServiceConfig(max_parallel=4, event_days=30, notify=False)
+    assert cfg.default_pipelines == DefaultPipelines(
+        work="custom", research="research", merge="devops",
+    )
+    assert cfg.sandbox.network is True
+    assert cfg.sandbox.extra_ro_paths == ("~/.cargo/bin",)
+    assert cfg.providers["custom"].base_url == "https://example.invalid/v1"
+
+    snapshot = load_settings(None, env)
+    assert snapshot.values["limits"]["build_rounds"] == 5
+    assert snapshot.values["service"]["max_parallel"] == 4
+    assert snapshot.defaults["limits"]["build_rounds"] == 3
+    assert snapshot.defaults["service"]["max_parallel"] == 2
+    assert snapshot.pinned == ()
+    assert len(snapshot.hash) == 64
+
+    config_file.write_text(
+        """
+[limits]
+build_rounds = 7
+
+[service]
+max_parallel = 1
+
+[providers.custom]
+base_url = "https://example.invalid/v2"
+""",
+        encoding="utf-8",
+    )
+    cfg = load(None, env)
+    assert cfg.limits.build_rounds == 7
+    assert cfg.service.max_parallel == 1
+    assert cfg.service.notify is False
+    assert cfg.providers["custom"].base_url == "https://example.invalid/v2"
+    snapshot = load_settings(None, env)
+    assert snapshot.values["limits"]["build_rounds"] == 7
+    assert snapshot.values["service"]["max_parallel"] == 1
+    assert snapshot.pinned == (
+        "limits.build_rounds", "providers.custom.base_url", "service.max_parallel",
+    )
+    assert load_settings(None, env).hash == snapshot.hash
+    assert snapshot.to_dict()["pinned"] == list(snapshot.pinned)
+    settings_file.write_text(
+        json.dumps(
+            {
+                "limits": {"build_rounds": 9},
+                "service": {"max_parallel": 4, "notify": True},
+                "default_pipelines": {"work": "custom"},
+                "sandbox": {"network": True, "extra_ro_paths": ["~/.cargo/bin"]},
+                "providers": {
+                    "custom": {
+                        "kind": "openai",
+                        "base_url": "https://example.invalid/v1",
+                        "api_key_env": "CUSTOM_KEY",
+                    },
+                },
+            },
+        ),
+        encoding="utf-8",
+    )
+    changed = load_settings(None, env)
+    assert changed.values["limits"]["build_rounds"] == 7  # config.toml still wins
+    assert changed.values["service"]["notify"] is True
+    assert changed.hash != snapshot.hash
+
+
+@pytest.mark.parametrize(
+    ("settings", "expected_path"),
+    [
+        ({"sandbox": {"mode": "off"}}, "settings.sandbox.mode"),
+        ({"limits": {"unknown": 1}}, "settings.limits.unknown"),
+        ({"roles": {"lead": {}}}, "settings.roles"),
+        ({"harnesses": {}}, "settings.harnesses"),
+        ({"git": {"integration_branch": "main"}}, "settings.git"),
+        ({"repos": {}}, "settings.repos"),
+        ({"providers": {"bad": "not a table"}}, "settings.providers.bad"),
+        ([], "settings"),
+    ],
+)
+def test_settings_json_rejects_paths_outside_settings_layer(
+    tmp_path: Path, settings, expected_path: str,
+) -> None:
+    env = _env(tmp_path)
+    path = resolve_settings_path(None, env)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(json.dumps(settings), encoding="utf-8")
+    with pytest.raises(ConfigError) as excinfo:
+        load(None, env)
+    assert expected_path in str(excinfo.value)
+
+
+def test_malformed_settings_json_raises_config_error(tmp_path: Path) -> None:
+    env = _env(tmp_path)
+    path = resolve_settings_path(None, env)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text("{not json", encoding="utf-8")
+    with pytest.raises(ConfigError):
+        load(None, env)
 
 
 def test_sdk_credentials_override_default_api_key_env(tmp_path: Path) -> None:

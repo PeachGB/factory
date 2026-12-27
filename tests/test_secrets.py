@@ -97,6 +97,26 @@ def test_repr_and_str_never_show_values() -> None:
         assert "MY_KEY" in rendered
 
 
+def test_put_keeps_value_only_in_memory_and_redacts_it() -> None:
+    secret = "put-secret-value-123"
+    store = SecretStore()
+    store.put("PUT_KEY", secret)
+    assert store.get("PUT_KEY") == secret
+    assert store.has("PUT_KEY") is True
+    assert secret not in repr(store)
+    assert secret not in str(store)
+    assert store.redact(f"token={secret}") == "token=[REDACTED:PUT_KEY]"
+    assert store.redact_obj({"nested": [secret]}) == {
+        "nested": ["[REDACTED:PUT_KEY]"],
+    }
+    store.put("PUT_KEY", "")
+    assert store.get("PUT_KEY") == secret
+    new_secret = "replacement-value-456"
+    store.put("PUT_KEY", new_secret)
+    assert store.get("PUT_KEY") == new_secret
+    assert new_secret not in store.redact(f"token={new_secret}")
+
+
 def test_pickling_raises() -> None:
     store = SecretStore({"MY_KEY": "super-secret-value-xyz"})
     for protocol in range(pickle.HIGHEST_PROTOCOL + 1):

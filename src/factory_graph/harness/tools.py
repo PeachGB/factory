@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import json
+import time
 from typing import Any, Callable
 
 from pydantic import BaseModel, ConfigDict, Field, ValidationError
@@ -13,6 +14,7 @@ from ..contracts import (
     HarnessDeps,
     Output,
     OUTPUT_MODELS,
+    Progress,
     RoleRequest,
 )
 from .errors import scrub_host_paths
@@ -29,6 +31,8 @@ _FINISHING: dict[Output, tuple[str, type[BaseModel]]] = {
     Output.PLAN: ("submit_plan", OUTPUT_MODELS[Output.PLAN]),
     Output.VERDICT: ("submit_verdict", OUTPUT_MODELS[Output.VERDICT]),
     Output.REPORT: ("submit_report", OUTPUT_MODELS[Output.REPORT]),
+    Output.REPLY: ("submit_reply", OUTPUT_MODELS[Output.REPLY]),
+    Output.PREFLIGHT: ("submit_preflight", OUTPUT_MODELS[Output.PREFLIGHT]),
 }
 
 
@@ -247,6 +251,12 @@ class _ToolBox:
             return exc
 
     def call(self, name: str, arguments: dict[str, Any]) -> ToolOutcome:
+        started = time.monotonic()
+        outcome = self._dispatch(name, arguments)
+        self._report(name, arguments, outcome, started)
+        return outcome
+
+    def _dispatch(self, name: str, arguments: dict[str, Any]) -> ToolOutcome:
         try:
             if not isinstance(arguments, dict):
                 return self._error("tool arguments must be a JSON object")
@@ -270,6 +280,46 @@ class _ToolBox:
             message = str(exc).strip()
             detail = f"{type(exc).__name__}: {message}" if message else type(exc).__name__
             return self._error(detail)
+
+    def _progress_args(self, name: str, arguments: Any) -> dict[str, Any]:
+        raw = dict(arguments) if isinstance(arguments, dict) else {}
+        if name == "write_file":
+            content = raw.get("content")
+            return {
+                "path": raw.get("path"),
+                "chars": len(content) if isinstance(content, str) else 0,
+            }
+        if name == "edit_file":
+            old = raw.get("old")
+            new = raw.get("new")
+            return {
+                "path": raw.get("path"),
+                "old_chars": len(old) if isinstance(old, str) else 0,
+                "new_chars": len(new) if isinstance(new, str) else 0,
+            }
+        return raw
+
+    def _report(
+        self, name: str, arguments: Any, outcome: ToolOutcome, started: float,
+    ) -> None:
+        # Progress is advisory: a broken listener must never change the tool result.
+        try:
+            data: dict[str, Any] = {
+                "name": name,
+                "args": self._progress_args(name, arguments),
+                "ok": not outcome.is_error,
+                "result": outcome.text,
+                "ms": max(0, int(round((time.monotonic() - started) * 1000))),
+            }
+            if outcome.note is not None:
+                data["note"] = outcome.note
+            self._deps.progress(Progress(
+                session_id=self._request.session_id,
+                kind="tool",
+                data=data,
+            ))
+        except Exception:
+            pass
 
     def _finish(self, arguments: dict[str, Any]) -> ToolOutcome:
         parsed = self._parse(self._finishing_name, self._finishing_model, arguments)

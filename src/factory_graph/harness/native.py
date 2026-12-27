@@ -18,6 +18,7 @@ from ..contracts import (
     HarnessDeps,
     ModelRef,
     Output,
+    Progress,
     RoleRequest,
     RoleResult,
     Status,
@@ -95,6 +96,10 @@ def _usage_from_dict(value: Mapping[str, Any] | None) -> Usage:
     )
 
 
+def _no_progress(event: Progress) -> None:
+    return None
+
+
 class _UnavailableClient:
     def __init__(self, reason: str, *, permanent: bool = True) -> None:
         self.reason = reason
@@ -126,6 +131,7 @@ class NativeHarness:
         *,
         compact_after_tokens: int | None = None,
         max_tokens: int = MAX_TOKENS,
+        progress: Callable[[Progress], None] | None = None,
     ) -> None:
         self.client_for = client_for
         self.toolbox_for = toolbox_for
@@ -134,6 +140,7 @@ class NativeHarness:
         self.clock = clock
         self.compact_after_tokens = compact_after_tokens
         self.max_tokens = max_tokens
+        self.progress_hook: Callable[[Progress], None] = progress or _no_progress
 
     def capabilities(self) -> Capabilities:
         return Capabilities(
@@ -314,8 +321,14 @@ class NativeHarness:
                 self._add_usage(state, reply.usage)
                 active["messages"].append({"kind": "assistant", "raw": reply.raw})
                 if reply.text:
-                    state["last_texts"].append(utf8_safe(self.redact(reply.text)))
+                    safe_text = utf8_safe(self.redact(reply.text))
+                    state["last_texts"].append(safe_text)
                     state["last_texts"] = state["last_texts"][-5:]
+                    self._progress(request, "text", {"text": safe_text})
+                self._progress(request, "usage", {
+                    "model": str(request.model),
+                    **_usage_dict(reply.usage),
+                })
 
                 if reply.stop == "tool_use" and reply.tool_calls:
                     state["pending"] = {
@@ -389,6 +402,19 @@ class NativeHarness:
                 model=request.model.model,
                 error=self.redact(f"session file error: {type(exc).__name__}: {exc}"),
             )
+
+    def _progress(
+        self, request: RoleRequest, kind: str, data: Mapping[str, Any],
+    ) -> None:
+        # Progress is advisory: a broken listener must never change the run.
+        try:
+            self.progress_hook(Progress(
+                session_id=request.session_id,
+                kind=kind,  # type: ignore[arg-type]
+                data=data,
+            ))
+        except Exception:
+            pass
 
     def _new_state(self, request: RoleRequest) -> dict[str, Any]:
         task = utf8_safe(self.redact(request.task))
@@ -791,4 +817,5 @@ def create(provider: str, settings: Mapping[str, Any], deps: HarnessDeps) -> Nat
         sessions_dir=sessions_dir,
         redact=deps.redact,
         max_tokens=max_tokens,
+        progress=deps.progress,
     )
