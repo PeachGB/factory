@@ -1,0 +1,28 @@
+{
+  "schema": 1,
+  "id": "devops",
+  "name": "DevOps",
+  "kind": "merge",
+  "fixer": "resolver",
+  "limits": {"build_rounds": 3, "conflict_rounds": 2},
+  "layout": {},
+  "nodes": [
+    {"id": "merge", "type": "merge"},
+    {"id": "resolver", "type": "agent", "agent": "resolver", "optional": false},
+    {"id": "checks", "type": "checks"},
+    {"id": "verify", "type": "group", "label": "Revisión"},
+    {"id": "tester", "type": "agent", "agent": "merge-tester", "optional": false, "group": "verify"},
+    {"id": "reviewer", "type": "agent", "agent": "merge-reviewer", "optional": false, "group": "verify"},
+    {"id": "integrate", "type": "integrate"}
+  ],
+  "edges": [
+    {"from": "merge", "on": "clean", "to": "checks"},
+    {"from": "merge", "on": "conflict", "to": "resolver"},
+    {"from": "resolver", "on": "ok", "to": "checks"},
+    {"from": "checks", "on": "pass", "to": "verify"},
+    {"from": "checks", "on": "fail", "to": "resolver"},
+    {"from": "verify", "on": "accept", "to": "integrate"},
+    {"from": "verify", "on": "reject", "to": "resolver"},
+    {"from": "integrate", "on": "conflict", "to": "resolver"}
+  ]
+}
