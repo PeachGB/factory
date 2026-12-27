@@ -358,13 +358,20 @@ class NullRecorder:
 
 class ChangesPort(Protocol):
     def pending(self, ticket_id: str) -> Sequence[Any]:
-        """Changes not yet applied to this ticket, in order. Default returns ()."""
+        """Changes not yet applied to this ticket, in order (each with `id` and `text`). Default returns ()."""
+        ...
+
+    def move(self, ticket_id: str, change: Any) -> None:
+        """Turn a change that came too late into a ticket of its own. Idempotent."""
         ...
 
 
 class NullChanges:
     def pending(self, ticket_id: str) -> tuple[Any, ...]:
         return ()
+
+    def move(self, ticket_id: str, change: Any) -> None:
+        return None
 
 
 # --- what a harness factory receives ----------------------------------------------
