@@ -1,6 +1,7 @@
 import json
 import os
 import re
+import shutil
 import sys
 import tempfile
 import time
@@ -1383,8 +1384,8 @@ def test_long_state_dir_uses_runtime_dir_or_tempfile_for_private_temp_dir(
     tmp_path, monkeypatch,
 ):
     long_state = tmp_path / ("s" * 100) / "state"
-    runtime = tmp_path / "runtime"
-    runtime.mkdir(mode=0o700)
+    # A short runtime folder, because xdist makes pytest's basetemp quite long.
+    runtime = Path(tempfile.mkdtemp(prefix="fg-rt-"))
     fake = FakeClaude(tmp_path)
     deps, state, _ = make_deps(tmp_path, state_dir=long_state)
     harness = make_harness(tmp_path, fake, deps)
@@ -1411,6 +1412,7 @@ def test_long_state_dir_uses_runtime_dir_or_tempfile_for_private_temp_dir(
         assert event2["cwd_mode"] == 0o700
         assert not run_dir2.exists()
     finally:
+        shutil.rmtree(runtime, ignore_errors=True)
         assert state.exists()
 
 
