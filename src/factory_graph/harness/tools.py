@@ -413,7 +413,12 @@ class _ToolBox:
             lines.append(result.output)
         else:
             lines.append("output: (empty)")
-        short_command = args.command if len(args.command) <= 200 else args.command[:200] + "..."
+        redacted_command = self._deps.redact(args.command)
+        short_command = (
+            redacted_command
+            if len(redacted_command) <= 200
+            else redacted_command[:200] + "..."
+        )
         state = "timed out" if result.timed_out else f"exit {result.exit_code}"
         note = f"ran command ({state}): {short_command}"
         return self._result(
