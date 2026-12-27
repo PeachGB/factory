@@ -1029,10 +1029,12 @@ Same user, other programs: out of scope, as in the README (they can read our mem
 **Tauri** (2.x; the 3.0 alphas are not used). `tauri.conf.json`:
 
 ```json
-{"app": {"withGlobalTauri": false, "security": {"capabilities": ["main"], "freezePrototype": true,
+{"app": {"withGlobalTauri": false, "security": {"capabilities": ["main"],
  "csp": {"default-src": "'none'", "script-src": "'self'", "style-src": "'self'", "img-src": "'self'", "font-src": "'self'",
          "connect-src": "ipc: http://ipc.localhost", "base-uri": "'none'", "form-action": "'none'", "frame-ancestors": "'none'"}}}}
 ```
+
+`freezePrototype` is not enabled: `@xyflow/react` pulls in `d3-color`, which assigns `constructor` on a fresh object at module load and throws a strict-mode `TypeError` when `Object.prototype` is frozen, leaving the built window blank. CSP, no remote content, the method allowlist and local-only assets are the primary hardening; prototype freezing was defense-in-depth that broke the node editor's bundle.
 
 - In the built app Tauri adds nonces to `style-src`, so `<style>` elements added at run time are blocked. Use CSS files or CSS modules, no CSS-in-JS. Test the *built* app for this; the dev server does not show it.
 - `build.rs` lists the commands with `AppManifest::commands`, because by default every registered command is open to every window. `capabilities/main.json` grants window `main` only the `allow-*` permissions of those commands.
