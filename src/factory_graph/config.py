@@ -6,6 +6,7 @@ import hashlib
 import json
 import os
 import posixpath
+import stat
 import tomllib
 from collections.abc import Mapping
 from dataclasses import dataclass, field
@@ -249,6 +250,32 @@ def resolve_state_dir(
     return path
 
 
+def _check_config_target(path: Path) -> None:
+    """A config file must be a regular file in a directory we may make private."""
+    if path.exists():
+        try:
+            st = os.stat(path)
+        except OSError as exc:
+            raise ConfigError(f"config: cannot use {path}: {exc}") from exc
+        if not stat.S_ISREG(st.st_mode):
+            raise ConfigError(f"config: not a regular file: {path}")
+    parent = path.parent
+    if not parent.exists():
+        return
+    try:
+        st = os.stat(parent)
+    except OSError as exc:
+        raise ConfigError(f"config: cannot use directory {parent}: {exc}") from exc
+    if not stat.S_ISDIR(st.st_mode):
+        raise ConfigError(f"config: parent is not a directory: {parent}")
+    if st.st_uid != os.geteuid():
+        raise ConfigError(f"config: directory is not owned by the current user: {parent}")
+    if st.st_mode & stat.S_ISVTX or st.st_mode & (stat.S_IWGRP | stat.S_IWOTH):
+        raise ConfigError(f"config: directory is shared with other users: {parent}")
+    if parent == parent.parent or os.path.ismount(parent):
+        raise ConfigError(f"config: refusing to use the shared directory {parent} for config")
+
+
 def resolve_config_path(
     explicit: str | Path | None = None,
     env: Mapping[str, str] | None = None,
@@ -256,11 +283,13 @@ def resolve_config_path(
     """Explicit path, else $FACTORY_GRAPH_CONFIG, else the XDG config path."""
     env = _env_map(env)
     if explicit is not None:
-        return Path(_expand_path(str(explicit), env))
-    configured = env.get("FACTORY_GRAPH_CONFIG")
-    if configured:
-        return Path(_expand_path(configured, env))
-    return Path(_expand_path(posixpath.join(_raw_config_dir(env), "config.toml"), env))
+        path = Path(_expand_path(str(explicit), env))
+    elif env.get("FACTORY_GRAPH_CONFIG"):
+        path = Path(_expand_path(env["FACTORY_GRAPH_CONFIG"], env))
+    else:
+        path = Path(_expand_path(posixpath.join(_raw_config_dir(env), "config.toml"), env))
+    _check_config_target(path)
+    return path
 
 
 def resolve_settings_path(

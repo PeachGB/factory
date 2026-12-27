@@ -521,6 +521,22 @@ def test_config_path_resolution_xdg_env_and_explicit(tmp_path: Path) -> None:
     assert load(None, only_home).limits.build_rounds == 3
 
 
+def test_config_path_must_be_a_regular_file_in_a_usable_directory(tmp_path: Path) -> None:
+    env = _env(tmp_path)
+    with pytest.raises(ConfigError, match="regular file"):
+        load("/dev/null", env)
+    shared = tmp_path / "shared"
+    shared.mkdir()
+    config = shared / "config.toml"
+    config.write_text("[limits]\nbuild_rounds = 2\n", encoding="utf-8")
+    shared.chmod(0o777)
+    try:
+        with pytest.raises(ConfigError, match="shared"):
+            load(config, env)
+    finally:
+        shared.chmod(0o700)
+
+
 def test_missing_explicit_config_and_bad_toml_raise(tmp_path: Path) -> None:
     env = _env(tmp_path)
     missing = tmp_path / "missing.toml"
