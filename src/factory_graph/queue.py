@@ -9,75 +9,60 @@ import sqlite3
 import threading
 from collections.abc import Iterable, Sequence
 from contextlib import contextmanager
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any, Iterator
 
+from .db import connect as _db_connect, open as _db_open, state_init_lock
+
 PRIORITIES = ("high", "normal", "low")
 STATES = ("queued", "running", "needs_you", "failed", "done", "cancelled")
+KINDS = ("work", "research", "merge")
+TEMPLATES = ("free", "feature", "bug", "refactor", "research")
+STARTS = ("auto", "now", "hold")
+CHANGE_EFFECTS = ("added", "reopened", "new_ticket")
+MERGE_STATES = ("preparing", "ready", "merged", "stale", "discarded")
 _PRIORITY_RANK = {"high": 0, "normal": 1, "low": 2}
 _LOCK_TIMEOUT_MS = 30000
 
-_SCHEMA = """
-CREATE TABLE IF NOT EXISTS tickets (
-    id TEXT PRIMARY KEY,
-    title TEXT NOT NULL,
-    details TEXT NOT NULL DEFAULT '',
-    repo TEXT,
-    priority TEXT NOT NULL DEFAULT 'normal'
-        CHECK (priority IN ('high', 'normal', 'low')),
-    state TEXT NOT NULL DEFAULT 'queued'
-        CHECK (state IN ('queued', 'running', 'needs_you', 'failed', 'done', 'cancelled')),
-    checks_json TEXT NOT NULL DEFAULT '[]',
-    parent_id TEXT,
-    depth INTEGER NOT NULL DEFAULT 0,
-    dedupe_key TEXT,
-    created_at TEXT NOT NULL,
-    updated_at TEXT NOT NULL,
-    attempts INTEGER NOT NULL DEFAULT 0,
-    cancel_requested INTEGER NOT NULL DEFAULT 0,
-    question_json TEXT,
-    answer_json TEXT,
-    error TEXT,
-    result_json TEXT,
-    generation INTEGER NOT NULL DEFAULT 0,
-    crashes INTEGER NOT NULL DEFAULT 0,
-    waits INTEGER NOT NULL DEFAULT 0,
-    not_before TEXT,
-    retry_requested INTEGER NOT NULL DEFAULT 0
-) STRICT;
-
-CREATE TABLE IF NOT EXISTS events (
-    ticket_id TEXT NOT NULL,
-    at TEXT NOT NULL,
-    kind TEXT NOT NULL,
-    data TEXT NOT NULL
-) STRICT;
-
-CREATE UNIQUE INDEX IF NOT EXISTS idx_tickets_parent_dedupe
-    ON tickets(parent_id, dedupe_key)
-    WHERE parent_id IS NOT NULL AND dedupe_key IS NOT NULL;
-
-CREATE INDEX IF NOT EXISTS idx_events_ticket ON events(ticket_id);
-"""
-
 _FIELD_COLUMNS = {
-    "title", "details", "repo", "priority", "checks_json", "parent_id", "depth",
-    "dedupe_key", "created_at", "updated_at", "attempts", "cancel_requested",
-    "question_json", "answer_json", "error", "result_json",
+    "title", "details", "repo", "project_id", "priority", "checks_json",
+    "parent_id", "depth", "dedupe_key", "created_at", "updated_at", "attempts",
+    "cancel_requested", "question_json", "answer_json", "error", "result_json",
     "generation", "crashes", "waits", "not_before", "retry_requested",
+    "kind", "template", "fields_json", "assumptions_json", "start",
+    "pipeline_hash", "stage", "client_key",
 }
 _JSON_FIELDS = {
     "checks": "checks_json",
     "question": "question_json",
     "answer": "answer_json",
     "result": "result_json",
+    "fields": "fields_json",
+    "assumptions": "assumptions_json",
 }
+_ORDER_BY = """
+    ORDER BY CASE priority
+                 WHEN 'high' THEN 0
+                 WHEN 'normal' THEN 1
+                 WHEN 'low' THEN 2
+                 ELSE 3
+             END,
+             created_at ASC, rowid ASC
+"""
+_RANK_SQL = (
+    "CASE priority WHEN 'high' THEN 0 WHEN 'normal' THEN 1 "
+    "WHEN 'low' THEN 2 ELSE 3 END"
+)
 
 
 class StateError(Exception):
     """The ticket is not in a state that allows the requested change."""
+
+
+class ConflictError(StateError):
+    """The ticket is waiting on a different question than the one being answered."""
 
 
 @dataclass(frozen=True)
@@ -105,6 +90,15 @@ class Ticket:
     waits: int
     not_before: str | None
     retry_requested: bool = False
+    project_id: str | None = None
+    kind: str = "work"
+    template: str = "free"
+    fields: dict[str, Any] = field(default_factory=dict)
+    assumptions: list[str] = field(default_factory=list)
+    start: str = "auto"
+    pipeline_hash: str | None = None
+    stage: str | None = None
+    client_key: str | None = None
 
     def __str__(self) -> str:
         return self.id
@@ -112,10 +106,44 @@ class Ticket:
 
 @dataclass(frozen=True)
 class Event:
-    ticket_id: str
+    seq: int
     at: str
+    project_id: str | None
+    ticket_id: str | None
+    run_id: int | None
     kind: str
     data: Any
+
+
+@dataclass(frozen=True)
+class Change:
+    id: int
+    ticket_id: str
+    text: str
+    state: str
+    effect: str | None
+    new_ticket_id: str | None
+    created_at: str
+    applied_at: str | None
+
+
+@dataclass(frozen=True)
+class ProjectState:
+    project_id: str
+    paused: bool
+    pause_reason: str | None = None
+
+
+@dataclass(frozen=True)
+class Merge:
+    ticket_id: str
+    project_id: str
+    target_branch: str
+    target_sha: str
+    integration_sha: str
+    merge_sha: str | None
+    state: str
+    updated_at: str
 
 
 def _now() -> str:
@@ -132,29 +160,6 @@ def _loads(raw: str | None) -> Any:
 
 def _ticket_id(value: str | Ticket) -> str:
     return value.id if isinstance(value, Ticket) else value
-
-
-@contextmanager
-def state_init_lock(state_dir: str | Path) -> Iterator[None]:
-    """Serialize schema and journal-mode initialization across processes."""
-    root = Path(state_dir)
-    root.mkdir(mode=0o700, parents=True, exist_ok=True)
-    os.chmod(root, 0o700)
-    locks = root / "locks"
-    locks.mkdir(mode=0o700, exist_ok=True)
-    os.chmod(locks, 0o700)
-    lock_path = locks / "init.lock"
-    fd = os.open(lock_path, os.O_CREAT | os.O_RDWR, 0o600)
-    os.set_inheritable(fd, False)
-    try:
-        fcntl.flock(fd, fcntl.LOCK_EX)
-        yield
-    finally:
-        try:
-            fcntl.flock(fd, fcntl.LOCK_UN)
-        except OSError:
-            pass
-        os.close(fd)
 
 
 class TicketQueue:
@@ -183,44 +188,12 @@ class TicketQueue:
         self._crashed_lock = threading.Lock()
         self._init_db()
 
-    def _prepare_db_file(self) -> None:
-        fd = os.open(self.db_path, os.O_CREAT | os.O_RDWR, 0o600)
-        os.close(fd)
-        os.chmod(self.db_path, 0o600)
-
     def _init_db(self) -> None:
-        with state_init_lock(self.state_dir):
-            self._prepare_db_file()
-            conn = self._open()
-            try:
-                conn.execute(f"PRAGMA busy_timeout = {_LOCK_TIMEOUT_MS}")
-                row = conn.execute("PRAGMA journal_mode").fetchone()
-                current = str(row[0]).lower() if row else ""
-                if current != "wal":
-                    conn.execute("PRAGMA journal_mode = WAL")
-                conn.executescript(_SCHEMA)
-                columns = {
-                    str(row[1])
-                    for row in conn.execute("PRAGMA table_info(tickets)").fetchall()
-                }
-                if "retry_requested" not in columns:
-                    conn.execute(
-                        "ALTER TABLE tickets ADD COLUMN retry_requested "
-                        "INTEGER NOT NULL DEFAULT 0"
-                    )
-            finally:
-                conn.close()
-            os.chmod(self.db_path, 0o600)
-            for suffix in ("-wal", "-shm"):
-                extra = self.state_dir / f"queue.db{suffix}"
-                if extra.exists():
-                    os.chmod(extra, 0o600)
+        conn = _db_open(self.db_path)
+        conn.close()
 
     def _open(self) -> sqlite3.Connection:
-        conn = sqlite3.connect(self.db_path, timeout=_LOCK_TIMEOUT_MS / 1000, isolation_level=None)
-        conn.row_factory = sqlite3.Row
-        conn.execute(f"PRAGMA busy_timeout = {_LOCK_TIMEOUT_MS}")
-        return conn
+        return _db_connect(self.db_path)
 
     @contextmanager
     def _connect(self, *, immediate: bool = False) -> Iterator[sqlite3.Connection]:
@@ -263,6 +236,50 @@ class TicketQueue:
             waits=row["waits"],
             not_before=row["not_before"],
             retry_requested=bool(row["retry_requested"]),
+            project_id=row["project_id"],
+            kind=row["kind"],
+            template=row["template"],
+            fields=json.loads(row["fields_json"]),
+            assumptions=json.loads(row["assumptions_json"]),
+            start=row["start"],
+            pipeline_hash=row["pipeline_hash"],
+            stage=row["stage"],
+            client_key=row["client_key"],
+        )
+
+    def _row_to_event(self, row: sqlite3.Row) -> Event:
+        return Event(
+            seq=row["seq"],
+            at=row["at"],
+            project_id=row["project_id"],
+            ticket_id=row["ticket_id"],
+            run_id=row["run_id"],
+            kind=row["kind"],
+            data=json.loads(row["data"]),
+        )
+
+    def _row_to_change(self, row: sqlite3.Row) -> Change:
+        return Change(
+            id=row["id"],
+            ticket_id=row["ticket_id"],
+            text=row["text"],
+            state=row["state"],
+            effect=row["effect"],
+            new_ticket_id=row["new_ticket_id"],
+            created_at=row["created_at"],
+            applied_at=row["applied_at"],
+        )
+
+    def _row_to_merge(self, row: sqlite3.Row) -> Merge:
+        return Merge(
+            ticket_id=row["ticket_id"],
+            project_id=row["project_id"],
+            target_branch=row["target_branch"],
+            target_sha=row["target_sha"],
+            integration_sha=row["integration_sha"],
+            merge_sha=row["merge_sha"],
+            state=row["state"],
+            updated_at=row["updated_at"],
         )
 
     def _transition(
@@ -312,14 +329,30 @@ class TicketQueue:
     def _append_event(
         self,
         conn: sqlite3.Connection,
-        ticket_id: str,
+        ticket_id: str | None,
         kind: str,
         data: Any | None = None,
-    ) -> None:
-        conn.execute(
-            "INSERT INTO events(ticket_id, at, kind, data) VALUES (?, ?, ?, ?)",
-            (ticket_id, _now(), kind, _dumps(data if data is not None else {})),
+        *,
+        project_id: str | None = None,
+        run_id: int | None = None,
+    ) -> int:
+        if project_id is None and ticket_id is not None:
+            row = conn.execute(
+                "SELECT project_id FROM tickets WHERE id = ?", (ticket_id,),
+            ).fetchone()
+            if row is not None:
+                project_id = row["project_id"]
+        cursor = conn.execute(
+            """
+            INSERT INTO events(at, project_id, ticket_id, run_id, kind, data)
+            VALUES (?, ?, ?, ?, ?, ?)
+            """,
+            (
+                _now(), project_id, ticket_id, run_id, kind,
+                _dumps(data if data is not None else {}),
+            ),
         )
+        return int(cursor.lastrowid)
 
     def _get_on(self, conn: sqlite3.Connection, ticket_id: str) -> Ticket | None:
         row = conn.execute("SELECT * FROM tickets WHERE id = ?", (ticket_id,)).fetchone()
@@ -346,27 +379,59 @@ class TicketQueue:
             return None
         return fd
 
-    def claim(self) -> Claim | None:
-        """Return a Claim for the first claimable ticket, or None."""
+    @contextmanager
+    def project_lock(self, project_id: str) -> Iterator[None]:
+        """Non-blocking per-project worker lock; raises BlockingIOError when busy."""
+        lock_path = self.locks_dir / f"project-{project_id}.lock"
+        fd = os.open(lock_path, os.O_CREAT | os.O_RDWR, 0o600)
+        os.set_inheritable(fd, False)
+        try:
+            try:
+                fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            except OSError as exc:
+                raise BlockingIOError(
+                    f"project {project_id} is locked by another worker",
+                ) from exc
+            try:
+                yield
+            finally:
+                try:
+                    fcntl.flock(fd, fcntl.LOCK_UN)
+                except OSError:
+                    pass
+        finally:
+            os.close(fd)
+
+    def claim(self, ticket_id: str | None = None) -> Claim | None:
+        """Return a Claim for the first claimable ticket (or that id), or None."""
         lock_fd: int | None = None
         try:
             with self._connect(immediate=True) as conn:
                 now = _now()
-                rows = conn.execute(
-                    """
-                    SELECT * FROM tickets
-                    WHERE (state = 'queued' AND (not_before IS NULL OR not_before <= ?))
-                       OR state = 'running'
-                    ORDER BY CASE priority
-                                 WHEN 'high' THEN 0
-                                 WHEN 'normal' THEN 1
-                                 WHEN 'low' THEN 2
-                                 ELSE 3
-                             END,
-                             created_at ASC, rowid ASC
-                    """,
-                    (now,),
-                ).fetchall()
+                if ticket_id is None:
+                    rows = conn.execute(
+                        f"""
+                        SELECT * FROM tickets
+                        WHERE start != 'hold'
+                          AND ((state = 'queued'
+                                AND (not_before IS NULL OR not_before <= ?))
+                               OR state = 'running')
+                        {_ORDER_BY}
+                        """,
+                        (now,),
+                    ).fetchall()
+                else:
+                    rows = conn.execute(
+                        f"""
+                        SELECT * FROM tickets
+                        WHERE id = ?
+                          AND ((state = 'queued'
+                                AND (not_before IS NULL OR not_before <= ?))
+                               OR state = 'running')
+                        {_ORDER_BY}
+                        """,
+                        (ticket_id, now),
+                    ).fetchall()
                 claimed: Ticket | None = None
                 for row in rows:
                     fd = self._try_lock(row["id"])
@@ -382,6 +447,7 @@ class TicketQueue:
                                 self._transition(
                                     row["id"], ("running",), "failed", conn=conn,
                                     crashes=crashes, not_before=None,
+                                    start="auto",
                                     error="worker crash limit exceeded",
                                 )
                                 self._append_event(
@@ -432,31 +498,62 @@ class TicketQueue:
         repo: str | None = None,
         priority: str = "normal",
         checks: Sequence[str] | None = None,
+        project_id: str | None = None,
+        kind: str = "work",
+        template: str = "free",
+        fields: dict[str, Any] | None = None,
+        assumptions: Sequence[str] | None = None,
+        start: str = "auto",
+        client_key: str | None = None,
     ) -> Ticket:
         if priority not in PRIORITIES:
             raise ValueError(f"unknown priority: {priority}")
+        if kind not in KINDS:
+            raise ValueError(f"unknown kind: {kind}")
+        if template not in TEMPLATES:
+            raise ValueError(f"unknown template: {template}")
+        if start not in STARTS:
+            raise ValueError(f"unknown start: {start}")
         if repo is not None:
             repo = str(repo)
+        if project_id is not None:
+            project_id = str(project_id)
         now = _now()
         checks_list = list(checks or [])
+        fields_dict = dict(fields or {})
+        assumptions_list = list(assumptions or [])
         with self._connect(immediate=True) as conn:
+            if client_key is not None:
+                existing = conn.execute(
+                    "SELECT * FROM tickets WHERE client_key = ?", (client_key,),
+                ).fetchone()
+                if existing is not None:
+                    return self._row_to_ticket(existing)
             ticket_id = self._new_id(conn)
             conn.execute(
                 """
                 INSERT INTO tickets(
-                    id, title, details, repo, priority, state, checks_json,
-                    parent_id, depth, dedupe_key, created_at, updated_at,
-                    attempts, cancel_requested, question_json, answer_json,
-                    error, result_json
-                ) VALUES (?, ?, ?, ?, ?, 'queued', ?, NULL, 0, NULL, ?, ?, 0, 0,
-                          NULL, NULL, NULL, NULL)
+                    id, title, details, repo, project_id, priority, state,
+                    start, kind, template, fields_json, assumptions_json,
+                    checks_json, parent_id, depth, dedupe_key, client_key,
+                    created_at, updated_at, attempts, cancel_requested,
+                    question_json, answer_json, error, result_json,
+                    generation, crashes, waits, not_before, retry_requested,
+                    pipeline_hash, stage
+                ) VALUES (?, ?, ?, ?, ?, ?, 'queued', ?, ?, ?, ?, ?, ?, NULL,
+                          0, NULL, ?, ?, ?, 0, 0, NULL, NULL, NULL, NULL,
+                          0, 0, 0, NULL, 0, NULL, NULL)
                 """,
                 (
-                    ticket_id, title, details, repo, priority,
-                    _dumps(checks_list), now, now,
+                    ticket_id, title, details, repo, project_id, priority, start,
+                    kind, template, _dumps(fields_dict), _dumps(assumptions_list),
+                    _dumps(checks_list), client_key, now, now,
                 ),
             )
-            self._append_event(conn, ticket_id, "created", {"priority": priority})
+            self._append_event(
+                conn, ticket_id, "created",
+                {"priority": priority}, project_id=project_id,
+            )
             created = self._get_on(conn, ticket_id)
         assert created is not None
         return created
@@ -484,8 +581,11 @@ class TicketQueue:
                 raise ValueError(
                     f"follow-up depth {depth} exceeds limit {self.followup_depth}",
                 )
+            # Change tickets share parent_id but are not follow-ups.
             count = conn.execute(
-                "SELECT COUNT(*) FROM tickets WHERE parent_id = ?", (parent,),
+                "SELECT COUNT(*) FROM tickets WHERE parent_id = ? "
+                "AND (dedupe_key IS NULL OR dedupe_key NOT LIKE 'change:%')",
+                (parent,),
             ).fetchone()[0]
             if count >= self.followups_per_ticket:
                 raise ValueError(
@@ -496,16 +596,17 @@ class TicketQueue:
             conn.execute(
                 """
                 INSERT INTO tickets(
-                    id, title, details, repo, priority, state, checks_json,
-                    parent_id, depth, dedupe_key, created_at, updated_at,
-                    attempts, cancel_requested, question_json, answer_json,
-                    error, result_json
-                ) VALUES (?, ?, ?, ?, 'low', 'queued', ?, ?, ?, ?, ?, ?, 0, 0,
+                    id, title, details, repo, project_id, priority, state,
+                    checks_json, parent_id, depth, dedupe_key, created_at,
+                    updated_at, attempts, cancel_requested, question_json,
+                    answer_json, error, result_json
+                ) VALUES (?, ?, ?, ?, ?, 'low', 'queued', ?, ?, ?, ?, ?, ?, 0, 0,
                           NULL, NULL, NULL, NULL)
                 """,
                 (
                     ticket_id, title, details, parent_row["repo"],
-                    parent_row["checks_json"], parent, depth, key, now, now,
+                    parent_row["project_id"], parent_row["checks_json"],
+                    parent, depth, key, now, now,
                 ),
             )
             self._append_event(
@@ -528,8 +629,118 @@ class TicketQueue:
         assert updated is not None
         return updated
 
-    def answer(self, ticket_id: str | Ticket, text: str) -> Ticket:
+    def start(self, ticket_id: str | Ticket) -> Ticket:
         ticket_id = _ticket_id(ticket_id)
+        with self._connect(immediate=True) as conn:
+            ticket = self._get_on(conn, ticket_id)
+            if ticket is None:
+                raise StateError(f"ticket not found: {ticket_id}")
+            if ticket.state != "queued":
+                raise StateError(
+                    f"ticket {ticket_id}: start requires state 'queued', got "
+                    f"{ticket.state}",
+                )
+            self._transition(ticket_id, ("queued",), "queued", conn=conn, start="now")
+            updated = self._get_on(conn, ticket_id)
+        assert updated is not None
+        return updated
+
+    def hold(self, ticket_id: str | Ticket) -> Ticket:
+        return self.interrupt(ticket_id)
+
+    def interrupt(self, ticket_id: str | Ticket) -> Ticket:
+        ticket_id = _ticket_id(ticket_id)
+        with self._connect(immediate=True) as conn:
+            ticket = self._get_on(conn, ticket_id)
+            if ticket is None:
+                raise StateError(f"ticket not found: {ticket_id}")
+            if ticket.state not in ("queued", "running"):
+                raise StateError(
+                    f"ticket {ticket_id}: interrupt requires state 'queued' or "
+                    f"'running', got {ticket.state}",
+                )
+            self._transition(
+                ticket_id, (ticket.state,), ticket.state, conn=conn, start="hold",
+            )
+            updated = self._get_on(conn, ticket_id)
+        assert updated is not None
+        return updated
+
+    def set_stage(self, ticket_id: str | Ticket, stage: str | None) -> Ticket:
+        ticket_id = _ticket_id(ticket_id)
+        with self._connect(immediate=True) as conn:
+            if self._get_on(conn, ticket_id) is None:
+                raise StateError(f"ticket not found: {ticket_id}")
+            conn.execute(
+                "UPDATE tickets SET stage = ?, updated_at = ? WHERE id = ?",
+                (stage, _now(), ticket_id),
+            )
+            updated = self._get_on(conn, ticket_id)
+        assert updated is not None
+        return updated
+
+    def set_pipeline_hash(
+        self, ticket_id: str | Ticket, pipeline_hash: str | None,
+    ) -> Ticket:
+        ticket_id = _ticket_id(ticket_id)
+        with self._connect(immediate=True) as conn:
+            if self._get_on(conn, ticket_id) is None:
+                raise StateError(f"ticket not found: {ticket_id}")
+            conn.execute(
+                "UPDATE tickets SET pipeline_hash = ?, updated_at = ? WHERE id = ?",
+                (pipeline_hash, _now(), ticket_id),
+            )
+            updated = self._get_on(conn, ticket_id)
+        assert updated is not None
+        return updated
+
+    def update(
+        self,
+        ticket_id: str | Ticket,
+        *,
+        title: str | None = None,
+        details: str | None = None,
+        fields: dict[str, Any] | None = None,
+        assumptions: Sequence[str] | None = None,
+    ) -> Ticket:
+        ticket_id = _ticket_id(ticket_id)
+        with self._connect(immediate=True) as conn:
+            ticket = self._get_on(conn, ticket_id)
+            if ticket is None:
+                raise StateError(f"ticket not found: {ticket_id}")
+            if ticket.state != "queued" or ticket.attempts != 0:
+                raise StateError(
+                    f"ticket {ticket_id}: update requires queued with attempts 0, "
+                    f"got state {ticket.state} and {ticket.attempts} attempts",
+                )
+            changes: dict[str, Any] = {}
+            if title is not None:
+                changes["title"] = title
+            if details is not None:
+                changes["details"] = details
+            if fields is not None:
+                changes["fields"] = dict(fields)
+            if assumptions is not None:
+                changes["assumptions"] = list(assumptions)
+            if changes:
+                self._transition(
+                    ticket_id, ("queued",), "queued", conn=conn, **changes,
+                )
+            updated = self._get_on(conn, ticket_id)
+        assert updated is not None
+        return updated
+
+    def answer(
+        self,
+        ticket_id: str | Ticket,
+        text: str,
+        *,
+        interrupt_id: str | None = None,
+        decision: str | None = None,
+    ) -> Ticket:
+        ticket_id = _ticket_id(ticket_id)
+        if decision is not None and decision not in ("approve", "reject"):
+            raise ValueError(f"unknown decision: {decision}")
         with self._connect(immediate=True) as conn:
             ticket = self._get_on(conn, ticket_id)
             if ticket is None:
@@ -540,15 +751,24 @@ class TicketQueue:
                     f"{ticket.state}",
                 )
             question = ticket.question if isinstance(ticket.question, dict) else {}
-            answer = {"interrupt_id": question.get("interrupt_id"), "text": text}
+            current = question.get("interrupt_id")
+            if interrupt_id is not None and interrupt_id != current:
+                raise ConflictError(
+                    f"ticket {ticket_id}: another question is pending "
+                    f"(waiting on interrupt {current!r})",
+                )
+            answer: dict[str, Any] = {"interrupt_id": current, "text": text}
+            if decision is not None:
+                answer["decision"] = decision
             self._transition(
                 ticket_id, ("needs_you",), "queued", conn=conn,
                 answer=answer, error=None, cancel_requested=False,
                 crashes=0, waits=0, not_before=None,
             )
-            self._append_event(
-                conn, ticket_id, "answered", {"interrupt_id": answer["interrupt_id"]},
-            )
+            event_data: dict[str, Any] = {"interrupt_id": current}
+            if decision is not None:
+                event_data["decision"] = decision
+            self._append_event(conn, ticket_id, "answered", event_data)
             updated = self._get_on(conn, ticket_id)
         assert updated is not None
         return updated
@@ -558,6 +778,7 @@ class TicketQueue:
             _ticket_id(ticket_id), ("failed", "cancelled"), "queued", "retried",
             error=None, cancel_requested=False, result=None,
             crashes=0, waits=0, not_before=None, retry_requested=True,
+            start="now",
         )
 
     def cancel(self, ticket_id: str | Ticket) -> Ticket:
@@ -569,7 +790,7 @@ class TicketQueue:
             if ticket.state in ("queued", "needs_you", "failed"):
                 self._transition(
                     ticket_id, (ticket.state,), "cancelled", conn=conn,
-                    cancel_requested=False,
+                    cancel_requested=False, start="auto",
                 )
                 self._append_event(conn, ticket_id, "cancelled")
             elif ticket.state == "running":
@@ -639,51 +860,555 @@ class TicketQueue:
         with self._connect() as conn:
             return self._get_on(conn, _ticket_id(ticket_id))
 
-    def list(self, state: str | None = None) -> list[Ticket]:
-        if state is not None and state not in STATES:
-            raise ValueError(f"unknown state: {state}")
-        sql = """
-            SELECT * FROM tickets
-            {where}
-            ORDER BY CASE priority
-                         WHEN 'high' THEN 0
-                         WHEN 'normal' THEN 1
-                         WHEN 'low' THEN 2
-                         ELSE 3
-                     END,
-                     created_at ASC, rowid ASC
-        """
+    def list(
+        self,
+        state: str | None = None,
+        *,
+        project_id: str | None = None,
+        states: Iterable[str] | None = None,
+        limit: int | None = None,
+        before: str | None = None,
+    ) -> list[Ticket]:
+        if state is not None and states is not None:
+            raise ValueError("give state or states, not both")
+        if state is not None:
+            states = (state,)
+        if states is not None:
+            if isinstance(states, str):
+                states = (states,)
+            states = tuple(states)
+            for item in states:
+                if item not in STATES:
+                    raise ValueError(f"unknown state: {item}")
+            if not states:
+                return []
+        if limit is not None and limit < 0:
+            raise ValueError("limit must be non-negative")
+        if limit == 0:
+            return []
+        where: list[str] = []
+        params: list[Any] = []
         with self._connect() as conn:
-            if state is None:
-                rows = conn.execute(sql.format(where="")).fetchall()
-            else:
-                rows = conn.execute(
-                    sql.format(where="WHERE state = ?"), (state,),
-                ).fetchall()
+            if before is not None:
+                anchor = conn.execute(
+                    f"SELECT {_RANK_SQL} AS rank, created_at, rowid AS rid "
+                    "FROM tickets WHERE id = ?",
+                    (before,),
+                ).fetchone()
+                if anchor is None:
+                    return []
+                where.append(
+                    f"({_RANK_SQL} < ? OR ({_RANK_SQL} = ? AND "
+                    "(created_at < ? OR (created_at = ? AND rowid < ?))))"
+                )
+                params.extend([
+                    anchor["rank"], anchor["rank"], anchor["created_at"],
+                    anchor["created_at"], anchor["rid"],
+                ])
+            if project_id is not None:
+                where.append("project_id = ?")
+                params.append(project_id)
+            if states is not None:
+                placeholders = ", ".join("?" for _ in states)
+                where.append(f"state IN ({placeholders})")
+                params.extend(states)
+            clause = f"WHERE {' AND '.join(where)}" if where else ""
+            sql = f"SELECT * FROM tickets {clause} {_ORDER_BY}"
+            if limit is not None:
+                sql += " LIMIT ?"
+                params.append(limit)
+            rows = conn.execute(sql, params).fetchall()
             return [self._row_to_ticket(row) for row in rows]
 
-    def events(self, ticket_id: str | Ticket) -> list[Event]:
+    def counts(self, project_id: str | None = None) -> Any:
+        """Counts of queued, running, needs_you and failed tickets.
+
+        With a project_id returns that project's counts; without one returns a
+        mapping project_id -> counts.
+        """
+        wanted = ("queued", "running", "needs_you", "failed")
+        empty = {state: 0 for state in wanted}
+        with self._connect() as conn:
+            if project_id is not None:
+                result = dict(empty)
+                rows = conn.execute(
+                    "SELECT state, COUNT(*) AS n FROM tickets "
+                    "WHERE project_id = ? GROUP BY state",
+                    (project_id,),
+                ).fetchall()
+                for row in rows:
+                    if row["state"] in result:
+                        result[row["state"]] = row["n"]
+                return result
+            per_project: dict[str, dict[str, int]] = {}
+            rows = conn.execute(
+                "SELECT project_id, state, COUNT(*) AS n FROM tickets "
+                "WHERE project_id IS NOT NULL GROUP BY project_id, state",
+            ).fetchall()
+            for row in rows:
+                counts = per_project.setdefault(row["project_id"], dict(empty))
+                if row["state"] in counts:
+                    counts[row["state"]] = row["n"]
+            return per_project
+
+    def next_for(self, project_id: str, mode: str, now: str) -> str | None:
+        if mode not in ("auto", "manual"):
+            raise ValueError(f"unknown project mode: {mode}")
+        with self._connect() as conn:
+            row = conn.execute(
+                """
+                SELECT id FROM tickets
+                WHERE project_id = ?
+                  AND (state = 'running'
+                       OR (state = 'queued'
+                           AND (not_before IS NULL OR not_before <= ?)
+                           AND (start = 'now'
+                                OR (start = 'auto' AND ? = 'auto'))))
+                ORDER BY state = 'running' DESC,
+                         CASE priority
+                             WHEN 'high' THEN 0
+                             WHEN 'normal' THEN 1
+                             ELSE 2
+                         END,
+                         created_at, rowid
+                LIMIT 1
+                """,
+                (project_id, now, mode),
+            ).fetchone()
+            return None if row is None else row["id"]
+
+    def changes(self, ticket_id: str | Ticket) -> list[Change]:
         ticket_id = _ticket_id(ticket_id)
         with self._connect() as conn:
             rows = conn.execute(
-                "SELECT ticket_id, at, kind, data FROM events "
-                "WHERE ticket_id = ? ORDER BY rowid ASC",
+                "SELECT * FROM changes WHERE ticket_id = ? ORDER BY id ASC",
                 (ticket_id,),
             ).fetchall()
-            return [
-                Event(
-                    ticket_id=row["ticket_id"],
-                    at=row["at"],
-                    kind=row["kind"],
-                    data=json.loads(row["data"]),
-                )
-                for row in rows
-            ]
+            return [self._row_to_change(row) for row in rows]
 
-    def add_event(self, ticket_id: str | Ticket, kind: str, data: Any | None = None) -> None:
+    def pending_changes(self, ticket_id: str | Ticket) -> list[Change]:
+        ticket_id = _ticket_id(ticket_id)
+        with self._connect() as conn:
+            rows = conn.execute(
+                "SELECT * FROM changes WHERE ticket_id = ? AND state = 'pending' "
+                "ORDER BY id ASC",
+                (ticket_id,),
+            ).fetchall()
+            return [self._row_to_change(row) for row in rows]
+
+    def add_change(
+        self, ticket_id: str | Ticket, text: str, *, now: bool = False,
+    ) -> Change:
         ticket_id = _ticket_id(ticket_id)
         with self._connect(immediate=True) as conn:
-            self._append_event(conn, ticket_id, kind, data)
+            ticket = self._get_on(conn, ticket_id)
+            if ticket is None:
+                raise StateError(f"ticket not found: {ticket_id}")
+            created_at = _now()
+            cursor = conn.execute(
+                "INSERT INTO changes(ticket_id, text, state, created_at) "
+                "VALUES (?, ?, 'pending', ?)",
+                (ticket_id, text, created_at),
+            )
+            change_id = int(cursor.lastrowid)
+            if now and ticket.state in ("queued", "running", "needs_you"):
+                self._transition(
+                    ticket_id, (ticket.state,), ticket.state, conn=conn, start="now",
+                )
+            self._append_event(
+                conn, ticket_id, "change",
+                {"id": change_id, "state": "pending"},
+            )
+            row = conn.execute(
+                "SELECT * FROM changes WHERE id = ?", (change_id,),
+            ).fetchone()
+        return self._row_to_change(row)
+
+    def mark_applied(
+        self, ids: Iterable[int], effect: str,
+    ) -> list[Change]:
+        if effect not in CHANGE_EFFECTS:
+            raise ValueError(f"unknown change effect: {effect}")
+        wanted = list(ids)
+        if not wanted:
+            return []
+        placeholders = ", ".join("?" for _ in wanted)
+        with self._connect(immediate=True) as conn:
+            rows = conn.execute(
+                f"SELECT * FROM changes WHERE id IN ({placeholders}) "
+                "AND state = 'pending' ORDER BY id ASC",
+                wanted,
+            ).fetchall()
+            if not rows:
+                return []
+            applied_at = _now()
+            updated: list[Change] = []
+            for row in rows:
+                conn.execute(
+                    "UPDATE changes SET state = 'applied', effect = ?, "
+                    "applied_at = ? WHERE id = ? AND state = 'pending'",
+                    (effect, applied_at, row["id"]),
+                )
+                self._append_event(
+                    conn, row["ticket_id"], "change",
+                    {"id": row["id"], "state": "applied", "effect": effect},
+                )
+                fetched = conn.execute(
+                    "SELECT * FROM changes WHERE id = ?", (row["id"],),
+                ).fetchone()
+                updated.append(self._row_to_change(fetched))
+            return updated
+
+    def add_change_ticket(
+        self, ticket_id: str | Ticket, change_id: int, text: str,
+    ) -> str:
+        ticket_id = _ticket_id(ticket_id)
+        key = f"change:{change_id}"
+        with self._connect(immediate=True) as conn:
+            parent_row = conn.execute(
+                "SELECT * FROM tickets WHERE id = ?", (ticket_id,),
+            ).fetchone()
+            if parent_row is None:
+                raise ValueError(f"unknown parent ticket: {ticket_id}")
+            change_row = conn.execute(
+                "SELECT * FROM changes WHERE id = ?", (change_id,),
+            ).fetchone()
+            if change_row is None:
+                raise ValueError(f"unknown change: {change_id}")
+            if change_row["ticket_id"] != ticket_id:
+                raise ValueError(
+                    f"change {change_id} does not belong to ticket {ticket_id}",
+                )
+            existing = conn.execute(
+                "SELECT id FROM tickets WHERE parent_id = ? AND dedupe_key = ?",
+                (ticket_id, key),
+            ).fetchone()
+            if existing is not None:
+                new_id = existing["id"]
+                if (
+                    change_row["state"] != "moved"
+                    or change_row["new_ticket_id"] != new_id
+                ):
+                    applied_at = change_row["applied_at"] or _now()
+                    conn.execute(
+                        "UPDATE changes SET state = 'moved', effect = 'new_ticket', "
+                        "new_ticket_id = ?, applied_at = ? WHERE id = ?",
+                        (new_id, applied_at, change_id),
+                    )
+                    self._append_event(
+                        conn, ticket_id, "change",
+                        {
+                            "id": change_id, "state": "moved",
+                            "effect": "new_ticket", "new_ticket_id": new_id,
+                        },
+                    )
+                return new_id
+            new_id = self._new_id(conn)
+            now = _now()
+            start = "now" if parent_row["start"] == "now" else "auto"
+            title = " ".join(text.split())[:100] or "Change"
+            # A wish about a merge or an answer is still new work.
+            kind = "work" if parent_row["kind"] == "merge" else parent_row["kind"]
+            conn.execute(
+                """
+                INSERT INTO tickets(
+                    id, title, details, repo, project_id, priority, state,
+                    start, kind, template, fields_json, assumptions_json,
+                    checks_json, parent_id, depth, dedupe_key, client_key,
+                    created_at, updated_at, attempts, cancel_requested,
+                    question_json, answer_json, error, result_json,
+                    generation, crashes, waits, not_before, retry_requested,
+                    pipeline_hash, stage
+                ) VALUES (?, ?, ?, ?, ?, ?, 'queued', ?, ?, ?, '{}', '[]', ?, ?,
+                          ?, ?, NULL, ?, ?, 0, 0, NULL, NULL, NULL, NULL,
+                          0, 0, 0, NULL, 0, NULL, NULL)
+                """,
+                (
+                    new_id, title, text, parent_row["repo"],
+                    parent_row["project_id"], parent_row["priority"], start,
+                    kind, "free" if kind == "work" else parent_row["template"],
+                    parent_row["checks_json"], ticket_id,
+                    parent_row["depth"] + 1, key, now, now,
+                ),
+            )
+            self._append_event(
+                conn, new_id, "created",
+                {"parent_id": ticket_id, "key": key, "change_id": change_id,
+                 "priority": parent_row["priority"]},
+            )
+            applied_at = change_row["applied_at"] or now
+            conn.execute(
+                "UPDATE changes SET state = 'moved', effect = 'new_ticket', "
+                "new_ticket_id = ?, applied_at = ? WHERE id = ?",
+                (new_id, applied_at, change_id),
+            )
+            self._append_event(
+                conn, ticket_id, "change",
+                {
+                    "id": change_id, "state": "moved",
+                    "effect": "new_ticket", "new_ticket_id": new_id,
+                },
+            )
+            return new_id
+
+    def project_state(self, project_id: str) -> ProjectState:
+        with self._connect() as conn:
+            row = conn.execute(
+                "SELECT * FROM project_state WHERE project_id = ?", (project_id,),
+            ).fetchone()
+            if row is None:
+                return ProjectState(project_id=project_id, paused=False)
+            return ProjectState(
+                project_id=project_id,
+                paused=bool(row["paused"]),
+                pause_reason=row["pause_reason"],
+            )
+
+    def pause(self, project_id: str, reason: str | None = None) -> ProjectState:
+        with self._connect(immediate=True) as conn:
+            conn.execute(
+                "INSERT INTO project_state(project_id, paused, pause_reason) "
+                "VALUES (?, 1, ?) ON CONFLICT(project_id) DO UPDATE SET "
+                "paused = 1, pause_reason = excluded.pause_reason",
+                (project_id, reason),
+            )
+            self._append_event(
+                conn, None, "project",
+                {"id": project_id, "action": "pause"}, project_id=project_id,
+            )
+        return ProjectState(project_id=project_id, paused=True, pause_reason=reason)
+
+    def resume(self, project_id: str) -> ProjectState:
+        with self._connect(immediate=True) as conn:
+            conn.execute(
+                "INSERT INTO project_state(project_id, paused, pause_reason) "
+                "VALUES (?, 0, NULL) ON CONFLICT(project_id) DO UPDATE SET "
+                "paused = 0, pause_reason = NULL",
+                (project_id,),
+            )
+            self._append_event(
+                conn, None, "project",
+                {"id": project_id, "action": "resume"}, project_id=project_id,
+            )
+        return ProjectState(project_id=project_id, paused=False)
+
+    def adopt(self, repo: str | Path, project_id: str) -> list[str]:
+        repo = str(repo)
+        with self._connect(immediate=True) as conn:
+            rows = conn.execute(
+                "SELECT id FROM tickets WHERE repo = ? AND project_id IS NULL "
+                "ORDER BY rowid ASC",
+                (repo,),
+            ).fetchall()
+            ids = [row["id"] for row in rows]
+            if ids:
+                conn.execute(
+                    "UPDATE tickets SET project_id = ?, updated_at = ? "
+                    "WHERE repo = ? AND project_id IS NULL",
+                    (project_id, _now(), repo),
+                )
+        return ids
+
+    def merges(self, project_id: str | None = None) -> list[Merge]:
+        with self._connect() as conn:
+            if project_id is None:
+                rows = conn.execute(
+                    "SELECT * FROM merges ORDER BY updated_at DESC, rowid DESC",
+                ).fetchall()
+            else:
+                rows = conn.execute(
+                    "SELECT * FROM merges WHERE project_id = ? "
+                    "ORDER BY updated_at DESC, rowid DESC",
+                    (project_id,),
+                ).fetchall()
+            return [self._row_to_merge(row) for row in rows]
+
+    def get_merge(self, ticket_id: str | Ticket) -> Merge | None:
+        ticket_id = _ticket_id(ticket_id)
+        with self._connect() as conn:
+            row = conn.execute(
+                "SELECT * FROM merges WHERE ticket_id = ?", (ticket_id,),
+            ).fetchone()
+            return None if row is None else self._row_to_merge(row)
+
+    def add_merge(
+        self,
+        ticket_id: str | Ticket,
+        project_id: str,
+        target_branch: str,
+        target_sha: str,
+        integration_sha: str,
+        *,
+        merge_sha: str | None = None,
+        state: str = "preparing",
+    ) -> Merge:
+        ticket_id = _ticket_id(ticket_id)
+        if state not in MERGE_STATES:
+            raise ValueError(f"unknown merge state: {state}")
+        updated_at = _now()
+        with self._connect(immediate=True) as conn:
+            conn.execute(
+                "INSERT INTO merges(ticket_id, project_id, target_branch, "
+                "target_sha, integration_sha, merge_sha, state, updated_at) "
+                "VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+                (
+                    ticket_id, project_id, target_branch, target_sha,
+                    integration_sha, merge_sha, state, updated_at,
+                ),
+            )
+            row = conn.execute(
+                "SELECT * FROM merges WHERE ticket_id = ?", (ticket_id,),
+            ).fetchone()
+        return self._row_to_merge(row)
+
+    _MERGE_FIELDS = {
+        "project_id", "target_branch", "target_sha", "integration_sha",
+        "merge_sha", "state",
+    }
+
+    def update_merge(self, ticket_id: str | Ticket, **fields: Any) -> Merge:
+        ticket_id = _ticket_id(ticket_id)
+        for key in fields:
+            if key not in self._MERGE_FIELDS:
+                raise ValueError(f"unknown merge field: {key}")
+        if "state" in fields and fields["state"] not in MERGE_STATES:
+            raise ValueError(f"unknown merge state: {fields['state']}")
+        assignments = ["updated_at = ?"]
+        values: list[Any] = [_now()]
+        for key, value in fields.items():
+            assignments.append(f"{key} = ?")
+            values.append(value)
+        values.append(ticket_id)
+        with self._connect(immediate=True) as conn:
+            if conn.execute(
+                "SELECT 1 FROM merges WHERE ticket_id = ?", (ticket_id,),
+            ).fetchone() is None:
+                raise StateError(f"merge not found: {ticket_id}")
+            conn.execute(
+                f"UPDATE merges SET {', '.join(assignments)} WHERE ticket_id = ?",
+                values,
+            )
+            row = conn.execute(
+                "SELECT * FROM merges WHERE ticket_id = ?", (ticket_id,),
+            ).fetchone()
+        return self._row_to_merge(row)
+
+    def _select_events(
+        self,
+        *,
+        after: int,
+        limit: int | None,
+        ticket_id: str | None,
+        project_id: str | None,
+        run_id: int | None,
+        kinds: Iterable[str] | None,
+        before: int | None,
+        latest: bool,
+    ) -> list[Event]:
+        if limit is not None and limit <= 0:
+            return []
+        where: list[str] = ["seq > ?"]
+        params: list[Any] = [after]
+        if before is not None:
+            where.append("seq < ?")
+            params.append(before)
+        if ticket_id is not None:
+            where.append("ticket_id = ?")
+            params.append(ticket_id)
+        if project_id is not None:
+            where.append("project_id = ?")
+            params.append(project_id)
+        if run_id is not None:
+            where.append("run_id = ?")
+            params.append(run_id)
+        if kinds is not None:
+            if isinstance(kinds, str):
+                kinds = (kinds,)
+            kinds = tuple(kinds)
+            if not kinds:
+                return []
+            placeholders = ", ".join("?" for _ in kinds)
+            where.append(f"kind IN ({placeholders})")
+            params.extend(kinds)
+        order = "DESC" if latest else "ASC"
+        sql = (
+            "SELECT * FROM events "
+            f"WHERE {' AND '.join(where)} ORDER BY seq {order}"
+        )
+        if limit is not None:
+            sql += " LIMIT ?"
+            params.append(limit)
+        with self._connect() as conn:
+            rows = conn.execute(sql, params).fetchall()
+        events = [self._row_to_event(row) for row in rows]
+        if latest:
+            events.reverse()
+        return events
+
+    def read_events(
+        self,
+        after: int = 0,
+        limit: int = 200,
+        ticket_id: str | Ticket | None = None,
+        project_id: str | None = None,
+        run_id: int | None = None,
+        kinds: Iterable[str] | None = None,
+        before: int | None = None,
+        latest: bool = False,
+    ) -> list[Event]:
+        tid = _ticket_id(ticket_id) if ticket_id is not None else None
+        return self._select_events(
+            after=after,
+            limit=limit,
+            ticket_id=tid,
+            project_id=project_id,
+            run_id=run_id,
+            kinds=kinds,
+            before=before,
+            latest=latest,
+        )
+
+    def last_seq(self) -> int:
+        with self._connect() as conn:
+            row = conn.execute(
+                "SELECT COALESCE(MAX(seq), 0) AS max_seq FROM events",
+            ).fetchone()
+            max_seq = int(row["max_seq"])
+            seq_row = conn.execute(
+                "SELECT seq FROM sqlite_sequence WHERE name = 'events'",
+            ).fetchone()
+            return max(max_seq, int(seq_row["seq"]) if seq_row is not None else 0)
+
+    def events(self, ticket_id: str | Ticket) -> list[Event]:
+        ticket_id = _ticket_id(ticket_id)
+        return self._select_events(
+            after=0,
+            limit=None,
+            ticket_id=ticket_id,
+            project_id=None,
+            run_id=None,
+            kinds=None,
+            before=None,
+            latest=False,
+        )
+
+    def event(
+        self,
+        kind: str,
+        data: Any | None = None,
+        *,
+        ticket_id: str | Ticket | None = None,
+        project_id: str | None = None,
+        run_id: int | None = None,
+    ) -> int:
+        tid = _ticket_id(ticket_id) if ticket_id is not None else None
+        with self._connect(immediate=True) as conn:
+            return self._append_event(
+                conn, tid, kind, data, project_id=project_id, run_id=run_id,
+            )
+
+    def add_event(self, ticket_id: str | Ticket, kind: str, data: Any | None = None) -> None:
+        self.event(kind, data, ticket_id=ticket_id)
 
 
 class Claim:
@@ -725,7 +1450,7 @@ class Claim:
     def done(self, result: Any) -> None:
         self._finish(
             "done", "done", {"result": result}, result=result, error=None,
-            crashes=0, waits=0, retry_requested=False,
+            crashes=0, waits=0, retry_requested=False, start="auto",
         )
 
     def needs_you(self, question: dict[str, Any], result: Any = None) -> None:
@@ -738,7 +1463,7 @@ class Claim:
     def failed(self, error: str, result: Any = None) -> None:
         self._finish(
             "failed", "failed", {"error": error}, error=str(error), result=result,
-            crashes=0, waits=0, retry_requested=False,
+            crashes=0, waits=0, retry_requested=False, start="auto",
         )
 
     def release(self, reason: str = "", delay_s: float = 0, waited: bool = False) -> None:
@@ -758,7 +1483,7 @@ class Claim:
     def cancelled(self) -> None:
         self._finish(
             "cancelled", "cancelled", {}, error=None, result=None,
-            crashes=0, waits=0, retry_requested=False,
+            crashes=0, waits=0, retry_requested=False, start="auto",
         )
 
     def new_generation(self) -> int:
@@ -792,7 +1517,7 @@ class Claim:
                     self._finish(
                         "failed", "failed", {"error": "worker error"},
                         error="worker error", result=None, crashes=0, waits=0,
-                        retry_requested=False,
+                        retry_requested=False, start="auto",
                     )
                 except StateError:
                     pass

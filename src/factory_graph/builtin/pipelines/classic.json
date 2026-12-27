@@ -1,0 +1,39 @@
+{
+  "schema": 1,
+  "id": "classic",
+  "name": "Clásica",
+  "kind": "work",
+  "fixer": "build",
+  "limits": {"build_rounds": 3, "conflict_rounds": 2},
+  "layout": {},
+  "nodes": [
+    {"id": "plan", "type": "agent", "agent": "lead", "optional": false},
+    {"id": "product", "type": "agent", "agent": "product", "optional": true},
+    {"id": "architect", "type": "agent", "agent": "architect", "optional": true},
+    {"id": "design", "type": "agent", "agent": "design", "optional": true},
+    {"id": "build", "type": "agent", "agent": "build", "optional": false},
+    {"id": "checks", "type": "checks"},
+    {"id": "qa", "type": "agent", "agent": "qa", "optional": true},
+    {"id": "security", "type": "agent", "agent": "security", "optional": true},
+    {"id": "release", "type": "agent", "agent": "release", "optional": true},
+    {"id": "review", "type": "agent", "agent": "review", "optional": false},
+    {"id": "integrate", "type": "integrate"}
+  ],
+  "edges": [
+    {"from": "plan", "on": "ok", "to": "product"},
+    {"from": "product", "on": "ok", "to": "architect"},
+    {"from": "architect", "on": "ok", "to": "design"},
+    {"from": "design", "on": "ok", "to": "build"},
+    {"from": "build", "on": "ok", "to": "checks"},
+    {"from": "checks", "on": "pass", "to": "qa"},
+    {"from": "checks", "on": "fail", "to": "build"},
+    {"from": "qa", "on": "accept", "to": "security"},
+    {"from": "qa", "on": "reject", "to": "build"},
+    {"from": "security", "on": "accept", "to": "release"},
+    {"from": "security", "on": "reject", "to": "build"},
+    {"from": "release", "on": "ok", "to": "review"},
+    {"from": "review", "on": "accept", "to": "integrate"},
+    {"from": "review", "on": "reject", "to": "build"},
+    {"from": "integrate", "on": "conflict", "to": "build"}
+  ]
+}
