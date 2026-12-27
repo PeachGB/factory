@@ -301,12 +301,15 @@ export interface ImportApprovalChange {
 }
 
 export interface ImportConditionChange {
-  action: "added" | "removed" | "changed" | "bypassed";
+  action: "added" | "removed" | "changed" | "bypassed" | "rewired";
+  exit?: "yes" | "no" | null;
   from?: string | ConditionTest | null;
+  from_target?: string | null;
   kind: "condition" | "question";
   node: string;
   pipeline: string;
   to?: string | ConditionTest | null;
+  to_target?: string | null;
 }
 
 export interface ImportControlLoss {
@@ -364,7 +367,9 @@ export interface ImportPreview {
   prompt_changes: ImportPromptChange[];
   prompts: PromptText[];
   providers: ImportProvider[];
+  route_changes: string[];
   skills: SkillText[];
+  unreadable_pipelines: string[];
 }
 
 export interface ImportPreviewParams {
@@ -388,7 +393,9 @@ export interface ImportPreviewResult {
   prompt_changes: ImportPromptChange[];
   prompts: PromptText[];
   providers: ImportProvider[];
+  route_changes: string[];
   skills: SkillText[];
+  unreadable_pipelines: string[];
 }
 
 export interface ImportPromptChange {

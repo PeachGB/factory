@@ -1022,9 +1022,12 @@ class ImportConditionChange(_Strict):
     pipeline: Id
     node: Id
     kind: Literal["condition", "question"]
-    action: Literal["added", "removed", "changed", "bypassed"]
+    action: Literal["added", "removed", "changed", "bypassed", "rewired"]
     from_: str | ConditionTest | None = Field(default=None, alias="from")
     to: str | ConditionTest | None = None
+    exit: Literal["yes", "no"] | None = None
+    from_target: Id | None = None
+    to_target: Id | None = None
 
 
 class ImportOptionalChange(_Strict):
@@ -1083,6 +1086,8 @@ class ImportPreview(_Strict):
     optionals: list[ImportOptionalChange]
     lost_controls: list[ImportControlLoss]
     condition_changes: list[ImportConditionChange]
+    route_changes: list[Id]
+    unreadable_pipelines: list[Id]
     prompt_changes: list[ImportPromptChange]
     models: list[ImportModel]
     escalations: list[ImportEscalationChange]
