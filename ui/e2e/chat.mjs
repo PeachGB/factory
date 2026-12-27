@@ -37,15 +37,16 @@ try {
   const db = new DatabaseSync(join(stateDir, "queue.db"));
   db.exec("PRAGMA busy_timeout = 10000");
   const insertMessage = db.prepare(
-    "INSERT INTO messages(thread_id, author, text, created_at) VALUES (?, ?, ?, '2026-12-27T00:00:00Z')",
+    "INSERT INTO messages(thread_id, author, text, created_at) VALUES (?, ?, ?, ?)",
   );
   const insertProposal = db.prepare(
     "INSERT INTO proposals(message_id, kind, params_json) VALUES (?, 'ticket.create', ?)",
   );
   const ids = [];
+  const now = new Date().toISOString().slice(0, 19) + "Z";
   for (let i = 1; i <= 240; i++) {
     const author = i % 2 ? "user" : "factory";
-    ids.push(Number(insertMessage.run(threadId, author, `seed ${i}`).lastInsertRowid));
+    ids.push(Number(insertMessage.run(threadId, author, `seed ${i}`, now).lastInsertRowid));
   }
   const proposal = (title) => JSON.stringify({
     template: "free", title, fields: { description: `hacer ${title}` },
@@ -56,6 +57,7 @@ try {
   db.close();
 
   await page.goto(`${base}#/p/${projectId}`);
+  await page.reload();
   await page.locator(".chat-lines .message").first().waitFor();
   for (let i = 0; i < 20; i++) {
     if (await page.locator('section.proposal input[value="viejo dismiss"]').count()) break;
