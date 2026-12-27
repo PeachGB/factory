@@ -1,0 +1,9 @@
+[Desktop Entry]
+Type=Application
+Name=Factory
+Comment=Organizá tickets, agentes y tablero en una fábrica de software local
+Exec=/usr/bin/factory-graph-app
+Icon=factory-graph
+Terminal=false
+Categories=Development;
+StartupNotify=true

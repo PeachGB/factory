@@ -1,5 +1,6 @@
 import { useState } from "react";
-import { call, transport, useAction, useBridge, useQuery } from "../api/client";
+import { call, useAction, useBridge, useQuery } from "../api/client";
+import { useServiceStart } from "../api/serviceStart";
 import type { ProviderInfo, SettingsResult } from "../api/types.gen";
 import { useToast } from "../app/crew";
 import { ago, plural } from "../text/es";
@@ -111,7 +112,7 @@ function LimitsForm({ s }: { s: SettingsResult }) {
 
 function Service() {
   const bridge = useBridge();
-  const start = useAction();
+  const start = useServiceStart();
   const status = useQuery("system.status", {}, (e) => ["claimed", "released", "done", "failed", "needs_you", "job"].includes(e.kind));
   const doctor = useQuery("system.doctor", {});
   const ok = (good: unknown, text: string, bad: string) => <li className="row"><Icon name={good ? "check" : "warn"} />{good ? text : bad}</li>;
@@ -123,9 +124,9 @@ function Service() {
         {ok((d.git as { ok?: boolean }).ok !== false, "Git sirve", "Git falta o es muy viejo")}
         {ok((d.sandbox as { ok?: boolean; available?: boolean }).ok ?? (d.sandbox as { available?: boolean }).available, "Los comandos corren aislados", "La caja de arena no anda, así que no se puede trabajar")}
         {ok(d.keyring.available, "Hay llavero del sistema", "No hay llavero del sistema: las keys van a un archivo privado")}
-        {ok(d.service.unit, "El servicio arranca con tu sesión", "El servicio no está instalado para arrancar solo")}
+        {ok(d.service.unit, "El servicio arranca con tu sesión", "El servicio no arranca con tu sesión: no está instalado o no está habilitado. Si está instalado, corré systemctl --user enable factory-graph.service; si está enmascarado, corré systemctl --user unmask factory-graph.service.")}
       </ul>}</Loaded>
-      {!bridge.connected && <div><Button busy={start.busy} onClick={() => void start.run(() => transport.startService())}>Arrancar el servicio</Button></div>}
+      {!bridge.connected && <div><Button busy={start.starting} disabled={start.starting} onClick={() => void start.start()}>{start.starting ? "Arrancando el servicio…" : "Arrancar el servicio"}</Button></div>}
       <ErrorNote error={start.error} />
     </section>
   );

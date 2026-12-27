@@ -524,6 +524,11 @@ def _cmd_service(args: argparse.Namespace) -> int:
         return 0
     getattr(unit, args.action)()
     _print_safe(f"service {args.action}ed")
+    if args.action == "uninstall" and unit.PACKAGED_UNIT_PATH.is_file():
+        _print_safe(
+            "the packaged unit remains installed but disabled; enable it with: "
+            "systemctl --user enable factory-graph.service"
+        )
     return 0
 
 

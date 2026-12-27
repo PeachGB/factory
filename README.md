@@ -19,6 +19,89 @@ uv run factory-graph doctor   # sandbox, git, which logins and keys are present
 uv run factory-graph dry-run "Add a health endpoint"   # the whole workflow; no keys, no model calls
 ```
 
+## Arch package
+
+`packaging/arch/PKGBUILD` builds the service venv from `uv.lock` (system Python 3.14) and the release
+Tauri app from committed `HEAD` only; uncommitted and untracked files are not packaged, and `makepkg`
+warns when the checkout is dirty. There is no remote source: the repository has no upstream URL or
+license yet, so `url` is unset and `license=('unknown')` until both are declared. Build output under
+`packaging/arch` (`src/`, `pkg/`, `*.pkg.tar*`) is ignored by git.
+
+If you previously ran `factory-graph service install` from a source checkout, remove that user unit before
+installing the package: `~/.config/systemd/user/factory-graph.service` shadows the packaged unit.
+
+```sh
+uv run factory-graph service uninstall
+```
+
+First install, from the checkout:
+
+```sh
+cd packaging/arch
+makepkg -C                               # needs uv, nodejs, pnpm, rust and pkgconf
+sudo pacman -U factory-graph-0.1.0-1-x86_64.pkg.tar.zst
+systemctl --user daemon-reload
+systemctl --user enable --now factory-graph.service
+```
+
+The package installs `factory-graph`, the desktop app and its entry and icon, and the user unit in
+`/usr/lib/systemd/user/factory-graph.service`. It does not enable or start the unit on install. It
+depends on Python 3.14, bubblewrap, git 2.44+ and the GTK/WebKit runtime; `libsecret` (keyring) and
+`libnotify` (notifications) are optional.
+
+If the service does not start (including after reaching its start limit), see why with
+`journalctl --user -u factory-graph.service`; before trying again, run
+`systemctl --user reset-failed factory-graph.service`. If the unit is masked, run
+`systemctl --user unmask factory-graph.service`.
+
+Files under `/usr/lib/factory-graph` belong to the package. A hand edit to a Python file there is ignored
+until that file is recompiled or the package is reinstalled.
+
+Upgrade: stop before replacing files, build, install, reload, then start:
+
+```sh
+systemctl --user stop factory-graph.service
+cd packaging/arch
+makepkg -Cf
+sudo pacman -U factory-graph-0.1.0-1-x86_64.pkg.tar.zst
+systemctl --user daemon-reload
+systemctl --user start factory-graph.service
+```
+
+Bump `pkgver` or `pkgrel` in `PKGBUILD` for a distinguishable upgrade package; `-f` overwrites the
+archive when the version stays the same.
+
+Removal:
+
+```sh
+systemctl --user disable --now factory-graph.service
+sudo pacman -R factory-graph
+systemctl --user daemon-reload
+```
+
+Removal leaves config in `~/.config/factory-graph` (including an `env` key file), state in
+`~/.local/state/factory-graph` (`queue.db`, checkpoints, backups, logs and worktrees), keyring entries
+under `application=factory-graph` (`secret-tool clear application factory-graph key <ENV_NAME>` per key),
+and `factory/*` branches in your project repositories. Delete those yourself for a clean removal.
+`factory-graph service install` is for source installs, not the packaged unit.
+
+Rollback: keep the previous package archive. Stop the service, install the old archive
+(`sudo pacman -U /path/to/old.pkg.tar.zst`), run `systemctl --user daemon-reload`, then
+`systemctl --user start factory-graph.service`. Between versions on schema 1 nothing is lost. Newer code
+may migrate `queue.db`; older code refuses a newer schema, so rolling back past a migration requires the
+backup made before it, with the service stopped:
+
+```sh
+install -m 600 ~/.local/state/factory-graph/backups/queue-v0-TIMESTAMP.db \
+  ~/.local/state/factory-graph/queue.db
+rm -f ~/.local/state/factory-graph/queue.db-wal ~/.local/state/factory-graph/queue.db-shm
+```
+
+Restoring the v0 backup drops everything written to `queue.db` since the migration: tickets, answers,
+runs, events, chat, jobs and merge records. `checkpoints.db` is not in that backup, so it may not match
+the restored tickets; commits and branches stay in the repositories. New installs have no backup: one is
+made only when migrating from v0.
+
 ## Models
 
 | Roles | First choice | Fallback |

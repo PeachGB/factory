@@ -42,7 +42,11 @@ def doctor(ctx: RequestContext, _params: s.SystemDoctorParams) -> Any:
         **report,
         "keyring": {"available": any(st.name == "keyring" and st.available() for st in core.keys.stores)},
         "notify": {"available": shutil.which("notify-send") is not None},
-        "service": {"unit": str(installed["path"]) if installed.get("installed") else None},
+        "service": {
+            "unit": str(installed["path"])
+            if installed.get("installed") and installed.get("enabled")
+            else None
+        },
     }
 
 

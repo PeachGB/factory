@@ -1,0 +1,161 @@
+# Maintainer: factory-graph contributors
+#
+# Local package built from the repository checkout that contains this PKGBUILD.
+# The repository declares no upstream URL and no license yet, so url= is
+# omitted and license= is marked unknown; set both before publishing.
+#
+# Run makepkg from this directory in a factory-graph checkout:
+#   cd packaging/arch && makepkg
+# Only committed HEAD is packaged (git archive); uncommitted and untracked files
+# are left out and cannot leak into the build. Build output under this directory
+# is ignored by git. Override the checkout root with FACTORY_GRAPH_SRC, which
+# must be the top level of a factory-graph checkout.
+
+pkgname=factory-graph
+pkgver=0.1.0
+pkgrel=1
+pkgdesc="Local software factory: ticket queue, agent harnesses and desktop app"
+arch=('x86_64')
+license=('unknown')
+depends=(
+  'python>=3.14'
+  'python<3.15'
+  'bubblewrap'
+  'git>=2.44'
+  'glibc'
+  'gcc-libs'
+  'cairo'
+  'dbus'
+  'gdk-pixbuf2'
+  'glib2'
+  'gtk3'
+  'libsoup3'
+  'webkit2gtk-4.1'
+)
+makedepends=(
+  'uv'
+  'nodejs'
+  'pnpm'
+  'rust'
+  'pkgconf'
+)
+optdepends=(
+  'libsecret: store API keys in the desktop keyring instead of the env file'
+  'libnotify: desktop notifications'
+)
+options=('!debug' '!lto')
+set -o pipefail
+# No remote source: prepare() archives committed HEAD from the repository root.
+source=()
+
+prepare() {
+  local repo="${FACTORY_GRAPH_SRC:-$startdir/../..}"
+  local top commit subject status pymeta
+
+  if ! git -C "$repo" rev-parse --is-inside-work-tree >/dev/null 2>&1; then
+    error "FACTORY_GRAPH_SRC must point at the top of a factory-graph git checkout: $repo"
+    return 1
+  fi
+  if ! top="$(git -C "$repo" rev-parse --show-toplevel 2>/dev/null)"; then
+    error "cannot find the checkout root for $repo"
+    return 1
+  fi
+  if [[ "$(realpath -e "$repo")" != "$(realpath -e "$top")" ]]; then
+    error "FACTORY_GRAPH_SRC must be the top of the checkout: $repo (expected $top)"
+    return 1
+  fi
+  if ! git -C "$repo" cat-file -e HEAD:ui/src-tauri/Cargo.toml 2>/dev/null; then
+    error "$repo is not a factory-graph checkout (missing ui/src-tauri/Cargo.toml in HEAD)"
+    return 1
+  fi
+  if ! pymeta="$(git -C "$repo" show HEAD:pyproject.toml 2>/dev/null)"; then
+    error "$repo is not a factory-graph checkout (missing pyproject.toml in HEAD)"
+    return 1
+  fi
+  if ! grep -q '^name = "factory-graph"$' <<<"$pymeta"; then
+    error "$repo is not a factory-graph checkout (pyproject.toml name is not factory-graph)"
+    return 1
+  fi
+
+  if ! commit="$(git -C "$repo" rev-parse HEAD 2>/dev/null)"; then
+    error "cannot read HEAD in $repo"
+    return 1
+  fi
+  if ! subject="$(git -C "$repo" log -1 --format=%s "$commit" 2>/dev/null)"; then
+    error "cannot read commit message for $commit"
+    return 1
+  fi
+  if ! status="$(git -C "$repo" status --porcelain 2>/dev/null)"; then
+    error "cannot inspect the working tree in $repo"
+    return 1
+  fi
+  msg2 "Packaging commit %s: %s" "$commit" "$subject"
+  if [[ -n "$status" ]]; then
+    warning "Checkout has uncommitted or untracked changes; only HEAD ($commit) is packaged"
+  fi
+
+  rm -rf "$srcdir/source"
+  mkdir -p "$srcdir/source"
+  if ! git -C "$repo" archive --format=tar "$commit" | tar -x -C "$srcdir/source"; then
+    error "git archive failed for $commit"
+    return 1
+  fi
+}
+
+build() {
+  cd "$srcdir/source"
+  export UV_PROJECT_ENVIRONMENT="$srcdir/source/.venv"
+  uv sync --frozen --no-dev --no-editable --no-managed-python --python /usr/bin/python3.14
+
+  cd "$srcdir/source/ui"
+  pnpm install --frozen-lockfile
+  pnpm build
+
+  cd "$srcdir/source/ui/src-tauri"
+  # custom-protocol embeds the built frontend instead of pointing at a dev tree.
+  # Remap paths so panic locations carry neither the build root nor the packager's home.
+  export RUSTFLAGS="--remap-path-prefix=$srcdir/source=/usr/src/factory-graph --remap-path-prefix=$HOME=/usr/share"
+  cargo build --release --locked --features tauri/custom-protocol
+}
+
+package() {
+  cd "$srcdir/source"
+
+  install -dm0755 "$pkgdir/usr/lib/factory-graph" "$pkgdir/usr/bin"
+  cp -a .venv "$pkgdir/usr/lib/factory-graph/venv"
+
+  # The venv is moved from the build path to its final location:
+  # - drop build bytecode and install metadata that point at the build directory;
+  # - make console scripts use the interpreter at the final path;
+  # - leave pyvenv.cfg (home = /usr/bin) and library paths relative to the venv.
+  local venv="$pkgdir/usr/lib/factory-graph/venv"
+  find "$venv" -type d -name __pycache__ -prune -exec rm -rf {} +
+  find "$venv" -type f \( -name '*.pyc' -o -name direct_url.json \) -delete
+  rm -f "$venv/.lock" "$venv/.gitignore" "$venv/CACHEDIR.TAG"
+  rm -f "$venv"/bin/activate* "$venv"/bin/deactivate* "$venv"/bin/pydoc.bat
+
+  local script first_line
+  for script in "$venv"/bin/*; do
+    [[ -f "$script" && ! -L "$script" ]] || continue
+    first_line="$(head -n 1 "$script")" || return 1
+    if [[ "$first_line" == '#!'*python* ]]; then
+      sed -i '1s|^#!.*|#!/usr/lib/factory-graph/venv/bin/python|' "$script" || return 1
+    fi
+  done
+  ln -s /usr/lib/factory-graph/venv/bin/factory-graph "$pkgdir/usr/bin/factory-graph"
+
+  # Compile against the final path so no build path is recorded in .pyc files.
+  # unchecked-hash survives pacman changing source mtimes and, unlike
+  # checked-hash, does not read and hash every source file at import time;
+  # /usr is read-only and package upgrades replace sources and bytecode together.
+  if ! /usr/bin/python3.14 -m compileall -q -f -s "$pkgdir" -p / \
+      --invalidation-mode unchecked-hash "$venv/lib"; then
+    error "compileall failed for $venv/lib"
+    return 1
+  fi
+
+  install -Dm0755 ui/src-tauri/target/release/factory-graph-app "$pkgdir/usr/bin/factory-graph-app"
+  install -Dm0644 "$srcdir/source/packaging/arch/factory-graph.service" "$pkgdir/usr/lib/systemd/user/factory-graph.service"
+  install -Dm0644 "$srcdir/source/packaging/arch/factory-graph.desktop" "$pkgdir/usr/share/applications/factory-graph.desktop"
+  install -Dm0644 ui/src-tauri/icons/icon.png "$pkgdir/usr/share/icons/hicolor/512x512/apps/factory-graph.png"
+}

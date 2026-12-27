@@ -1,0 +1,15 @@
+[Unit]
+Description=factory-graph service
+StartLimitIntervalSec=300
+StartLimitBurst=5
+[Service]
+Type=exec
+ExecStart=/usr/bin/factory-graph serve
+Restart=on-failure
+RestartSec=5
+KillMode=mixed
+TimeoutStopSec=30
+UMask=0077
+NoNewPrivileges=yes
+[Install]
+WantedBy=default.target

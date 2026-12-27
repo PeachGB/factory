@@ -20,6 +20,9 @@ describe("error copy", () => {
     expect(errorText(api("WRITE"))).toBe("No se pudo escribir el archivo.");
     expect(errorText(api("OPEN"))).toBe("No se pudo abrir con el programa del sistema.");
     expect(errorText(api("BAD_LINK"))).toBe("Ese link no es seguro: solo se abren links http y https.");
+    expect(errorText(api("SERVICE_START"))).toContain("journalctl --user -u factory-graph.service");
+    expect(errorText(api("SERVICE_START"))).toContain("systemctl --user reset-failed factory-graph.service");
+    expect(errorText(api("SERVICE_START", "El servicio está enmascarado."))).toBe("El servicio está enmascarado.");
   });
 
   it("translates worker, job and warning text", () => {
