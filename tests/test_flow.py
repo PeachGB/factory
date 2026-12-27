@@ -282,3 +282,27 @@ def test_research_answers_without_touching_the_repo(flow: Flow) -> None:
     flow.idle()
     assert done["result"]["reports"] and "sha" not in done["result"]
     assert git(flow.repo, "for-each-ref", "refs/heads") == branches
+
+
+def test_manual_run_is_excluded_by_the_service(flow: Flow) -> None:
+    project = flow.project(mode="manual")
+    ticket = flow.ticket(project, "Espera", start=False)
+    result = subprocess.run(
+        [
+            sys.executable, "-m", "factory_graph.cli", "--state-dir", str(flow.state),
+            "--harness", "demo", "run", "--once",
+        ],
+        env=flow.env, capture_output=True, text=True, timeout=120,
+    )
+    assert result.returncode != 0
+    assert flow("ticket.get", id=ticket)["ticket"]["state"] == "queued"
+
+
+def test_cancel_of_running_ticket_in_paused_project(flow: Flow) -> None:
+    project = flow.project(mode="auto")
+    ticket = flow.ticket(project, "Lento [slow]")
+    flow.until(lambda: flow("system.status")["workers"], "a worker")
+    flow("project.pause", id=project["doc"]["id"], paused=True)
+    flow("ticket.cancel", id=ticket)
+    flow.idle()
+    assert flow("ticket.get", id=ticket)["ticket"]["state"] == "cancelled"

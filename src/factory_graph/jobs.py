@@ -5,6 +5,7 @@ what a chat proposes waits in queue.db for the user.
 """
 from __future__ import annotations
 
+import fcntl
 import json
 import os
 import sys
@@ -122,6 +123,27 @@ def _chat_reply(
     return text, kept
 
 
+def _job_lock(state_dir: Path, job_id: str) -> int | None:
+    if (
+        not job_id
+        or job_id in (".", "..")
+        or "/" in job_id
+        or "\\" in job_id
+        or "\0" in job_id
+    ):
+        return None
+    locks = Path(state_dir) / "locks"
+    locks.mkdir(mode=0o700, parents=True, exist_ok=True)
+    os.chmod(locks, 0o700)
+    fd = os.open(locks / f"job-{job_id}.lock", os.O_CREAT | os.O_RDWR | os.O_CLOEXEC, 0o600)
+    try:
+        fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except OSError:
+        os.close(fd)
+        return None
+    return fd
+
+
 def run_job(
     job_id: str, *, config_path: str | None = None, state_dir: Path, harness: str | None = None,
     env: Mapping[str, str] | None = None,
@@ -133,31 +155,41 @@ def run_job(
         return FAILED
     queue = TicketQueue(state_dir, config.limits.followups_per_ticket, config.limits.followup_depth)
     store = ChatStore(queue)
-    with signal_guard():
-        try:
-            job = store.job(job_id)
-        except UnknownError:
-            return NOTHING
-        if job.state == "queued":
-            job = store.start_job(job_id)
-            if job is None:
+    lock_fd = _job_lock(Path(state_dir), job_id)
+    if lock_fd is None:
+        return NOTHING
+    try:
+        with signal_guard():
+            try:
+                job = store.job(job_id)
+            except UnknownError:
                 return NOTHING
-        elif job.state != "running":       # cancelled, failed, done: nothing to do
-            return NOTHING
-        error = "the job stopped unexpectedly"
+            if job.state == "queued":
+                job = store.start_job(job_id)
+                if job is None:
+                    return NOTHING
+            elif job.state != "running":       # cancelled, failed, done: nothing to do
+                return NOTHING
+            error = "the job stopped unexpectedly"
+            try:
+                error = _run(job, store, queue, config, config_path, state_dir, harness, env)
+            except (AppError, AssignmentError, Invalid, NotFound) as exc:
+                error = str(exc)
+            except Terminated:
+                error = "interrupted"
+            except Exception as exc:
+                # The message may quote anything: only the type leaves this process.
+                error = f"unexpected {type(exc).__name__}"
+            finally:
+                if error:
+                    store.end_job(job_id, "failed", error=error)
+        return FAILED if error else DONE
+    finally:
         try:
-            error = _run(job, store, queue, config, config_path, state_dir, harness, env)
-        except (AppError, AssignmentError, Invalid, NotFound) as exc:
-            error = str(exc)
-        except Terminated:
-            error = "interrupted"
-        except Exception as exc:
-            # The message may quote anything: only the type leaves this process.
-            error = f"unexpected {type(exc).__name__}"
-        finally:
-            if error:
-                store.end_job(job_id, "failed", error=error)
-    return FAILED if error else DONE
+            fcntl.flock(lock_fd, fcntl.LOCK_UN)
+        except OSError:
+            pass
+        os.close(lock_fd)
 
 
 def _run(

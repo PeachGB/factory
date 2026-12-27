@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import argparse
 import dataclasses
+import fcntl
 import json
 import os
 import sys
@@ -526,6 +527,21 @@ def _cmd_service(args: argparse.Namespace) -> int:
     return 0
 
 
+def _manual_service_lock(state_dir: Path) -> int:
+    """Manual runs exclude the service (and are excluded by it) through the shared service lock."""
+    locks = state_dir / "locks"
+    locks.mkdir(mode=0o700, parents=True, exist_ok=True)
+    os.chmod(locks, 0o700)
+    lock_path = locks / "service.lock"
+    fd = os.open(lock_path, os.O_CREAT | os.O_RDWR | os.O_CLOEXEC, 0o600)
+    try:
+        fcntl.flock(fd, fcntl.LOCK_SH | fcntl.LOCK_NB)
+    except OSError as exc:
+        os.close(fd)
+        raise CliError("the service is running; stop it before running tickets by hand") from exc
+    return fd
+
+
 def _cmd_run(config: Config, args: argparse.Namespace, env: Any) -> int:
     if args.ticket is not None:
         from .supervise import run_ticket
@@ -533,6 +549,18 @@ def _cmd_run(config: Config, args: argparse.Namespace, env: Any) -> int:
             args.ticket, config_path=args.config, state_dir=_state_dir(args, env), harness=args.harness, env=env,
         )
     state_dir = _state_dir(args, env)
+    lock_fd = _manual_service_lock(state_dir)
+    try:
+        return _run_manual_worker(config, args, env, state_dir)
+    finally:
+        try:
+            fcntl.flock(lock_fd, fcntl.LOCK_UN)
+        except OSError:
+            pass
+        os.close(lock_fd)
+
+
+def _run_manual_worker(config: Config, args: argparse.Namespace, env: Any, state_dir: Path) -> int:
     worker = Worker(
         config,
         state_dir,

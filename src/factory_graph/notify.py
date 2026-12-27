@@ -46,7 +46,13 @@ def sanitize(value: Any, *, limit: int = LIMIT) -> str:
         .replace("<", "&lt;")
         .replace(">", "&gt;")
     )
-    return escaped[:limit]
+    if len(escaped) <= limit:
+        return escaped
+    cut = escaped[:limit]
+    amp = cut.rfind("&")
+    if amp != -1 and cut.find(";", amp) == -1:
+        cut = cut[:amp]
+    return cut
 
 
 @dataclass(frozen=True)

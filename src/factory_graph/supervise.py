@@ -35,7 +35,49 @@ def _hold(claim: Claim, state_dir: Path, queue: TicketQueue) -> None:
         GitWorkspace(state_dir).secure_ticket(claim.id)
     except Exception as exc:
         queue.add_event(claim.id, "secure_error", {"error": type(exc).__name__})
-    claim.release("interrupted")
+    current = queue.get(claim.id)
+    try:
+        if current is not None and current.cancel_requested:
+            claim.cancelled()
+        else:
+            claim.release("interrupted")
+    except StateError:
+        pass
+
+
+def _secure_crashed_ticket(queue: TicketQueue, state_dir: Path, ticket_id: str) -> None:
+    """A supervised worker that hits the crash limit never owns a Claim; secure its worktree here."""
+    take = getattr(queue, "take_crashed", None)
+    clear = getattr(queue, "clear_crashed", None)
+    if not callable(take) or not callable(clear):
+        return
+    try:
+        pending = list(take())
+    except Exception:
+        return
+    if ticket_id not in pending:
+        return
+    warning: str | None = None
+    try:
+        moved = GitWorkspace(state_dir).secure_ticket(ticket_id)
+        if moved:
+            queue.add_event(ticket_id, "secured", {"moved": list(moved)})
+    except Exception as exc:
+        reason = " ".join(str(exc).split()) or type(exc).__name__
+        warning = f"The worktree may not be safe for git: {reason[:500]}. Do not run git there."
+        try:
+            queue.add_event(ticket_id, "secure_error", {"error": reason[:500]})
+        except Exception:
+            pass
+    if warning:
+        try:
+            queue.add_warning(ticket_id, warning)
+        except Exception:
+            pass
+    try:
+        clear(ticket_id)
+    except Exception:
+        pass
 
 
 def _needs_setup(claim: Claim, message: str) -> None:
@@ -61,7 +103,7 @@ def run_ticket(
     )
     config_dir = config_module.resolve_config_path(config_path, env).parent
     docs = DocStore(config_dir, lambda: config)
-    projects = ProjectStore(docs)
+    projects = ProjectStore(docs, queue)
     ticket = queue.get(ticket_id)
     if ticket is None or ticket.project_id is None:
         return _fail(f"no ticket {ticket_id} with a project")
@@ -75,9 +117,16 @@ def run_ticket(
             with queue.project_lock(project.id):
                 claim = queue.claim(ticket_id)
                 if claim is None:
+                    _secure_crashed_ticket(queue, state_dir, ticket.id)
                     return NOTHING_TO_CLAIM
                 with claim:
-                    _run(claim, project, config, queue, docs, projects, state_dir, config_dir, harness, env)
+                    try:
+                        _run(claim, project, config, queue, docs, projects, state_dir, config_dir, harness, env)
+                    except Terminated as exc:
+                        try:
+                            claim.release(exc.reason)
+                        except StateError:
+                            pass
         except BlockingIOError:
             return NOTHING_TO_CLAIM
         except Terminated:
@@ -101,6 +150,8 @@ def _run(
         if ticket.kind == "merge":
             if merge is None:
                 raise AssignmentError("its merge does not exist any more")
+            if merge.state != "preparing":
+                raise AssignmentError(f"its merge is {merge.state}, not preparing")
             workspace: GitWorkspace = MergeWorkspace(state_dir, merge)
         else:
             workspace = GitWorkspace(state_dir, project.integration_branch)

@@ -246,6 +246,9 @@ class MergeDesk:
         if merge.state not in ACTIVE:
             raise MergeStateError(merge.state, ACTIVE)
         with self.integration.locked(project.id):
+            merge = self._need(project, ticket_id)
+            if merge.state not in ACTIVE:
+                raise MergeStateError(merge.state, ACTIVE)
             self._discard(self.integration.git(project), merge)
 
     def _discard(self, git: ProjectGit, merge: Merge) -> None:
@@ -307,10 +310,40 @@ class MergeDesk:
     def _check_checkout(self, git: ProjectGit, merge: Merge, tips: Tips) -> _Ctx | None:
         """Where the user has the branch checked out, or None. Raises when it cannot advance there now."""
         assert merge.merge_sha is not None and tips.target is not None
-        entry, _ = git._find_checked_out(git.repo, str(git.target_ref))
+        target_ref = str(git.target_ref)
+        # A detached worktree mid-rebase does not show the branch; check HEAD's saved ref name.
+        for entry in git._parse_worktrees(git.repo):
+            raw_path = entry.get("worktree")
+            if not raw_path:
+                continue
+            path = Path(raw_path)
+            if not path.is_dir() or path.is_symlink():
+                continue
+            try:
+                git_dir = Path(git._one(
+                    _Ctx(cwd=path, git_dir=None),  # type: ignore[arg-type]
+                    ["rev-parse", "--path-format=absolute", "--absolute-git-dir"],
+                ))
+            except Exception:
+                continue
+            for state_name in ("rebase-merge", "rebase-apply"):
+                try:
+                    head_name = (git_dir / state_name / "head-name").read_text(
+                        encoding="utf-8", errors="replace",
+                    ).strip()
+                except OSError:
+                    continue
+                if head_name == target_ref:
+                    raise MergeError(
+                        "in_progress", "another git operation is in progress there",
+                        path=str(path), command=_command(path, merge.merge_sha),
+                    )
+        entry, _ = git._find_checked_out(git.repo, target_ref)
         if entry is None:
             return None
         path = Path(entry["worktree"])
+        if not path.is_dir() or path.is_symlink():
+            return None
         git_dir = Path(git._one(
             _Ctx(cwd=path, git_dir=None), ["rev-parse", "--path-format=absolute", "--absolute-git-dir"],  # type: ignore[arg-type]
         ))
@@ -329,18 +362,55 @@ class MergeDesk:
             git.repo, ["diff", "--no-renames", "--name-only", "--diff-filter=A", "-z", tips.target, merge.merge_sha],
             max_output=20_000_000,
         )
-        in_the_way = [name for item in added.stdout.split(b"\0") if item and _in_the_way(path, name := _decode(item))]
+        in_the_way: list[str] = []
+        if added.stdout:
+            tracked_res = git._run(
+                git.repo, ["ls-tree", "-r", "-z", "--name-only", tips.target],
+                max_output=20_000_000,
+            )
+            tracked = {
+                _decode(item) for item in tracked_res.stdout.split(b"\0") if item
+            }
+            in_the_way = [
+                name for item in added.stdout.split(b"\0")
+                if item and _in_the_way(path, name := _decode(item), tracked)
+            ]
         if in_the_way:
             raise MergeError("untracked", "new files are already there", files=in_the_way[:MAX_FILES], **where)
         return checkout
 
 
-def _in_the_way(root: Path, name: str) -> bool:
+def _in_the_way(root: Path, name: str, tracked: set[str]) -> bool:
     """A file of the user's that git does not track, where a new one goes."""
     path = root / name
     if os.path.lexists(path):
-        return True
-    return any(parent.is_symlink() or parent.is_file() for parent in path.parents if parent != root and root in parent.parents)
+        if path.is_dir() and not path.is_symlink():
+            prefix = name + "/"
+            if not any(item.startswith(prefix) for item in tracked):
+                return True
+            for dirpath, dirnames, filenames in os.walk(path, followlinks=False):
+                for filename in filenames:
+                    full = Path(dirpath) / filename
+                    rel = full.relative_to(root).as_posix()
+                    if rel not in tracked:
+                        return True
+                for dirname in dirnames:
+                    full = Path(dirpath) / dirname
+                    if full.is_symlink():
+                        rel = full.relative_to(root).as_posix()
+                        if rel not in tracked:
+                            return True
+            return False
+        return name not in tracked
+    for parent in path.parents:
+        if parent == root:
+            break
+        if parent.is_symlink():
+            return True
+        if parent.is_file():
+            rel = parent.relative_to(root).as_posix()
+            return rel not in tracked
+    return False
 
 
 def _command(path: Path, sha: str) -> str:

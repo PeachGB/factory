@@ -281,16 +281,52 @@ def _branch_syntax_ok(name: str) -> bool:
 class ProjectStore:
     """Project documents on top of a DocStore."""
 
-    def __init__(self, store: DocStore) -> None:
+    def __init__(self, store: DocStore, queue: Any | None = None) -> None:
         self.store = store
+        self.queue = queue
 
     def _existing_ids(self) -> set[str]:
         return set(self.store.list_json_ids("projects"))
 
+    def _historical_busy_ids(self, repo: str) -> set[str]:
+        """Ids mentioned by old tickets, merges or threads that belong to another repository."""
+        if self.queue is None:
+            return set()
+        target = os.path.realpath(repo)
+        with self.queue.transaction(immediate=False) as conn:
+            ticket_rows = conn.execute(
+                "SELECT project_id, repo FROM tickets WHERE project_id IS NOT NULL",
+            ).fetchall()
+            merge_ids = {
+                str(row["project_id"]) for row in conn.execute(
+                    "SELECT DISTINCT project_id FROM merges",
+                ).fetchall()
+            }
+            thread_ids = {
+                str(row["project_id"]) for row in conn.execute(
+                    "SELECT DISTINCT project_id FROM threads",
+                ).fetchall()
+            }
+        repos_by_id: dict[str, set[str | None]] = {}
+        for row in ticket_rows:
+            repos_by_id.setdefault(str(row["project_id"]), set()).add(row["repo"])
+        busy: set[str] = set()
+        for project_id in set(repos_by_id) | merge_ids | thread_ids:
+            repos = repos_by_id.get(project_id, set())
+            normalized = {
+                os.path.realpath(value) if isinstance(value, str) and value else None
+                for value in repos
+            }
+            if normalized != {target}:
+                busy.add(project_id)
+        return busy
+
     def probe(self, path: str | Path) -> ProjectProbeResult:
         repo, branches, current_branch, dirty = _inspect_repo(path)
         name = Path(repo).name or "repo"
-        doc_id = _unique_slug(_slug(name), self._existing_ids())
+        doc_id = _unique_slug(
+            _slug(name), self._existing_ids() | self._historical_busy_ids(repo),
+        )
         target = _default_branch(Path(repo), branches, current_branch)
         if target == DEFAULT_INTEGRATION_BRANCH:
             target = None
@@ -483,6 +519,7 @@ class ProjectStore:
             except ValidationError as exc:
                 raise Invalid(_model_issues(exc)) from None
 
+            repo, _branches, _current, _dirty = _inspect_repo(str(data.get("repo", "")))
             if explicit_id is not None:
                 if not valid_id(explicit_id):
                     raise Invalid([
@@ -492,19 +529,27 @@ class ProjectStore:
                     raise Invalid([
                         _issue("id", "P1", f"Ya existe un proyecto con el id '{explicit_id}'.")
                     ])
+                if explicit_id in self._historical_busy_ids(repo):
+                    raise Invalid([
+                        _issue(
+                            "id", "P1",
+                            f"El id '{explicit_id}' ya está ligado a otro repositorio.",
+                        )
+                    ])
                 doc_id = explicit_id
             else:
                 name = str(data.get("name", ""))
                 repo_hint = str(data.get("repo", ""))
                 base_name = name if name.strip() else (Path(repo_hint).name or "project")
-                doc_id = _unique_slug(_slug(base_name), self._existing_ids())
+                doc_id = _unique_slug(
+                    _slug(base_name), self._existing_ids() | self._historical_busy_ids(repo),
+                )
             data["id"] = doc_id
             try:
                 parsed_doc = ProjectDoc.model_validate(data)
             except ValidationError as exc:
                 raise Invalid(_model_issues(exc)) from None
 
-            repo, _branches, _current, _dirty = _inspect_repo(parsed_doc.repo)
             if self._duplicate_repo(repo):
                 raise RepoError("duplicate", "a project already uses this repository")
             parsed_doc = parsed_doc.model_copy(update={"repo": repo})

@@ -195,6 +195,8 @@ class Integration:
     ) -> tuple[DiffResult, bool] | None:
         """The ticket's work against `branch`, where it lands, and whether it is still in progress.
         None when there is nothing to show."""
+        if ticket.state == "running":
+            return self._recorded_diff(ticket, branch, path=path, max_chars=max_chars), True
         if ticket.state != "done":
             git = GitWorkspace(self.state_dir, branch)
             info = git.prepared(ticket.id)
@@ -206,6 +208,40 @@ class Integration:
             id="diff", repo=ticket.repo, integration_branch=branch, target_branch=None,
         )
         return self.git(project).between(landed["base"], landed["head"], path, max_chars), False
+
+    def _recorded_tree(self, ticket_id: str) -> str | None:
+        if self.queue is None:
+            return None
+        with self.queue.transaction(immediate=False) as conn:
+            row = conn.execute(
+                "SELECT tree FROM runs WHERE ticket_id = ? AND tree IS NOT NULL "
+                "ORDER BY id DESC LIMIT 1",
+                (ticket_id,),
+            ).fetchone()
+        return None if row is None else str(row["tree"])
+
+    def _recorded_diff(
+        self, ticket: Ticket, branch: str, *, path: str | None, max_chars: int,
+    ) -> DiffResult:
+        empty = DiffResult(files=(), text="", truncated=False)
+        tree = self._recorded_tree(ticket.id)
+        if not tree or not ticket.repo:
+            return empty
+        project = ProjectDoc.model_construct(
+            id="diff", repo=ticket.repo, integration_branch=branch, target_branch=None,
+        )
+        git = self.git(project)
+        info = GitWorkspace(self.state_dir, branch).prepared(ticket.id)
+        if info is None:
+            return empty
+        try:
+            base_tree = git._rev_tree(git.repo, info.base_sha)
+            tail = [base_tree, tree]
+            if path is not None:
+                tail += ["--", git._validate_relpath(path)]
+            return git._diff_trees(git.repo, tail, max_chars)
+        except WorkspaceError:
+            return empty
 
     def _event(self, project_id: str, data: dict[str, Any]) -> None:
         if self.queue is not None:

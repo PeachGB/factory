@@ -124,14 +124,14 @@ def test_claim_by_id_and_hold_rules(tmp_path: Path) -> None:
     assert queue.get(high.id).state == "queued"
     assert queue.get(low.id).state == "cancelled"
 
-    # No id skips hold tickets; with an id it claims that ticket even if held.
+    # No id skips hold tickets and project tickets; with an id it claims that ticket even if held.
     with queue.claim() as claim:
         assert claim.ticket.id == high.id
         claim.cancelled()
-    with queue.claim() as claim:
+    assert queue.claim() is None
+    with queue.claim(ready.id) as claim:
         assert claim.ticket.id == ready.id
         claim.cancelled()
-    assert queue.claim() is None
     with queue.claim(held.id) as claim:
         assert claim.ticket.id == held.id
         claim.cancelled()

@@ -21,6 +21,9 @@ MAX_CONTEXT_MESSAGES = 30
 MAX_CONTEXT_CHARS = 60_000
 TITLE_CHARS = 60
 
+# Proposals whose action is running right now; they cannot be dismissed meanwhile.
+CONFIRMING: set[int] = set()
+
 
 class UnknownError(LookupError):
     def __init__(self, what: str, key: Any) -> None:
@@ -268,6 +271,8 @@ class ChatStore:
         self, proposal_id: int, state: str, *, params: Mapping[str, Any] | None = None, result: Any = None,
     ) -> dict[str, Any]:
         _, thread_id, project_id = self.proposal(proposal_id)
+        if state == "dismissed" and proposal_id in CONFIRMING:
+            raise StateError("this proposal is being confirmed")
         with self.queue.transaction() as conn:
             changed = conn.execute(
                 "UPDATE proposals SET state = ?, params_json = COALESCE(?, params_json), result_json = ? "

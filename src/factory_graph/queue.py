@@ -442,6 +442,7 @@ class TicketQueue:
                         f"""
                         SELECT * FROM tickets
                         WHERE start != 'hold'
+                          AND project_id IS NULL
                           AND ((state = 'queued'
                                 AND (not_before IS NULL OR not_before <= ?))
                                OR state = 'running')

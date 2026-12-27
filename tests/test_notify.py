@@ -45,6 +45,13 @@ def test_sanitize_removes_controls_and_bidi_escapes_and_caps() -> None:
     assert out.startswith("ABCD&amp;&lt;&gt;")
 
 
+def test_sanitize_does_not_cut_an_entity() -> None:
+    out = sanitize("a" * 118 + "<b>")
+    assert len(out) <= 120
+    assert not out.endswith("&l")
+    assert out == "a" * 118
+
+
 def test_notice_codes_levels_and_params(tmp_path: Path) -> None:
     queue = TicketQueue(tmp_path / "state")
     ticket = queue.add("Exportar CSV", project_id="tienda")

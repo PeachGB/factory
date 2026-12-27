@@ -13,10 +13,22 @@ def view(ctx: RequestContext, stored: StoredProject) -> dict[str, Any]:
     queue = ctx.context.queue
     state = queue.project_state(stored.doc.id)
     running = queue.list(project_id=stored.doc.id, states=("running",), limit=1)
+    issues = list(stored.issues)
+    try:
+        merge = ctx.context.merges.status(stored.doc)
+    except Exception as exc:
+        detail = " ".join(str(exc).split())[:500] or type(exc).__name__
+        issues.append(
+            s.Issue(
+                path="merge", code="merge", severity="error",
+                message=f"No se pudo leer el estado del merge: {detail}",
+            )
+        )
+        merge = {"ahead": 0, "behind": 0, "tickets": [], "current": None}
     return {
         "doc": stored.doc, "hash": stored.hash, "paused": state.paused, "pause_reason": state.pause_reason,
         "counts": queue.counts(stored.doc.id), "active_ticket": running[0].id if running else None,
-        "merge": ctx.context.merges.status(stored.doc), "issues": stored.issues,
+        "merge": merge, "issues": issues,
     }
 
 
@@ -53,7 +65,14 @@ def project_list(ctx: RequestContext, _params: s.ProjectListParams) -> Any:
 @handler("project.add")
 def add(ctx: RequestContext, params: s.ProjectAddParams) -> Any:
     stored = ctx.context.projects.add(params.doc)
-    ctx.context.integration.refresh(stored.doc)
+    try:
+        ctx.context.integration.refresh(stored.doc)
+    except BaseException:
+        try:
+            ctx.context.projects.remove(stored.doc.id)
+        except Exception:
+            pass
+        raise
     ctx.context.queue.adopt(stored.doc.repo, stored.doc.id)
     _event(ctx, stored.doc.id, "added")
     ctx.context.scheduler.kick()
@@ -62,8 +81,16 @@ def add(ctx: RequestContext, params: s.ProjectAddParams) -> Any:
 
 @handler("project.update")
 def update(ctx: RequestContext, params: s.ProjectUpdateParams) -> Any:
+    previous = ctx.context.projects.get(params.id)
     stored = ctx.context.projects.update(params.doc, params.base_hash, has_worktrees=ctx.context.integration.has_worktrees)
-    ctx.context.integration.refresh(stored.doc)
+    try:
+        ctx.context.integration.refresh(stored.doc)
+    except BaseException:
+        try:
+            ctx.context.projects.update(previous.doc, stored.hash)
+        except Exception:
+            pass
+        raise
     _event(ctx, stored.doc.id, "updated")
     ctx.context.scheduler.kick()
     return view(ctx, stored)

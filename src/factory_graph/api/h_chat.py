@@ -8,7 +8,7 @@ from typing import Any
 from pydantic import BaseModel, ValidationError
 
 from .. import templates
-from ..chat import ChatStore, JobRecord, check_proposal
+from ..chat import CONFIRMING, ChatStore, JobRecord, check_proposal
 from ..queue import StateError
 from .schema import (
     METHODS, ChatArchiveParams, ChatCreateParams, ChatMessagesParams, ChatSendParams, ChatThreadsParams, JobCancelParams,
@@ -19,7 +19,7 @@ from .server import HANDLERS, RequestContext, RpcError, handler
 MAX_WAITING_JOBS = 8
 
 # Proposals being confirmed right now. Only touched from the service's loop.
-_confirming: set[int] = set()
+_confirming = CONFIRMING
 
 
 def _invalid(issues: list[Any]) -> RpcError:
@@ -151,6 +151,8 @@ async def confirm(ctx: RequestContext, params: ProposalConfirmParams) -> Any:
 
 @handler("proposal.dismiss")
 def dismiss(ctx: RequestContext, params: ProposalDismissParams) -> Any:
+    if params.id in _confirming:
+        raise RpcError("BAD_STATE", "this proposal is being confirmed", state="confirming", allowed=["pending"])
     try:
         return ChatStore(ctx.context.queue).decide(params.id, "dismissed")
     except StateError as exc:

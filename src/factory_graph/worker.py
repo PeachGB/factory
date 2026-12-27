@@ -452,8 +452,12 @@ class Worker:
 
     def _release_interrupted(self, claim: Claim, reason: str) -> None:
         warning = self._secure_active(claim.ticket.id)
+        current = self.queue.get(claim.ticket.id)
         try:
-            claim.release(reason)
+            if current is not None and current.cancel_requested:
+                claim.cancelled()
+            else:
+                claim.release(reason)
         except StateError:
             pass
         self._apply_warning(claim.ticket.id, warning)

@@ -79,6 +79,8 @@ def assign(
     ticket: Ticket, project: ProjectDoc, *, config: Config, queue: TicketQueue, docs: DocStore,
 ) -> Assignment:
     """Raises InvalidPipeline or docstore.Invalid when the documents do not allow a run."""
+    if not ticket.repo or os.path.realpath(ticket.repo) != os.path.realpath(project.repo):
+        raise AssignmentError("this ticket belongs to a different repository than its project")
     digest, body = _bundle(ticket, project, queue, docs)
     frozen = {key: AgentDoc.model_validate(value) for key, value in body["agents"].items()}
     doc = dict(body["pipeline"])

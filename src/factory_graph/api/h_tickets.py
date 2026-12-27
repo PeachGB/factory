@@ -226,7 +226,12 @@ def ticket_cancel(ctx: RequestContext, params: s.TicketCancelParams) -> Any:
 
 @handler("ticket.retry")
 def ticket_retry(ctx: RequestContext, params: s.TicketRetryParams) -> Any:
-    _ticket(ctx, params.id, "failed", "cancelled")
+    ticket = _ticket(ctx, params.id, "failed", "cancelled")
+    if ticket.kind == "merge":
+        merge = ctx.context.queue.get_merge(ticket.id)
+        if merge is None or merge.state != "preparing":
+            state = merge.state if merge is not None else "missing"
+            raise RpcError("BAD_STATE", "the merge is not preparing any more", state=state, allowed=["preparing"])
     return _changed(ctx, ctx.context.queue.retry(params.id))
 
 
@@ -252,10 +257,11 @@ def ticket_change(ctx: RequestContext, params: s.TicketChangeParams) -> Any:
     ticket = _ticket(ctx, params.id)
     predicted = _predict(ctx, ticket)
     change = queue.add_change(ticket.id, params.text.strip(), now=params.now)
+    current = queue.get(ticket.id) or ticket
     target = ticket.id
-    if ticket.state == "done":
+    if current.state == "done":
         target = str(queue.add_change_ticket(ticket.id, change.id, change.text))
-    elif params.now and ticket.state == "running":
+    elif params.now and current.state == "running":
         ctx.context.scheduler.interrupt(ticket.id)
     ctx.context.scheduler.kick()
     stored = next(c for c in queue.changes(ticket.id) if c.id == change.id)

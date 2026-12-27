@@ -48,7 +48,7 @@ class Core:
         self.scheduler = scheduler
         self._on_config = on_config
         self.docs = DocStore(self.config_dir, lambda: self.config)
-        self.projects = ProjectStore(self.docs)
+        self.projects = ProjectStore(self.docs, queue)
         self.bundles = BundleStore(self.docs)
         self.keys = KeyRing.default_stores(self.config_dir)
         self.integration = Integration(self.state_dir, queue=queue)
