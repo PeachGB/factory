@@ -29,7 +29,7 @@ from .api.schema import (
 )
 
 RESERVED_NODE_IDS = frozenset(
-    {"prepare", "commit", "sync", "ask", "finish", "lead"}
+    {"prepare", "approval", "commit", "sync", "ask", "finish", "lead"}
 )
 _TEMPLATE_VALUES = frozenset({"free", "feature", "bug", "refactor", "research"})
 _PRIORITY_VALUES = frozenset({"high", "normal", "low"})
@@ -1051,6 +1051,7 @@ class Compiled:
     writers: set[str]
     groups: dict[str, list[str]]
     must_accept: set[str]
+    roles: dict[str, str]              # base role of each agent node
     limits: PipelineLimits
 
 
@@ -1111,6 +1112,7 @@ def compile(
         writers=writers,
         groups=groups,
         must_accept=must_accept,
+        roles={n.id: agents[n.agent].role for n in parsed.nodes if isinstance(n, AgentNode)},
         limits=parsed.limits,
     )
 

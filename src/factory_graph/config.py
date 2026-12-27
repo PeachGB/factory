@@ -888,6 +888,11 @@ def load(path: str | Path | None = None, env: Mapping[str, str] | None = None) -
     return config
 
 
+def defaults() -> Config:
+    """What defaults.toml alone gives, whatever the user configured."""
+    return _build_config(_defaults_data(), {})
+
+
 def _settings_subset(data: Mapping[str, Any]) -> dict[str, Any]:
     return {
         key: copy.deepcopy(data[key])

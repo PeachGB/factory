@@ -418,9 +418,9 @@ def _random_work(rng: random.Random, doc_id: str) -> dict:
     edges.append({"from": "build", "on": "ok", "to": "checks"})
     edges.append({"from": "checks", "on": "fail", "to": "build"})
 
-    final_target = "approval" if rng.random() < 0.4 else "integrate"
-    if final_target == "approval":
-        nodes.append({"id": "approval", "type": "approval"})
+    final_target = "ok" if rng.random() < 0.4 else "integrate"
+    if final_target == "ok":
+        nodes.append({"id": "ok", "type": "approval"})
 
     if rng.random() < 0.5:
         if rng.random() < 0.5:
@@ -478,9 +478,9 @@ def _random_work(rng: random.Random, doc_id: str) -> dict:
                 edges.append({"from": role, "on": "accept", "to": next_id})
                 edges.append({"from": role, "on": "reject", "to": "build"})
 
-    if final_target == "approval":
-        edges.append({"from": "approval", "on": "approved", "to": "integrate"})
-        edges.append({"from": "approval", "on": "rejected", "to": "build"})
+    if final_target == "ok":
+        edges.append({"from": "ok", "on": "approved", "to": "integrate"})
+        edges.append({"from": "ok", "on": "rejected", "to": "build"})
 
     if rng.random() < 0.4:
         nodes.append(
