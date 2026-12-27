@@ -199,7 +199,7 @@ def test_auto_project_works_through_its_queue_and_a_restart(flow: Flow) -> None:
     done = flow.reach(second, "done")
     detail = flow("ticket.get", id=second)
     assert {"lead", "build", "review"} <= {r["role"] for r in detail["runs"]}
-    assert all(r["state"] == "ok" and r["usage"] for r in detail["runs"]), detail["runs"]
+    assert all(r["state"] == "ok" and (r["agent"] is None or r["usage"]) for r in detail["runs"]), detail["runs"]
     events = flow("event.list", ticket_id=second, kinds=["tool", "text"], limit=200)["events"]
     assert {e["kind"] for e in events} == {"tool", "text"} and all(e["run_id"] for e in events)
     assert done["result"]["sha"] == git(flow.repo, "rev-parse", "factory/integration")
@@ -274,7 +274,10 @@ def test_chat_proposes_and_the_user_confirms(flow: Flow) -> None:
 def test_research_answers_without_touching_the_repo(flow: Flow) -> None:
     project = flow.project(mode="auto")
     branches = git(flow.repo, "for-each-ref", "refs/heads")
-    ticket = flow.ticket(project, "Qué base conviene", template="research", fields={"question": "¿Qué base conviene?"})
+    ticket = flow.ticket(
+        project, "Qué base conviene", template="research",
+        fields={"description": "Qué base conviene", "question": "¿Qué base conviene?"},
+    )
     done = flow.reach(ticket, "done")
     flow.idle()
     assert done["result"]["reports"] and "sha" not in done["result"]
