@@ -547,16 +547,19 @@ def test_config_path_must_be_a_regular_file_in_a_usable_directory(tmp_path: Path
         sticky.chmod(0o700)
 
 
-def test_owned_group_writable_config_dir_works_and_is_tightened(tmp_path: Path) -> None:
+def test_owned_755_and_775_config_dirs_work_without_changing_their_mode(tmp_path: Path) -> None:
     env = _env(tmp_path)
-    config_dir = tmp_path / "group-config"
-    config_dir.mkdir()
-    config = config_dir / "config.toml"
-    config.write_text("[limits]\nbuild_rounds = 4\n", encoding="utf-8")
-    config_dir.chmod(0o775)
-    loaded = load(config, env)
-    assert loaded.limits.build_rounds == 4
-    assert stat.S_IMODE(config_dir.stat().st_mode) == 0o700
+    for mode in (0o755, 0o775):
+        config_dir = tmp_path / f"config-{mode:o}"
+        config_dir.mkdir()
+        config = config_dir / "config.toml"
+        config.write_text("[limits]\nbuild_rounds = 4\n", encoding="utf-8")
+        config_dir.chmod(mode)
+        resolved = resolve_config_path(config, env)
+        assert resolved == config
+        assert stat.S_IMODE(config_dir.stat().st_mode) == mode
+        assert load(config, env).limits.build_rounds == 4
+        assert stat.S_IMODE(config_dir.stat().st_mode) == mode
 
 
 def test_missing_explicit_config_and_bad_toml_raise(tmp_path: Path) -> None:

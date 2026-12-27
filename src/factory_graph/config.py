@@ -274,11 +274,6 @@ def _check_config_target(path: Path) -> None:
         raise ConfigError(f"config: directory is shared with other users: {parent}")
     if parent == parent.parent or os.path.ismount(parent):
         raise ConfigError(f"config: refusing to use the shared directory {parent} for config")
-    if stat.S_IMODE(st.st_mode) != 0o700:
-        try:
-            os.chmod(parent, 0o700)
-        except OSError as exc:
-            raise ConfigError(f"config: cannot make directory private: {parent}: {exc}") from exc
 
 
 def resolve_config_path(

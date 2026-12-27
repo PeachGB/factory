@@ -575,3 +575,12 @@ def test_concurrent_save_with_same_base_hash_one_wins(env: Env) -> None:
     final, final_hash, _, _ = env.store.get_pipeline("race")
     assert final.name == winner
     assert final_hash == winner_hash
+
+
+def test_writing_tightens_an_existing_group_writable_config_dir(env: Env) -> None:
+    config_dir = env.config_dir
+    config_dir.mkdir(parents=True, exist_ok=True)
+    config_dir.chmod(0o775)
+    doc = _custom_pipeline(env.store, "default", "tightened")
+    env.store.save_pipeline(doc)
+    assert stat.S_IMODE(config_dir.stat().st_mode) == 0o700
