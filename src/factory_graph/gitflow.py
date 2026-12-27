@@ -251,6 +251,60 @@ def _short_error(res: proc.ProcResult) -> str:
     return text.rstrip(".")
 
 
+def _read_driver_overrides(
+    prefix: list[str], cwd: Path, timeout_s: float,
+) -> list[tuple[str, str]]:
+    """Settings that turn off every filter, merge and hook program named by git config."""
+    argv = [
+        *prefix, "config", "--includes", "--name-only",
+        "--get-regexp", r"^(filter|merge|hook)\.",
+    ]
+    res = proc.run(
+        argv, env=_env(), cwd=cwd, timeout_s=timeout_s, max_output=_LIST_CAP,
+    )
+    if res.timed_out:
+        raise WorkspaceError("Reading git configuration timed out.")
+    if res.truncated:
+        raise WorkspaceError("Reading git configuration returned truncated output.")
+    if res.exit_code == 1 and not res.stdout.strip():
+        return []
+    if res.exit_code != 0:
+        raise WorkspaceError(f"Could not read git configuration: {_short_error(res)}.")
+    out: list[tuple[str, str]] = []
+    seen: set[tuple[str, str]] = set()
+    for raw in res.stdout.splitlines():
+        entry = _decode(raw).strip()
+        if not entry:
+            continue
+        lower = entry.lower()
+        parts = entry.split(".")
+        if len(parts) < 3:
+            continue
+        if lower.startswith("filter."):
+            name = ".".join(parts[1:-1])
+            values = (
+                (f"filter.{name}.clean", ""),
+                (f"filter.{name}.smudge", ""),
+                (f"filter.{name}.process", ""),
+                (f"filter.{name}.required", "false"),
+            )
+        elif lower.startswith("merge."):
+            name = ".".join(parts[1:-1])
+            values = ((f"merge.{name}.driver", "false"),)
+        elif lower.startswith("hook."):
+            name = ".".join(parts[1:-1])
+            if not name:
+                continue
+            values = ((f"hook.{name}.enabled", "false"),)
+        else:
+            continue
+        for pair in values:
+            if pair not in seen:
+                seen.add(pair)
+                out.append(pair)
+    return out
+
+
 def _add_error_names_path(res: proc.ProcResult) -> bool:
     raw = (res.stderr + res.stdout).decode("utf-8", "replace")
     # Environment failures are not repairable by build, even when git names the
@@ -520,55 +574,9 @@ class GitWorkspace:
         cache_key = (ctx.git_dir, ctx.work_tree)
         if self._scope_depth > 0 and cache_key in self._driver_cache:
             return self._driver_cache[cache_key]
-        argv = [
-            *self._prefix(ctx), "config", "--includes", "--name-only",
-            "--get-regexp", r"^(filter|merge|hook)\.",
-        ]
-        res = proc.run(
-            argv, env=_env(), cwd=ctx.cwd, timeout_s=self._timeout_s, max_output=_LIST_CAP,
+        out = _read_driver_overrides(
+            self._prefix(ctx, extra_global), ctx.cwd, self._timeout_s,
         )
-        if res.timed_out:
-            raise WorkspaceError("Reading git configuration timed out.")
-        if res.truncated:
-            raise WorkspaceError("Reading git configuration returned truncated output.")
-        if res.exit_code == 1 and not res.stdout.strip():
-            if self._scope_depth > 0:
-                self._driver_cache[cache_key] = []
-            return []
-        if res.exit_code != 0:
-            raise WorkspaceError(f"Could not read git configuration: {_short_error(res)}.")
-        out: list[tuple[str, str]] = []
-        seen: set[tuple[str, str]] = set()
-        for raw in res.stdout.splitlines():
-            entry = _decode(raw).strip()
-            if not entry:
-                continue
-            lower = entry.lower()
-            parts = entry.split(".")
-            if len(parts) < 3:
-                continue
-            if lower.startswith("filter."):
-                name = ".".join(parts[1:-1])
-                values = (
-                    (f"filter.{name}.clean", ""),
-                    (f"filter.{name}.smudge", ""),
-                    (f"filter.{name}.process", ""),
-                    (f"filter.{name}.required", "false"),
-                )
-            elif lower.startswith("merge."):
-                name = ".".join(parts[1:-1])
-                values = ((f"merge.{name}.driver", "false"),)
-            elif lower.startswith("hook."):
-                name = ".".join(parts[1:-1])
-                if not name:
-                    continue
-                values = ((f"hook.{name}.enabled", "false"),)
-            else:
-                continue
-            for pair in values:
-                if pair not in seen:
-                    seen.add(pair)
-                    out.append(pair)
         if self._scope_depth > 0:
             self._driver_cache[cache_key] = out
         return out

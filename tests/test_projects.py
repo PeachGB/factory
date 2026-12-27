@@ -221,6 +221,29 @@ def test_probe_repo_errors(env: Env) -> None:
     assert exc.value.reason == "lfs"
 
 
+def test_probe_does_not_run_filters_and_refuses_info_attributes(env: Env) -> None:
+    helper = GitHelper(env.home)
+    repo = helper.init_repo("filter-evil", "main")
+    marker = env.base / "filter-ran"
+    helper.git(repo, "config", "filter.x.clean", f"sh -c 'echo ran > {marker}; cat'")
+    attributes = env.base / "external-attributes"
+    attributes.write_text("* filter=x\n", encoding="utf-8")
+    helper.git(repo, "config", "core.attributesFile", str(attributes))
+    os.utime(repo / "a.txt", (1, 1))
+    suggested = env.projects.probe(repo).suggested
+    assert not marker.exists()
+
+    info = repo / ".git" / "info" / "attributes"
+    info.write_text("*.txt filter=x\n", encoding="utf-8")
+    with pytest.raises(RepoError) as exc:
+        env.projects.probe(repo)
+    assert exc.value.reason == "lfs"
+    with pytest.raises(RepoError) as exc:
+        env.projects.add(suggested.model_dump(mode="json", exclude={"id"}))
+    assert exc.value.reason == "lfs"
+    assert not marker.exists()
+
+
 def test_add_rules_and_validation(env: Env) -> None:
     added = _add(env)
     assert added.doc.id == "my-repo"

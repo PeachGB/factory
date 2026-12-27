@@ -98,18 +98,68 @@ def _unique_slug(base: str, existing: set[str]) -> str:
         suffix += 1
 
 
-def _git(cwd: Path, args: Sequence[str], *, timeout_s: float = _GIT_TIMEOUT_S) -> proc.ProcResult:
+def _git_prefix(cwd: Path) -> list[str]:
     argv = ["git", "--no-pager", "-C", str(cwd)]
     for conf in gitflow._GLOBAL_FLAGS:
         argv.extend(["-c", conf])
+    return argv
+
+
+def _git(
+    cwd: Path,
+    args: Sequence[str],
+    *,
+    overrides: Sequence[tuple[str, str]] = (),
+    timeout_s: float = _GIT_TIMEOUT_S,
+) -> proc.ProcResult:
+    argv = _git_prefix(cwd)
     argv.extend(args)
+    env = gitflow._env()
+    if overrides:
+        env = dict(env)
+        env["GIT_CONFIG_COUNT"] = str(len(overrides))
+        for index, (key, value) in enumerate(overrides):
+            env[f"GIT_CONFIG_KEY_{index}"] = key
+            env[f"GIT_CONFIG_VALUE_{index}"] = value
     return proc.run(
         argv,
-        env=gitflow._env(),
+        env=env,
         cwd=cwd,
         timeout_s=timeout_s,
         max_output=_MAX_OUTPUT,
     )
+
+
+def _driver_overrides(repo: Path) -> list[tuple[str, str]]:
+    try:
+        return gitflow._read_driver_overrides(_git_prefix(repo), repo, _GIT_TIMEOUT_S)
+    except gitflow.WorkspaceError as exc:
+        raise RepoError("not_git", str(exc)) from None
+
+
+def _info_attributes_has_filter(
+    repo: Path, overrides: Sequence[tuple[str, str]],
+) -> bool:
+    res = _git(
+        repo,
+        ["rev-parse", "--path-format=absolute", "--git-path", "info/attributes"],
+        overrides=overrides,
+    )
+    if res.timed_out or res.exit_code != 0 or not res.stdout.strip():
+        raise RepoError("not_git", "could not inspect the repository attributes")
+    path = Path(gitflow._line(res.stdout))
+    try:
+        fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_CLOEXEC)
+    except FileNotFoundError:
+        return False
+    except OSError:
+        raise RepoError("lfs", "could not inspect repository attributes safely") from None
+    try:
+        with os.fdopen(fd, "rb") as handle:
+            content = handle.read(1_048_576)
+    except OSError:
+        raise RepoError("lfs", "could not inspect repository attributes safely") from None
+    return gitflow.GitWorkspace._attributes_use_filter(content)
 
 
 def _inspect_repo(path: str | Path) -> tuple[str, list[str], str | None, bool]:
@@ -140,35 +190,44 @@ def _inspect_repo(path: str | Path) -> tuple[str, list[str], str | None, bool]:
     if not os.path.isdir(repo):
         raise RepoError("not_git", "not a git work tree")
     repo_path = Path(repo)
-    res = _git(repo_path, ["rev-parse", "--verify", "--quiet", "HEAD^{commit}"])
+    overrides = _driver_overrides(repo_path)
+    if _info_attributes_has_filter(repo_path, overrides):
+        raise RepoError("lfs", "repositories with filter attributes such as Git LFS are not supported")
+    res = _git(
+        repo_path, ["rev-parse", "--verify", "--quiet", "HEAD^{commit}"], overrides=overrides,
+    )
     if res.timed_out or res.exit_code != 0 or not res.stdout.strip():
         raise RepoError("no_commits", "the repository has no commits yet")
-    if _uses_lfs(repo_path):
+    if _uses_lfs(repo_path, overrides):
         raise RepoError("lfs", "repositories with filter attributes such as Git LFS are not supported")
 
-    res = _git(repo_path, ["for-each-ref", "--format=%(refname:short)", "refs/heads"])
+    res = _git(
+        repo_path, ["for-each-ref", "--format=%(refname:short)", "refs/heads"], overrides=overrides,
+    )
     if res.timed_out or res.exit_code != 0:
         raise RepoError("not_git", "could not list branches")
     branches = sorted(
         line for line in (gitflow._decode(raw_line) for raw_line in res.stdout.splitlines()) if line
     )
-    res = _git(repo_path, ["symbolic-ref", "--quiet", "--short", "HEAD"])
+    res = _git(repo_path, ["symbolic-ref", "--quiet", "--short", "HEAD"], overrides=overrides)
     current_branch = (
         gitflow._line(res.stdout) if not res.timed_out and res.exit_code == 0 else None
     )
     if current_branch == "":
         current_branch = None
-    res = _git(repo_path, ["status", "--porcelain=v1", "-z", "--untracked-files=normal"])
+    res = _git(
+        repo_path, ["status", "--porcelain=v1", "-z", "--untracked-files=normal"], overrides=overrides,
+    )
     if res.timed_out or res.exit_code != 0:
         raise RepoError("not_git", "could not read the repository status")
     dirty = bool(res.stdout)
     return repo, branches, current_branch, dirty
 
 
-def _uses_lfs(repo: Path) -> bool:
+def _uses_lfs(repo: Path, overrides: Sequence[tuple[str, str]] = ()) -> bool:
     if os.path.lexists(repo / ".lfsconfig"):
         return True
-    res = _git(repo, ["ls-tree", "-r", "-z", "--full-tree", "HEAD"])
+    res = _git(repo, ["ls-tree", "-r", "-z", "--full-tree", "HEAD"], overrides=overrides)
     if res.timed_out or res.exit_code != 0:
         return False
     checked: set[str] = set()
@@ -188,7 +247,7 @@ def _uses_lfs(repo: Path) -> bool:
         if blob in checked:
             continue
         checked.add(blob)
-        blob_res = _git(repo, ["cat-file", "blob", blob])
+        blob_res = _git(repo, ["cat-file", "blob", blob], overrides=overrides)
         if blob_res.timed_out or blob_res.exit_code != 0:
             continue
         if gitflow.GitWorkspace._attributes_use_filter(blob_res.stdout):
