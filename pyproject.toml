@@ -1,0 +1,30 @@
+[project]
+name = "factory-graph"
+version = "0.1.0"
+description = "A standalone software factory: its own ticket queue, agent harness and git workflow, orchestrated with LangGraph."
+readme = "README.md"
+requires-python = ">=3.11"
+dependencies = [
+  "langgraph>=1.3.6,<2",
+  "langgraph-checkpoint-sqlite>=3.2,<4",
+  "anthropic>=2.25,<3",
+  "openai>=3.76,<4",
+  "pydantic>=2.14,<3",
+]
+
+[project.scripts]
+factory-graph = "factory_graph.cli:main"
+
+[dependency-groups]
+dev = ["pytest>=8"]
+
+[build-system]
+requires = ["hatchling"]
+build-backend = "hatchling.build"
+
+[tool.hatch.build.targets.wheel]
+packages = ["src/factory_graph"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+addopts = "-q"

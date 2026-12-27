@@ -1,0 +1,247 @@
+# factory-graph
+
+A software factory that runs on its own. You add tickets to its queue; it plans each one, builds it,
+runs your checks, has it reviewed by a role that did not write it, and puts accepted work on a local
+integration branch. When it needs a decision, the ticket waits and you answer from the command line.
+
+LangGraph runs the workflow and saves every step, so a crash or a reboot continues where it stopped.
+The queue, the agent loop, the sandbox and the git workflow are all in this package.
+
+## Requirements
+
+- Linux, Python 3.11+, [uv](https://docs.astral.sh/uv/), `git` 2.44 or newer
+- `bwrap` ([bubblewrap](https://github.com/containers/bubblewrap)), which confines the commands agents run
+- at least one way to reach a model (next section)
+
+```sh
+uv sync                       # creates .venv here; nothing is installed globally
+uv run factory-graph doctor   # sandbox, git, which logins and keys are present
+uv run factory-graph dry-run "Add a health endpoint"   # the whole workflow; no keys, no model calls
+```
+
+## Models
+
+| Roles | First choice | Fallback |
+|---|---|---|
+| lead, architect, review | your Claude login, through the `claude` command | `opencode-go/glm-5.3` |
+| security | your Claude login | `opencode-go/step-5` |
+| build, release | `opencode-go/deepseek-v4.1-flash` | none |
+| qa, product | `opencode-go/glm-5.3` | none |
+| design | `opencode-go/qwen3.7-plus` | `opencode-go/glm-5.3` |
+
+**OpenCode Go** needs its key in `OPENCODE_API_KEY`. The key is read from that variable only.
+
+**Claude subscription.** If [Claude Code](https://code.claude.com/docs) is installed and you have signed
+in with `claude`, those four roles use it. The package starts the unmodified `claude` command; it never
+reads, copies or stores your Claude credentials, and signing in stays Claude Code's own job. It removes
+`ANTHROPIC_API_KEY` and similar variables from that command, because Claude Code would otherwise bill the
+key instead of your plan, and it checks before each run that the login is a subscription.
+
+> Subscription mode is for your own personal use. If you distribute this, or run it for other people,
+> use API keys. See <https://code.claude.com/docs/en/legal-and-compliance>.
+
+**Without Claude Code, or at its limit,** the role moves to its fallback model with a note about the work
+already done. `factory-graph status ID` shows which model did each step. If every model of a role is
+unavailable, the ticket waits (`limit_cooldown_s`) and tries again; after `limit_waits` tries it asks you.
+If waiting cannot help (no login, no key, unknown model) it asks at once: sign in and answer, or set the key,
+restart the worker and answer.
+
+**Claude with an API key** is opt-in, so that a subscription limit never starts billing a key by surprise:
+
+```toml
+# ~/.config/factory-graph/config.toml
+[roles.review]
+models = ["anthropic/claude-opus-5-6", "opencode-go/glm-5.3"]
+```
+
+```sh
+ant auth login   # or set ANTHROPIC_API_KEY, ant CLI: https://platform.claude.com/docs/en/cli-sdks-libraries/cli/quickstart
+```
+
+To use the `ant` login instead of a key, also set `credentials = "sdk"` under `[providers.anthropic]`.
+
+## Use
+
+```sh
+factory-graph add "Reject empty names" --repo ~/code/app --check "make test" \
+    --details "POST /users accepts an empty name. It must answer 422."
+factory-graph run --drain            # work until the queue is empty; --once for one ticket; neither: keep running
+factory-graph list
+factory-graph status t-1a2b3c4d
+factory-graph answer t-1a2b3c4d "Use 422, not 400"
+factory-graph retry t-1a2b3c4d       # or cancel
+factory-graph priority t-1a2b3c4d high
+```
+
+Prefix with `uv run`, or activate `.venv`. You can start several workers; each ticket is worked on by one.
+
+- `add` uses the current directory when you leave out `--repo`. It also takes `--priority high|normal|low`
+  and `--details-file FILE` (`-` reads standard input).
+- `answer` and `retry` put the ticket back in the queue. A worker has to be running to pick it up.
+- `status ID` says why a ticket waits or failed. `config` prints the settings in effect.
+- `run --poll SECONDS` sets how often an idle worker looks for tickets.
+- Exit codes: 0 fine, 1 error, 2 wrong usage, 3 when `run --once` or `--drain` ends with tickets that
+  need you, failed, or wait for a provider.
+
+States: `queued`, `running`, `needs_you`, `failed`, `done`, `cancelled`. `done` means the commit was found on
+the integration branch, not that a model said so.
+
+When a ticket asks after too many rejections, your answer goes to the builder as guidance and allows more
+rounds. Answering `abandon` ends the ticket as failed.
+
+Always give a ticket checks (`--check`, or `checks` for the repository in your config). They run on an
+exact copy of what would be committed, without ignored files, so they must install or find their own
+dependencies. Each check starts in the root of that copy. Without checks, only the reviewer stands between the model and the branch.
+
+Accepted work lands on `dev` (`[git] integration_branch`), which is created if missing. Nothing is
+pushed, and your checkout is not touched. If `dev` is checked out somewhere, the ticket asks you to
+run one `git merge --ff-only` command instead of moving the branch under you.
+
+Each ticket gets a `factory/...` branch in your repository and a worktree in the state directory. Both are
+removed when the ticket is done, and kept when it fails or waits, so you can look at the work. Prefer to
+let the factory change it: before it merges, it resets unfinished edits there. What it discards is saved as a
+commit under `refs/factory-graph/discarded/`; a `retry` that drops a pending merge does the same. These refs hold unreviewed work,
+appear in `git log --all` and would go along with `git push --mirror`. To delete them all:
+
+```sh
+git for-each-ref --format='delete %(refname)' refs/factory-graph/discarded | git update-ref --stdin
+```
+
+## Configuration
+
+`src/factory_graph/defaults.toml` holds every setting. Override any of them in
+`~/.config/factory-graph/config.toml` (or `--config`, `$FACTORY_GRAPH_CONFIG`). Unknown keys are errors.
+Nothing is read from the repository being worked on. Queue, checkpoints, sessions and worktrees live in
+`~/.local/state/factory-graph` (or `--state-dir`, `$FACTORY_GRAPH_STATE`).
+
+```toml
+[repos."/srv/code/app"]
+checks = ["make test"]
+network = true                       # off by default
+extra_ro_paths = ["~/.cargo/bin"]    # tools outside /usr; put on PATH. Never a directory that holds tokens
+```
+
+## How it works
+
+```
+prepare → plan → [product] → [architect] → [design] → build → checks → [qa] → [security] → [release]
+        → review → commit → merge the integration branch → checks again → integrate
+```
+
+The lead picks the optional roles. A rejection or a failing check goes back to build with the findings,
+and every verifier then runs again; after `build_rounds` it asks you. Verdicts belong to one exact file
+tree, and only that tree can be committed. A verdict that cannot be parsed, or an "accept" that lists a
+major finding, is never an accept. A merge conflict goes back to build and through review again.
+Roles can propose follow-up tickets; they are queued with low priority, up to a limit.
+
+`DESIGN.md` has the full rules and the reasons.
+
+## Adding a harness
+
+A harness runs one role on one task in one directory. Workflow steps know only this interface
+(`contracts.py`):
+
+```python
+class Harness(Protocol):
+    name: str
+    def capabilities(self) -> Capabilities: ...
+    def run(self, request: RoleRequest) -> RoleResult: ...
+```
+
+`RoleRequest` has the role's instructions, the task, the directory, the access (`read`, `verify`,
+`write`), the expected output, a session id and the model. `RoleResult` has a status (`ok`, `failed`,
+`limit`, `timeout`), the text, the validated output and the usage. Three rules:
+
+1. Return a status for model or tool trouble; do not raise. `limit` is the only status that moves the
+   role to the next model.
+2. Enforce `request.access` yourself and say so in `capabilities()`. A harness that does not is refused.
+3. The same `session_id` again means "continue that run", never "start a second one".
+
+Write one module with a factory, and name it in your config. No workflow code changes:
+
+```python
+# my_harness.py, importable from the environment factory-graph runs in
+def create(provider, settings, deps):   # deps: state_dir, secret(), redact(), diff(), checks
+    return MyHarness(deps)
+```
+
+```toml
+[harnesses]
+mine = "my_harness:create"
+
+[providers.local]
+harness = "mine"
+
+[roles.qa]
+models = ["local/some-model"]
+```
+
+Another OpenAI-compatible endpoint needs no code: add a `[providers.NAME]` with `kind = "openai"`,
+`base_url` and `api_key_env`. A role's `effort` reaches such a provider only with
+`supports_reasoning_effort = true`, because some reject the setting. `--harness NAME` limits a run to one harness: `native` means "without Claude
+Code", `fake` makes no model calls.
+
+## Security
+
+What is enforced by code:
+
+- File tools stay inside the ticket's worktree: no `..`, symlinks, hard-linked writes or `.git`.
+- Reviewing roles have no write tools and no commands. QA's writes are thrown away.
+- Commands run in bubblewrap: no home directory, no other repositories, no network by default, a clean
+  environment, a time limit and an output limit. Without `bwrap` nothing runs, unless you set
+  `[sandbox] mode = "off"`.
+- API keys are never passed to a command or a harness process, and are redacted from logs, sessions and
+  checkpoints.
+- Git calls outside the sandbox ignore hooks, filters, merge drivers and `textconv`, because the files they
+  touch were written by a model. Nothing is fetched or pushed.
+- A `.git` that a model creates inside the worktree is moved to `quarantine/` in the state directory. Its
+  configuration could otherwise start a program when you type `git status` there.
+
+What this does **not** protect you from:
+
+- **Claude Code runs outside our sandbox, as you.** Its roles get only its read, search and glob tools under
+  its own `--restricted` mode, which limits them to the worktree. That protection is Claude Code's.
+- Bugs in the kernel or in bubblewrap.
+- Heavy use of CPU, memory, disk or processes. Only time and output are limited.
+- Anything readable in `/usr`, `/etc` and your `extra_ro_paths`.
+- Your code being sent to the model providers you configure.
+- With `network = true`: a command can send the worktree anywhere, and can reach services on this machine
+  that listen on localhost or on abstract Unix sockets.
+- Other programs running as you. They can read the worker's memory and its original environment, keys
+  included, like those of any program you start.
+- Text in a repository or ticket that talks a role into bad work within its access.
+- A worktree whose worker is running or was killed. Look at it with git only after the ticket stops, and
+  only from its root: a model can also lay out a directory as a bare repository.
+- Secrets that you write directly into a custom provider's table. Use `api_key_env`.
+- Bad code that the review misses and that you later run outside the sandbox. Read the branch before you
+  merge it.
+- With `mode = "off"`: everything. Commands can do whatever you can, including reading the worker's keys.
+
+## Limitations
+
+- Linux only. Repositories that use Git LFS or other `filter=` attributes are refused.
+- `git` does not work inside commands and checks: the main repository is hidden from them.
+- If you add a `filter=` attribute to the integration branch while a ticket is in progress, build is told to
+  remove it. Look for that in the ticket's diff.
+- `cancel` takes effect between steps, not in the middle of one.
+
+## Tests and what they do not cover
+
+`make test` runs everything: no network, no keys, no model calls. The harnesses are tested with fake model
+clients and a stand-in `claude` command.
+
+Tried with a real model: the Claude Code harness, on a subscription login, with a few small runs (Claude
+Code 2.1.358, Haiku). It returned a valid rejection for a planted bug, could not read outside the worktree,
+and a hostile repository's hooks and settings did not run. One whole ticket also went from plan to
+integration with Haiku as lead and reviewer and a scripted builder: three justified rejections, a question,
+an answer, an accept.
+
+**Not tried with a real model:**
+
+- a ticket built by a model;
+- the default `opus` model;
+- the native harness, with OpenCode Go or with the Anthropic API;
+- `opencode-go/qwen3.7-plus` in particular: the provider lists it only for its Messages API, and the default
+  configuration calls it through chat completions;
+- how either provider, or Claude Code, words a reached limit. An unrecognised message ends that role as
+  failed and asks you, instead of moving to the fallback model.

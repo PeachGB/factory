@@ -1,0 +1,722 @@
+"""The only place that wires implementations together."""
+from __future__ import annotations
+
+import dataclasses
+import json
+import os
+import re
+import shutil
+import time
+from collections.abc import Callable, Mapping
+from pathlib import Path
+from typing import Any
+
+# Must happen before langgraph is imported (graph imports langgraph).
+os.environ["LANGCHAIN_TRACING_V2"] = "false"
+os.environ["LANGSMITH_TRACING"] = "false"
+os.environ["LANGCHAIN_TRACING"] = "false"
+
+from langgraph.checkpoint.memory import InMemorySaver
+
+from . import graph, proc
+from .config import Config, load, load_prompt
+from .contracts import (
+    OUTPUT_MODELS,
+    Access,
+    Checks,
+    CommandResult,
+    DiffResult,
+    Harness,
+    HarnessDeps,
+    ModelRef,
+    Output,
+    RoleResult,
+    Status,
+    Usage,
+    Workspace,
+    WorkspaceError,
+    WorkspaceInfo,
+)
+from .fake_workspace import FakeWorkspace
+from .gitflow import GitWorkspace
+from .harness import claude_code as claude_code_module
+from .harness.fake import FakeHarness
+from .harness.fallback import FallbackHarness
+from .harness.registry import build_harnesses, load_harness
+from .queue import Ticket, TicketQueue
+from .sandbox import SandboxRunner, SandboxSettings
+from .secrets import SecretStore
+
+
+class AppError(RuntimeError):
+    """Wiring or configuration error raised before work is claimed."""
+
+
+_ACCESS_RANK = {Access.READ: 0, Access.VERIFY: 1, Access.WRITE: 2}
+
+
+def _access_rank(access: Any) -> int:
+    try:
+        return _ACCESS_RANK[Access(access)]
+    except (ValueError, KeyError):
+        return 2
+
+
+def resolve_git_repo(repo: str | Path) -> str:
+    """Return the absolute real path of a git work tree or raise AppError."""
+    raw = os.fspath(repo)
+    real = os.path.realpath(raw)
+    if not os.path.isdir(real):
+        raise AppError(f"not a git work tree: {raw}")
+    git = shutil.which("git")
+    if not git:
+        raise AppError("git is not available")
+    env = {
+        "PATH": os.environ.get("PATH", "/usr/local/bin:/usr/bin:/bin"),
+        "HOME": os.environ.get("HOME", "/tmp"),
+    }
+    try:
+        result = proc.run(
+            [git, "-C", real, "rev-parse", "--is-inside-work-tree"],
+            env=env, timeout_s=10.0, max_output=4096,
+        )
+    except OSError as exc:
+        raise AppError(f"not a git work tree: {raw}") from exc
+    output = result.stdout.decode("utf-8", "replace").strip()
+    if result.timed_out or result.exit_code != 0 or output != "true":
+        raise AppError(f"not a git work tree: {raw}")
+    return real
+
+
+class _TrackingWorkspace:
+    """Delegates Workspace calls and remembers prepared worktrees for harness callbacks."""
+
+    def __init__(self, inner: Workspace) -> None:
+        self.inner = inner
+        self._prepared: dict[Path, tuple[WorkspaceInfo, Path]] = {}
+        self._last: tuple[WorkspaceInfo, Path] | None = None
+
+    def prepare(self, ticket_id: str, title: str, repo: Path) -> WorkspaceInfo:
+        info = self.inner.prepare(ticket_id, title, repo)
+        entry = (info, Path(repo))
+        self._prepared[Path(info.path)] = entry
+        self._last = entry
+        return info
+
+    def lookup(self, cwd: Path | str) -> tuple[WorkspaceInfo, Path] | None:
+        key = Path(cwd)
+        found = self._prepared.get(key)
+        if found is not None:
+            return found
+        try:
+            resolved = key.resolve()
+        except OSError:
+            resolved = key
+        found = self._prepared.get(resolved)
+        if found is not None:
+            return found
+        for path, entry in self._prepared.items():
+            if str(path) == str(key) or str(path) == str(resolved):
+                return entry
+        return None
+
+    def snapshot(self, ws: WorkspaceInfo) -> str:
+        return self.inner.snapshot(ws)
+
+    def diff(
+        self, ws: WorkspaceInfo, path: str | None = None, max_chars: int = 200_000,
+    ) -> DiffResult:
+        return self.inner.diff(ws, path, max_chars=max_chars)
+
+    def export(self, ws: WorkspaceInfo, tree: str):
+        return self.inner.export(ws, tree)
+
+    def commit(self, ws: WorkspaceInfo, message: str, expected_tree: str) -> str:
+        return self.inner.commit(ws, message, expected_tree)
+
+    def abort_merge(self, ws: WorkspaceInfo) -> None:
+        abort = getattr(self.inner, "abort_merge", None)
+        if callable(abort):
+            abort(ws)
+
+    def secure(self, ws: WorkspaceInfo) -> tuple[str, ...]:
+        secure = getattr(self.inner, "secure", None)
+        if callable(secure):
+            return tuple(secure(ws) or ())
+        return ()
+
+    def merge_integration(self, ws: WorkspaceInfo):
+        return self.inner.merge_integration(ws)
+
+    def integrate(self, ws: WorkspaceInfo):
+        return self.inner.integrate(ws)
+
+    def is_integrated(self, ws: WorkspaceInfo, sha: str) -> bool:
+        return self.inner.is_integrated(ws, sha)
+
+    def cleanup(self, ws: WorkspaceInfo, sha: str) -> None:
+        self.inner.cleanup(ws, sha)
+
+
+class _QueueFollowUps:
+    def __init__(self, queue: TicketQueue) -> None:
+        self.queue = queue
+
+    def add(self, parent_id: str, key: str, title: str, details: str) -> str:
+        return self.queue.add_followup(parent_id, key, title, details)
+
+
+class _MemoryFollowUps:
+    def __init__(self) -> None:
+        self.records: list[dict[str, str]] = []
+
+    def add(self, parent_id: str, key: str, title: str, details: str) -> str:
+        ticket_id = f"dry-followup-{len(self.records) + 1}"
+        self.records.append({
+            "parent_id": parent_id,
+            "key": key,
+            "title": title,
+            "details": details,
+            "ticket_id": ticket_id,
+        })
+        return ticket_id
+
+
+class _NoChecks:
+    def run(self, command: str, cwd: Path, access: Access, timeout_s: int) -> CommandResult:
+        return CommandResult(
+            exit_code=None, output="", error="checks are not available in a dry run",
+        )
+
+
+class _RoutingChecks:
+    def __init__(self, app: App) -> None:
+        self.app = app
+
+    def run(
+        self, command: str, cwd: Path, access: Access, timeout_s: int,
+    ) -> CommandResult:
+        return self.app._checks_for_workspace(Path(cwd)).run(
+            command, cwd, access, timeout_s,
+        )
+
+
+def _primary_ref(config: Config, role: str) -> ModelRef:
+    role_config = config.roles[role]
+    if not role_config.models:
+        raise AppError(f"role {role!r} has no models")
+    first = role_config.models[0]
+    return ModelRef(provider=first.provider, model=first.model, effort=role_config.effort)
+
+
+class App:
+    def __init__(
+        self,
+        config: Config,
+        state_dir: str | Path,
+        *,
+        harness: str | Harness | None = None,
+        workspace: Workspace | None = None,
+        checks: Checks | None = None,
+        queue: TicketQueue | None = None,
+        env: Mapping[str, str] | None = None,
+        clock: Callable[[], float] | None = None,
+    ) -> None:
+        self.config = config
+        self.state_dir = Path(state_dir)
+        self.state_dir.mkdir(mode=0o700, parents=True, exist_ok=True)
+        os.chmod(self.state_dir, 0o700)
+        for name in ("sessions", "logs"):
+            directory = self.state_dir / name
+            directory.mkdir(mode=0o700, exist_ok=True)
+            os.chmod(directory, 0o700)
+        self.env = os.environ if env is None else env
+        self.queue = queue
+        self._clock = clock or time.monotonic
+        self._checks_override = checks
+        self._sandbox_cache: dict[str, SandboxRunner] = {}
+
+        self.secrets = SecretStore()
+        key_names: set[str] = set()
+        for provider in config.providers.values():
+            if provider.api_key_env:
+                key_names.add(provider.api_key_env)
+            if provider.credentials == "sdk":
+                key_names.update(("ANTHROPIC_API_KEY", "ANTHROPIC_AUTH_TOKEN"))
+        self.secrets.take(sorted(key_names))
+
+        inner = workspace or GitWorkspace(self.state_dir, config.git.integration_branch)
+        self.workspace = _TrackingWorkspace(inner)
+        self.follow_ups = (
+            _QueueFollowUps(queue) if queue is not None else _MemoryFollowUps()
+        )
+        self._harness_deps = HarnessDeps(
+            state_dir=self.state_dir,
+            secret=self.secrets.get,
+            redact=self.secrets.redact,
+            diff=self._harness_diff,
+            checks=_RoutingChecks(self),
+        )
+        self._filter_harness, filter_providers = self._filter_for_harness(harness)
+        self._provider_harnesses = self._build_provider_harnesses(harness)
+        self._role_models = self._select_role_models(filter_providers)
+        self._shared_down: dict[str, float] = {}
+        self.role_harnesses = self._build_role_harnesses()
+        self.primary_models = {
+            role: ModelRef(
+                models[0].provider,
+                models[0].model,
+                effort=config.roles[role].effort,
+            )
+            for role, models in self._role_models.items()
+        }
+        self._prompts = {role: load_prompt(role) for role in config.roles}
+        self._validate_access()
+
+    def _filter_for_harness(
+        self, harness: str | Harness | None,
+    ) -> tuple[str | None, set[str] | None]:
+        if not isinstance(harness, str) or harness == "fake":
+            return None, None
+        if harness not in self.config.harnesses:
+            return None, None
+        used = {
+            name
+            for name, provider in self.config.providers.items()
+            if provider.harness == harness
+        }
+        if used:
+            return harness, used
+        return None, None
+
+    def _select_role_models(
+        self, filter_providers: set[str] | None,
+    ) -> dict[str, tuple[ModelRef, ...]]:
+        result: dict[str, tuple[ModelRef, ...]] = {}
+        for role, role_config in self.config.roles.items():
+            models = tuple(
+                model for model in role_config.models
+                if filter_providers is None or model.provider in filter_providers
+            )
+            if not models:
+                if self._filter_harness is not None:
+                    raise AppError(
+                        f"harness {self._filter_harness!r} leaves role {role!r} "
+                        "with no models"
+                    )
+                raise AppError(f"role {role!r} has no models")
+            result[role] = models
+        return result
+
+    def _build_provider_harnesses(
+        self, harness: str | Harness | None,
+    ) -> dict[str, Harness]:
+        providers = self.config.providers
+        if harness is not None and not isinstance(harness, str):
+            return {name: harness for name in providers}
+        if harness == "fake":
+            fake = FakeHarness()
+            return {name: fake for name in providers}
+        if harness is not None:
+            if harness not in self.config.harnesses:
+                raise AppError(f"unknown harness: {harness}")
+            used = {
+                name
+                for name, provider in providers.items()
+                if provider.harness == harness
+            }
+            if used:
+                try:
+                    return build_harnesses(self.config, self._harness_deps)
+                except Exception as exc:
+                    raise AppError(self.secrets.redact(
+                        f"could not build harnesses: {type(exc).__name__}: {exc}"
+                    )) from exc
+            spec = self.config.harnesses[harness]
+            result: dict[str, Harness] = {}
+            for name, provider in providers.items():
+                settings = {
+                    key: value
+                    for key, value in dict(provider).items()
+                    if value is not None
+                }
+                settings["harness"] = harness
+                try:
+                    result[name] = load_harness(spec, name, settings, self._harness_deps)
+                except Exception as exc:
+                    raise AppError(self.secrets.redact(
+                        f"harness {harness!r} failed for provider {name!r}: "
+                        f"{type(exc).__name__}: {exc}"
+                    )) from exc
+            return result
+        try:
+            return build_harnesses(self.config, self._harness_deps)
+        except Exception as exc:
+            raise AppError(self.secrets.redact(
+                f"could not build harnesses: {type(exc).__name__}: {exc}"
+            )) from exc
+
+    def _build_role_harnesses(self) -> dict[str, Harness]:
+        result: dict[str, Harness] = {}
+        for role, role_config in self.config.roles.items():
+            chain: list[tuple[ModelRef, Harness]] = []
+            for model in self._role_models[role]:
+                harness = self._provider_harnesses.get(model.provider)
+                if harness is None:
+                    raise AppError(
+                        f"role {role!r} uses provider {model.provider!r} with no harness"
+                    )
+                chain.append((
+                    ModelRef(
+                        provider=model.provider,
+                        model=model.model,
+                        effort=role_config.effort,
+                    ),
+                    harness,
+                ))
+            result[role] = FallbackHarness(
+                chain,
+                self.config.harness.max_handovers,
+                self.config.harness.limit_cooldown_s,
+                records_dir=self.state_dir / "handovers",
+                redact=self.secrets.redact,
+                down_until=self._shared_down,
+                clock=self._clock,
+            )
+        return result
+
+    def _validate_access(self) -> None:
+        for role, role_config in self.config.roles.items():
+            required = role_config.access
+            for model in self._role_models[role]:
+                harness = self._provider_harnesses.get(model.provider)
+                if harness is None:
+                    raise AppError(
+                        f"role {role!r} uses provider {model.provider!r} with no harness"
+                    )
+                try:
+                    capabilities = harness.capabilities()
+                except Exception as exc:
+                    raise AppError(
+                        f"harness for role {role!r} failed capabilities check: "
+                        f"{type(exc).__name__}: {exc}"
+                    ) from exc
+                if not capabilities.enforces_access:
+                    raise AppError(
+                        f"harness for role {role!r} cannot enforce access "
+                        f"{required.value!r}"
+                    )
+                max_access = getattr(capabilities, "max_access", Access.WRITE)
+                if _access_rank(required) > _access_rank(max_access):
+                    raise AppError(
+                        f"role {role!r} requires access {required.value!r}, but "
+                        f"harness for provider {model.provider!r} supports at most "
+                        f"{Access(max_access).value!r}"
+                    )
+
+    def redact(self, text: str) -> str:
+        return self.secrets.redact(text)
+
+    def redact_obj(self, value: Any) -> Any:
+        return self.secrets.redact_obj(value)
+
+    def _repo_key(self, repo: str | None) -> str | None:
+        if not repo:
+            return None
+        candidates = [str(repo)]
+        try:
+            candidates.append(os.path.realpath(str(repo)))
+        except OSError:
+            pass
+        for candidate in candidates:
+            if candidate in self.config.repos:
+                return candidate
+        return None
+
+    def _sandbox_settings(self, repo: str | None) -> SandboxSettings:
+        key = self._repo_key(repo)
+        global_extra = tuple(self.config.sandbox.extra_ro_paths)
+        if key is not None:
+            repo_config = self.config.repos[key]
+            network = (
+                self.config.sandbox.network
+                if repo_config.network is None
+                else repo_config.network
+            )
+            extra_ro_paths = global_extra + tuple(repo_config.extra_ro_paths)
+        else:
+            network = self.config.sandbox.network
+            extra_ro_paths = global_extra
+        return SandboxSettings(
+            mode=self.config.sandbox.mode,
+            network=network,
+            extra_ro_paths=extra_ro_paths,
+            command_timeout_s=self.config.sandbox.command_timeout_s,
+            max_output_chars=self.config.sandbox.max_output_chars,
+        )
+
+    def _sandbox_for_repo(self, repo: str | None) -> SandboxRunner:
+        key = self._repo_key(repo)
+        cache_key = key if key is not None else "<global>"
+        runner = self._sandbox_cache.get(cache_key)
+        if runner is None:
+            runner = SandboxRunner(
+                self._sandbox_settings(repo), self.state_dir, self.secrets.redact,
+            )
+            self._sandbox_cache[cache_key] = runner
+        return runner
+
+    def checks_for(self, repo: str | None) -> Checks:
+        if self._checks_override is not None:
+            return self._checks_override
+        return self._sandbox_for_repo(repo)
+
+    def checks_for_ticket(self, ticket: Ticket) -> list[str]:
+        if ticket.checks:
+            return list(ticket.checks)
+        key = self._repo_key(ticket.repo)
+        if key is not None:
+            return list(self.config.repos[key].checks)
+        return []
+
+    def _checks_for_workspace(self, cwd: Path) -> Checks:
+        found = self.workspace.lookup(cwd)
+        repo = str(found[1]) if found is not None else None
+        return self.checks_for(repo)
+
+    def _harness_diff(self, cwd: Path, path: str | None) -> DiffResult:
+        found = self.workspace.lookup(cwd)
+        if found is None:
+            raise WorkspaceError(f"workspace was not prepared for {cwd}")
+        info, _repo = found
+        return self.workspace.diff(
+            info, path=path, max_chars=self.config.limits.max_diff_chars,
+        )
+
+    def prepare_workspace(
+        self, ticket_id: str, title: str, repo: str | Path | None,
+    ) -> WorkspaceInfo:
+        if repo is None or not str(repo).strip():
+            raise WorkspaceError("ticket has no repository")
+        return self.workspace.prepare(ticket_id, title, Path(str(repo)))
+
+    def graph_deps(self, ticket: Ticket) -> graph.GraphDeps:
+        return graph.GraphDeps(
+            harness_for=lambda role: self.role_harnesses[role],
+            model_for=lambda role: self.primary_models[role],
+            prompt_for=lambda role: self._prompts[role],
+            workspace=self.workspace,
+            checks=self.checks_for(ticket.repo),
+            follow_ups=self.follow_ups,
+            limits=self.config.limits,
+            check_timeout_s=self.config.sandbox.command_timeout_s,
+            roles=self.config.roles,
+            redact=self.redact,
+        )
+
+    def sandbox_self_test(self) -> CommandResult:
+        runner = SandboxRunner(
+            self._sandbox_settings(None), self.state_dir, self.secrets.redact,
+        )
+        return runner.self_test()
+
+    def preflight_sandbox(self) -> None:
+        if self.config.sandbox.mode != "required":
+            return
+        result = self.sandbox_self_test()
+        if result.exit_code == 0 and result.error is None:
+            return
+        detail = result.error or result.output or "sandbox self-test failed"
+        raise AppError(self.secrets.redact(
+            f"sandbox is required but unavailable: {detail}. "
+            'Fix: install bubblewrap (bwrap), or set [sandbox] mode = "off" '
+            "in your config to run commands unsandboxed."
+        ))
+
+    def preflight_git(self) -> None:
+        status = self._git_status()
+        if not status["ok"]:
+            raise AppError(self.secrets.redact(f"git check failed: {status['detail']}"))
+
+    def preflight(self) -> None:
+        self.preflight_sandbox()
+        self.preflight_git()
+
+    def _git_status(self) -> dict[str, Any]:
+        path = shutil.which("git")
+        if not path:
+            return {"ok": False, "detail": "git not found on PATH"}
+        env = {
+            "PATH": os.environ.get("PATH", "/usr/local/bin:/usr/bin:/bin"),
+            "HOME": os.environ.get("HOME", "/tmp"),
+        }
+        try:
+            result = proc.run(
+                [path, "--version"], env=env, timeout_s=10.0, max_output=4096,
+            )
+        except OSError as exc:
+            return {"ok": False, "detail": self.secrets.redact(
+                f"git unavailable: {type(exc).__name__}"
+            )}
+        if result.timed_out:
+            return {"ok": False, "detail": "git --version timed out"}
+        if result.exit_code != 0:
+            return {"ok": False, "detail": "git --version failed"}
+        lines = (result.stdout + result.stderr).decode(
+            "utf-8", "replace",
+        ).strip().splitlines()
+        detail = lines[0] if lines else "git available"
+        match = re.search(r"git version (\d+)\.(\d+)", detail)
+        if match is None:
+            match = re.match(r"(\d+)\.(\d+)", detail.strip())
+        if match is None:
+            return {
+                "ok": False,
+                "detail": self.secrets.redact(
+                    f"could not determine git version from: {detail}"
+                ),
+            }
+        major, minor = int(match.group(1)), int(match.group(2))
+        if (major, minor) < (2, 44):
+            return {
+                "ok": False,
+                "detail": self.secrets.redact(
+                    f"git version {major}.{minor} is too old; git >= 2.44 is "
+                    "required (--attr-source and GIT_NO_LAZY_FETCH)"
+                ),
+            }
+        return {"ok": True, "detail": self.secrets.redact(detail)}
+
+    def _claude_status(self, name: str, provider: Any) -> dict[str, Any]:
+        binary = provider.binary or "claude"
+        path = binary if os.path.isabs(binary) else shutil.which(binary)
+        exists = bool(path and os.path.isfile(path) and os.access(path, os.X_OK))
+        signed_in = False
+        if exists and path:
+            try:
+                result = proc.run(
+                    [str(path), "auth", "status", "--json"],
+                    env=claude_code_module._filtered_env(),
+                    cwd=self.state_dir,
+                    timeout_s=10.0,
+                    max_output=64_000,
+                )
+            except OSError:
+                result = None
+            if result is not None and result.exit_code == 0 and not result.timed_out:
+                try:
+                    parsed = json.loads(
+                        result.stdout.decode("utf-8", "replace").strip() or "{}",
+                    )
+                except ValueError:
+                    parsed = {}
+                signed_in = (
+                    isinstance(parsed, dict)
+                    and parsed.get("loggedIn") is True
+                    and parsed.get("authMethod") == "claude.ai"
+                )
+        return {
+            "provider": name,
+            "binary_exists": exists,
+            "signed_in": signed_in,
+        }
+
+    def doctor_report(self) -> dict[str, Any]:
+        sandbox_result = self.sandbox_self_test()
+        sandbox_ok = sandbox_result.exit_code == 0 and sandbox_result.error is None
+        sandbox_detail = (
+            sandbox_result.output if sandbox_ok
+            else self.secrets.redact(
+                sandbox_result.error or sandbox_result.output or "self-test failed"
+            )
+        )
+        keys = []
+        for name, provider in self.config.providers.items():
+            if provider.api_key_env:
+                keys.append({
+                    "provider": name,
+                    "env": provider.api_key_env,
+                    "status": "present" if self.secrets.has(provider.api_key_env) else "missing",
+                })
+        claude_providers = [
+            self._claude_status(name, provider)
+            for name, provider in self.config.providers.items()
+            if provider.harness == "claude-code"
+        ]
+        roles = [
+            {
+                "role": name,
+                "models": [str(model) for model in role.models],
+                "access": role.access.value,
+                "output": role.output.value,
+            }
+            for name, role in self.config.roles.items()
+        ]
+        return {
+            "git": self._git_status(),
+            "sandbox": {
+                "mode": self.config.sandbox.mode,
+                "ok": sandbox_ok,
+                "detail": sandbox_detail,
+            },
+            "keys": keys,
+            "claude_code": claude_providers,
+            "roles": roles,
+        }
+
+
+def _dry_run_build(workspace: FakeWorkspace) -> Callable[[Any], RoleResult]:
+    def build(request: Any) -> RoleResult:
+        workspace.touch()
+        payload = {
+            "summary": f"Dry-run change for {request.ticket_id}",
+            "files_changed": ["dry-run.txt"],
+            "checks_run": [],
+            "risks": [],
+            "follow_ups": [],
+        }
+        model = OUTPUT_MODELS[Output.REPORT]
+        output = model.model_validate(payload).model_dump(mode="json")
+        return RoleResult(
+            status=Status.OK,
+            text=payload["summary"],
+            output=output,
+            session_id=request.session_id,
+            usage=Usage(),
+            model=request.model.model,
+        )
+    return build
+
+
+def dry_run(title: str, config: Config, *, details: str = "") -> dict[str, Any]:
+    """Run the whole graph with a fake harness and in-memory workspace."""
+    workspace = FakeWorkspace()
+    fake = FakeHarness(script={("build", 0): _dry_run_build(workspace)})
+    follow_ups = _MemoryFollowUps()
+    deps = graph.GraphDeps(
+        harness_for=lambda role: fake,
+        model_for=lambda role: _primary_ref(config, role),
+        prompt_for=lambda role: load_prompt(role),
+        workspace=workspace,
+        checks=_NoChecks(),
+        follow_ups=follow_ups,
+        limits=config.limits,
+        check_timeout_s=config.sandbox.command_timeout_s,
+        roles=config.roles,
+        redact=lambda text: text,
+    )
+    compiled = graph.build_graph(deps, InMemorySaver())
+    state = graph.initial_state("dry-run", 0, title, details, "dry-run", [])
+    config_data = graph.thread_config("dry-run", 0)
+    result_state = compiled.invoke(state, config_data, durability="sync")
+    outcome = graph.outcome(result_state)
+    result = result_state.get("result") if isinstance(result_state, dict) else None
+    status = "integrated" if outcome and outcome[0] == "integrated" else "failed"
+    sha = outcome[1] if outcome and outcome[0] == "integrated" else None
+    return {
+        "status": status,
+        "sha": sha,
+        "result": result,
+        "requests": len(fake.requests),
+        "follow_ups": follow_ups.records,
+    }

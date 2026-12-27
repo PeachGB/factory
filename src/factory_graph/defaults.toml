@@ -1,0 +1,81 @@
+[providers.claude-code]
+harness = "claude-code"
+
+[providers.anthropic]
+kind = "anthropic"
+api_key_env = "ANTHROPIC_API_KEY"
+
+[providers.opencode-go]
+kind = "openai"
+base_url = "https://opencode.ai/inference/go/openai/v1"
+api_key_env = "OPENCODE_API_KEY"
+session_header = "x-opencode-session"
+
+[harness]
+max_handovers = 2
+limit_cooldown_s = 600
+
+[harnesses]
+native = "factory_graph.harness.native:create"
+claude-code = "factory_graph.harness.claude_code:create"
+
+[roles.lead]
+models = ["claude-code/opus", "opencode-go/glm-5.3"]
+effort = "high"
+access = "read"
+
+[roles.architect]
+models = ["claude-code/opus", "opencode-go/glm-5.3"]
+effort = "high"
+access = "read"
+
+[roles.review]
+models = ["claude-code/opus", "opencode-go/glm-5.3"]
+effort = "high"
+access = "read"
+
+[roles.security]
+models = ["claude-code/opus", "opencode-go/step-5"]
+effort = "high"
+access = "read"
+
+[roles.build]
+models = ["opencode-go/deepseek-v4.1-flash"]
+access = "write"
+
+[roles.release]
+models = ["opencode-go/deepseek-v4.1-flash"]
+access = "read"
+
+[roles.qa]
+models = ["opencode-go/glm-5.3"]
+access = "verify"
+
+[roles.product]
+models = ["opencode-go/glm-5.3"]
+access = "read"
+
+[roles.design]
+models = ["opencode-go/qwen3.7-plus", "opencode-go/glm-5.3"]
+access = "read"
+
+[sandbox]
+mode = "required"
+network = false
+extra_ro_paths = []
+command_timeout_s = 600
+max_output_chars = 30000
+
+[limits]
+build_rounds = 3
+conflict_rounds = 2
+followups_per_ticket = 5
+followup_depth = 1
+max_diff_chars = 200000
+crash_claims = 3
+limit_waits = 24
+
+[git]
+integration_branch = "dev"
+
+[repos]

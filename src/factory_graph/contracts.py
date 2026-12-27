@@ -1,0 +1,277 @@
+"""Contracts shared by every module. The graph depends only on this file and on
+the ports below (Harness, Workspace, FollowUps, Checks); implementations are
+wired together in one place (app.py).
+
+Nothing here may import langgraph, a model SDK, or another factory_graph module.
+"""
+from __future__ import annotations
+
+from contextlib import AbstractContextManager
+from dataclasses import dataclass, field
+from enum import StrEnum
+from pathlib import Path
+from typing import Any, Callable, Literal, Mapping, Protocol, runtime_checkable
+
+from pydantic import BaseModel, ConfigDict, Field
+
+
+# --- harness ---------------------------------------------------------------
+
+class Access(StrEnum):
+    """What a role may do in the worktree. Enforced by the harness, not by the prompt."""
+    READ = "read"      # read/search/diff only; no commands, no writes
+    VERIFY = "verify"  # READ + commands whose writes are discarded
+    WRITE = "write"    # VERIFY + file edits and commands that change the worktree
+
+
+class Output(StrEnum):
+    """The structured output a role must finish with."""
+    REPORT = "report"
+    PLAN = "plan"
+    VERDICT = "verdict"
+
+
+class Status(StrEnum):
+    OK = "ok"
+    FAILED = "failed"    # ran and could not produce a valid result; retrying on another model is not implied
+    LIMIT = "limit"      # this model/provider is unavailable now (usage limit, billing, outage, no key)
+    TIMEOUT = "timeout"
+
+
+@dataclass(frozen=True)
+class ModelRef:
+    provider: str            # a key of [providers] in the config
+    model: str               # the exact id sent to that provider
+    effort: str | None = None
+
+    def __str__(self) -> str:
+        return f"{self.provider}/{self.model}"
+
+
+@dataclass(frozen=True)
+class RoleRequest:
+    ticket_id: str
+    role: str
+    instructions: str        # team contract + role prompt (trusted)
+    task: str                # ticket text, plan, feedback (untrusted data)
+    cwd: Path                # the ticket's worktree
+    access: Access
+    output: Output
+    session_id: str          # chosen by the caller and stable across a crash: running the same id again
+                             # must continue (or return) that session, never start a second one
+    model: ModelRef
+    timeout_s: int = 3600
+    max_turns: int = 150
+
+
+@dataclass(frozen=True)
+class Usage:
+    input_tokens: int = 0
+    output_tokens: int = 0
+    cache_read_tokens: int = 0
+
+
+@dataclass(frozen=True)
+class RoleResult:
+    status: Status
+    text: str = ""
+    output: dict[str, Any] | None = None   # validated Plan / Verdict / Report as a plain dict; only when OK
+    session_id: str | None = None
+    usage: Usage = field(default_factory=Usage)
+    model: str = ""                        # the model that actually answered
+    error: str | None = None               # already redacted
+    permanent: bool = False                # only with LIMIT: waiting cannot help, the user has to act
+                                           # (no key, no login, refused credentials, unknown model)
+    handovers: tuple[str, ...] = ()        # "anthropic/claude-opus-5-6 -> opencode-go/glm-5.3: <reason>"
+
+
+@dataclass(frozen=True)
+class Capabilities:
+    enforces_access: bool    # the harness itself blocks writes for READ/VERIFY
+    sandboxed: bool          # commands run in an OS sandbox
+    resume: bool
+    usage: bool
+    max_access: Access = Access.WRITE   # the highest access this harness supports
+
+
+@runtime_checkable
+class Harness(Protocol):
+    """Run one role on one task in one directory. The only thing graph nodes know about agents."""
+    name: str
+
+    def capabilities(self) -> Capabilities: ...
+
+    def run(self, request: RoleRequest) -> RoleResult:
+        """Never raises for model/tool/provider trouble: that is a RoleResult status."""
+        ...
+
+
+# --- structured outputs (strict: unknown keys or missing fields are invalid) --
+
+class _Strict(BaseModel):
+    model_config = ConfigDict(extra="forbid", strict=True)
+
+
+OptionalRole = Literal["product", "architect", "design", "qa", "security", "release"]
+
+
+class FollowUp(_Strict):
+    """Work outside this ticket's scope. The graph queues it; roles have no queue access."""
+    title: str = Field(min_length=1, max_length=200)
+    details: str
+
+
+class Plan(_Strict):
+    summary: str = Field(min_length=1)
+    acceptance_criteria: list[str] = Field(min_length=1)
+    roles: list[OptionalRole]              # build and review always run and are not listed
+    build_task: str = Field(min_length=1)
+    commit_message: str = Field(min_length=1)
+    question: str | None = None            # set only when a human decision is needed first
+    follow_ups: list[FollowUp] = Field(default_factory=list, max_length=5)
+
+
+class Finding(_Strict):
+    severity: Literal["blocker", "major", "minor"]
+    where: str
+    problem: str = Field(min_length=1)
+    fix: str
+
+
+class Verdict(_Strict):
+    verdict: Literal["accept", "reject"]
+    summary: str = Field(min_length=1)
+    findings: list[Finding]
+    checks_run: list[str]
+    follow_ups: list[FollowUp] = Field(default_factory=list, max_length=5)
+
+    def is_accept(self) -> bool:
+        """Accept only when it says so and nothing it reports contradicts it."""
+        return self.verdict == "accept" and not any(f.severity in ("blocker", "major") for f in self.findings)
+
+
+class Report(_Strict):
+    summary: str = Field(min_length=1)
+    files_changed: list[str]
+    checks_run: list[str]
+    risks: list[str]
+    follow_ups: list[FollowUp] = Field(default_factory=list, max_length=5)
+
+
+OUTPUT_MODELS: dict[Output, type[_Strict]] = {
+    Output.PLAN: Plan, Output.VERDICT: Verdict, Output.REPORT: Report,
+}
+
+
+# --- git workspace -----------------------------------------------------------
+
+@dataclass(frozen=True)
+class WorkspaceInfo:
+    path: Path
+    branch: str
+    base_sha: str
+
+
+@dataclass(frozen=True)
+class MergeResult:
+    status: Literal["up_to_date", "merged", "conflict"]
+    files: tuple[str, ...] = ()            # conflicted files
+    detail: str = ""                       # e.g. the ref where discarded edits were saved
+
+
+@dataclass(frozen=True)
+class IntegrationResult:
+    status: Literal["integrated", "moved", "blocked"]
+    sha: str | None = None
+    detail: str = ""
+
+
+@dataclass(frozen=True)
+class DiffResult:
+    """Everything the ticket would land, against its merge base with the integration branch."""
+    files: tuple[str, ...]                 # every changed path, never truncated; empty means "no changes"
+    text: str
+    truncated: bool = False
+
+
+class WorkspaceError(Exception):
+    """The workspace is not safe or not in the expected state. Never means success."""
+
+
+class WorktreeRepairable(WorkspaceError):
+    """The build role can fix this in the worktree: conflict markers left, a filter= attribute, ..."""
+
+
+class Workspace(Protocol):
+    """One worktree and branch per ticket. Every method is idempotent: a node may re-run after a crash."""
+
+    def prepare(self, ticket_id: str, title: str, repo: Path) -> WorkspaceInfo: ...
+    def snapshot(self, ws: WorkspaceInfo) -> str:
+        """Tree hash of everything that would be committed now."""
+        ...
+    def diff(self, ws: WorkspaceInfo, path: str | None = None, max_chars: int = 200_000) -> DiffResult:
+        """Merge base -> current snapshot, untracked files included, attributes ignored; optionally one path."""
+        ...
+    def export(self, ws: WorkspaceInfo, tree: str) -> AbstractContextManager[Path]:
+        """A throwaway directory holding exactly that tree: no .git, no ignored files."""
+        ...
+    def commit(self, ws: WorkspaceInfo, message: str, expected_tree: str) -> str:
+        """Commit exactly expected_tree (concluding a pending merge); WorkspaceError if the tree differs."""
+        ...
+    def secure(self, ws: WorkspaceInfo) -> tuple[str, ...]:
+        """Move every nested .git out of the worktree into the state directory, never following links, so
+        that running git at the worktree's root by hand cannot start a program a model left behind. Returns what was moved,
+        relative to the worktree. The other methods do this themselves before they run git."""
+        ...
+    def abort_merge(self, ws: WorkspaceInfo) -> None:
+        """Drop a pending merge and return to the ticket branch's last commit. No pending merge: do nothing."""
+        ...
+    def merge_integration(self, ws: WorkspaceInfo) -> MergeResult:
+        """Merge the integration branch into the ticket branch. On conflict, leave the markers to resolve."""
+        ...
+    def integrate(self, ws: WorkspaceInfo) -> IntegrationResult:
+        """Fast-forward the integration branch to the ticket branch with a compare-and-swap."""
+        ...
+    def is_integrated(self, ws: WorkspaceInfo, sha: str) -> bool:
+        """Is that commit (from IntegrationResult) in the integration branch? Works after cleanup."""
+        ...
+    def cleanup(self, ws: WorkspaceInfo, sha: str) -> None:
+        """Remove worktree and branch, only when sha is integrated and the branch holds nothing newer."""
+        ...
+
+
+# --- checks and follow-ups -----------------------------------------------------
+
+@dataclass(frozen=True)
+class CommandResult:
+    exit_code: int | None      # None when it timed out or could not start
+    output: str                # stdout+stderr, truncated and redacted
+    timed_out: bool = False
+    error: str | None = None   # why it could not start (e.g. no sandbox available)
+
+
+class Checks(Protocol):
+    def run(self, command: str, cwd: Path, access: Access, timeout_s: int) -> CommandResult: ...
+
+
+class FollowUps(Protocol):
+    def add(self, parent_id: str, key: str, title: str, details: str) -> str:
+        """Add a ticket once per (parent_id, key); returns its id. ValueError when over a limit."""
+        ...
+
+
+# --- what a harness factory receives ----------------------------------------------
+
+@dataclass(frozen=True)
+class HarnessDeps:
+    """Everything a harness may use. app.py builds it; a harness imports no other wiring."""
+    state_dir: Path                          # private; the harness may keep sessions under state_dir/"sessions"
+    secret: Callable[[str], str | None]      # value of a named API key, or None when it is not set
+    redact: Callable[[str], str]
+    diff: Callable[[Path, str | None], DiffResult]   # (worktree, optional path), computed on our side
+    checks: Checks                           # the sandboxed command runner
+
+
+class HarnessFactory(Protocol):
+    """`module:factory` in [harnesses]. Called once per provider that uses the harness."""
+    def __call__(self, provider: str, settings: Mapping[str, Any], deps: HarnessDeps) -> Harness: ...

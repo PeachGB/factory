@@ -1,0 +1,1482 @@
+"""Git worktrees for tickets: every call is argv-only, hostile-worktree safe and idempotent."""
+from __future__ import annotations
+
+import base64
+import hashlib
+import json
+import os
+import re
+import shlex
+import shutil
+import stat
+import tempfile
+import uuid
+from collections.abc import Iterator
+from contextlib import contextmanager
+from dataclasses import dataclass, replace
+from functools import wraps
+from pathlib import Path
+
+from . import proc
+from .contracts import (
+    DiffResult,
+    IntegrationResult,
+    MergeResult,
+    WorkspaceError,
+    WorkspaceInfo,
+    WorktreeRepairable,
+)
+
+# Applied before every git command. They stop config from running a program from the
+# worktree (hooks, fsmonitor, filters/merge drivers are added per call below), stop
+# signing/editors, and never make a network connection.
+_GLOBAL_FLAGS = (
+    "core.hooksPath=/dev/null",
+    "core.fsmonitor=false",
+    "safe.bareRepository=explicit",
+    "submodule.recurse=false",
+    "protocol.allow=never",
+    "commit.gpgSign=false",
+    "gpg.program=false",
+    "core.editor=false",
+    "sequence.editor=false",
+    "core.pager=cat",
+    "merge.union.driver=false",
+    "gc.auto=0",
+    "maintenance.auto=false",
+)
+_HEX_OBJECT = re.compile(r"^[0-9a-f]{40}(?:[0-9a-f]{24})?$")
+_HEX_SHA = re.compile(r"^[0-9a-fA-F]{7,64}$")
+_GIT_TIMEOUT_S = 120.0
+_LIST_CAP = 64 * 1024 * 1024
+_DRIVER_COMMANDS = frozenset({
+    "add", "merge", "checkout-index", "read-tree", "worktree", "commit", "diff",
+    "diff-index", "write-tree",
+})
+
+
+@dataclass(frozen=True)
+class _Ctx:
+    cwd: Path
+    git_dir: Path
+    work_tree: Path | None = None
+
+
+@dataclass(frozen=True)
+class _Record:
+    path: Path
+    branch: str
+    git_dir: Path
+    common_dir: Path
+    repo: Path
+    git_file: bytes
+    base_sha: str
+    checkout_pending: bool = False
+
+    def to_json(self) -> dict[str, object]:
+        return {
+            "path": str(self.path),
+            "branch": self.branch,
+            "git_dir": str(self.git_dir),
+            "common_dir": str(self.common_dir),
+            "repo": str(self.repo),
+            "git_file": base64.b64encode(self.git_file).decode("ascii"),
+            "base_sha": self.base_sha,
+            "checkout_pending": self.checkout_pending,
+        }
+
+    @classmethod
+    def from_json(cls, data: dict[str, object]) -> "_Record":
+        return cls(
+            path=Path(str(data["path"])),
+            branch=str(data["branch"]),
+            git_dir=Path(str(data["git_dir"])),
+            common_dir=Path(str(data["common_dir"])),
+            repo=Path(str(data["repo"])),
+            git_file=base64.b64decode(str(data["git_file"])),
+            base_sha=str(data["base_sha"]),
+            checkout_pending=bool(data.get("checkout_pending", False)),
+        )
+
+
+def _env() -> dict[str, str]:
+    home = os.environ.get("HOME") or os.path.expanduser("~")
+    return {
+        "PATH": os.environ.get("PATH", "/usr/local/bin:/usr/bin:/bin"),
+        "HOME": home,
+        "LANG": os.environ.get("LANG", "C.UTF-8"),
+        "GIT_TERMINAL_PROMPT": "0",
+        "GIT_NO_LAZY_FETCH": "1",
+        "GIT_ALLOW_PROTOCOL": "",
+        "GIT_NO_REPLACE_OBJECTS": "1",
+        "GIT_LITERAL_PATHSPECS": "1",
+    }
+
+
+def _decode(data: bytes) -> str:
+    return os.fsdecode(data)
+
+
+def _line(data: bytes) -> str:
+    if data.endswith(b"\n"):
+        data = data[:-1]
+    return os.fsdecode(data)
+
+
+def _short_error(res: proc.ProcResult) -> str:
+    raw = (res.stderr + res.stdout).decode("utf-8", "replace")
+    lines: list[str] = []
+    for raw_line in raw.splitlines():
+        line = " ".join(raw_line.split())
+        if not line:
+            continue
+        low = line.lower()
+        if low.startswith("hint:"):
+            continue
+        if low.startswith("fatal:") or low.startswith("error:"):
+            line = line.split(":", 1)[1].strip()
+        if line:
+            lines.append(line)
+    text = "; ".join(lines) if lines else "unknown git error"
+    if len(text) > 500:
+        text = text[:500].rstrip() + " [truncated]"
+    return text.rstrip(".")
+
+
+def _quote_relpath(value: str) -> str:
+    return json.dumps(value.replace(os.sep, "/"))
+
+
+def _quote_path(root: Path, path: Path) -> str:
+    try:
+        relative = os.path.relpath(path, root)
+    except ValueError:
+        relative = os.fspath(path)
+    return _quote_relpath(relative)
+
+
+def _scoped(method):
+    @wraps(method)
+    def wrapper(self, *args, **kwargs):
+        top = self._scope_depth == 0
+        if top:
+            self._driver_cache.clear()
+        self._scope_depth += 1
+        try:
+            return method(self, *args, **kwargs)
+        finally:
+            self._scope_depth -= 1
+    return wrapper
+
+
+def _make_accessible(path: Path) -> int | None:
+    """Give the owner full access to a real directory. Returns the old mode, or None if nothing changed."""
+    st = os.lstat(path)
+    mode = stat.S_IMODE(st.st_mode)
+    if not stat.S_ISDIR(st.st_mode) or st.st_uid != os.geteuid() or mode & 0o700 == 0o700:
+        return None
+    os.chmod(path, mode | 0o700)
+    return mode
+
+
+class GitWorkspace:
+    """Workspace implemented with git worktrees under ``state_dir/worktrees``."""
+
+    def __init__(
+        self, state_dir: Path | str, integration_branch: str = "dev", *,
+        timeout_s: float = _GIT_TIMEOUT_S,
+    ) -> None:
+        self._state_dir = Path(state_dir).resolve()
+        self._integration_branch = integration_branch
+        self._timeout_s = timeout_s
+        self._worktrees_dir = self._state_dir / "worktrees"
+        self._meta_dir = self._state_dir / "gitflow"
+        self._tmp_dir = self._meta_dir / "tmp"
+        self._records: dict[Path, _Record] = {}
+        self._empty_trees: dict[Path, str] = {}
+        self._driver_cache: dict[tuple, list[tuple[str, str]]] = {}
+        self._scope_depth = 0
+        for directory in (self._state_dir, self._worktrees_dir, self._meta_dir, self._tmp_dir):
+            directory.mkdir(parents=True, exist_ok=True, mode=0o700)
+
+    # --- low-level git ---------------------------------------------------
+
+    def _prefix(self, ctx: _Ctx, extra_global: tuple[str, ...] = ()) -> list[str]:
+        argv = ["git", "--no-pager"]
+        if ctx.git_dir is not None:
+            argv.append(f"--git-dir={ctx.git_dir}")
+            if ctx.work_tree is not None:
+                argv.append(f"--work-tree={ctx.work_tree}")
+        argv.extend(extra_global)
+        for conf in _GLOBAL_FLAGS:
+            argv.extend(["-c", conf])
+        return argv
+
+    def _driver_overrides(
+        self, ctx: _Ctx, extra_global: tuple[str, ...] = (),
+    ) -> list[tuple[str, str]]:
+        cache_key = (ctx.git_dir, ctx.work_tree)
+        if self._scope_depth > 0 and cache_key in self._driver_cache:
+            return self._driver_cache[cache_key]
+        argv = [
+            *self._prefix(ctx), "config", "--includes", "--name-only",
+            "--get-regexp", r"^(filter|merge)\.",
+        ]
+        res = proc.run(
+            argv, env=_env(), cwd=ctx.cwd, timeout_s=self._timeout_s, max_output=_LIST_CAP,
+        )
+        if res.timed_out:
+            raise WorkspaceError("Reading git configuration timed out.")
+        if res.truncated:
+            raise WorkspaceError("Reading git configuration returned truncated output.")
+        if res.exit_code == 1 and not res.stdout.strip():
+            if self._scope_depth > 0:
+                self._driver_cache[cache_key] = []
+            return []
+        if res.exit_code != 0:
+            raise WorkspaceError(f"Could not read git configuration: {_short_error(res)}.")
+        out: list[tuple[str, str]] = []
+        seen: set[tuple[str, str]] = set()
+        for raw in res.stdout.splitlines():
+            entry = _decode(raw).strip()
+            if not entry:
+                continue
+            lower = entry.lower()
+            parts = entry.split(".")
+            if len(parts) < 3:
+                continue
+            if lower.startswith("filter."):
+                name = ".".join(parts[1:-1])
+                values = (
+                    (f"filter.{name}.clean", ""),
+                    (f"filter.{name}.smudge", ""),
+                    (f"filter.{name}.process", ""),
+                    (f"filter.{name}.required", "false"),
+                )
+            elif lower.startswith("merge."):
+                name = ".".join(parts[1:-1])
+                values = ((f"merge.{name}.driver", "false"),)
+            else:
+                continue
+            for pair in values:
+                if pair not in seen:
+                    seen.add(pair)
+                    out.append(pair)
+        if self._scope_depth > 0:
+            self._driver_cache[cache_key] = out
+        return out
+
+    def _run(
+        self, ctx: _Ctx, args: list[str], *, env_extra: dict[str, str] | None = None,
+        conf: tuple[str, ...] = (), extra_global: tuple[str, ...] = (),
+        input: bytes | None = None, ok: tuple[int, ...] = (0,), check: bool = True,
+        max_output: int = 2_000_000, allow_truncated: bool = False,
+    ) -> proc.ProcResult:
+        env = _env()
+        if env_extra:
+            env.update(env_extra)
+        argv = self._prefix(ctx, extra_global)
+        for item in conf:
+            argv.extend(["-c", item])
+        if args and args[0] in _DRIVER_COMMANDS:
+            overrides = self._driver_overrides(ctx, extra_global)
+            if overrides:
+                env["GIT_CONFIG_COUNT"] = str(len(overrides))
+                for index, (key, value) in enumerate(overrides):
+                    env[f"GIT_CONFIG_KEY_{index}"] = key
+                    env[f"GIT_CONFIG_VALUE_{index}"] = value
+        argv.extend(args)
+        res = proc.run(
+            argv, env=env, cwd=ctx.cwd, timeout_s=self._timeout_s,
+            max_output=max_output, stdin=input,
+        )
+        if res.timed_out:
+            raise WorkspaceError(f"Git {args[0]} timed out.")
+        if res.truncated and not allow_truncated:
+            raise WorkspaceError(f"Git {args[0]} output was truncated.")
+        if check and res.exit_code not in ok:
+            raise WorkspaceError(f"Git {args[0]} failed: {_short_error(res)}.")
+        return res
+
+    def _one(self, ctx: _Ctx, args: list[str], **kwargs) -> str:
+        res = self._run(ctx, args, **kwargs)
+        return _line(res.stdout)
+
+    def _rev(self, ctx: _Ctx, rev: str) -> str | None:
+        res = self._run(
+            ctx, ["rev-parse", "--verify", "--quiet", f"{rev}^{{commit}}"], check=False,
+        )
+        if res.exit_code != 0:
+            return None
+        return _line(res.stdout)
+
+    def _rev_tree(self, ctx: _Ctx, rev: str) -> str:
+        return self._one(ctx, ["rev-parse", "--verify", f"{rev}^{{tree}}"])
+
+    def _empty_tree(self, ctx: _Ctx) -> str:
+        ctx_key = ctx.git_dir
+        cached = self._empty_trees.get(ctx_key)
+        if cached is not None:
+            return cached
+        sha = self._one(ctx, ["hash-object", "-t", "tree", "--stdin"], input=b"")
+        self._empty_trees[ctx_key] = sha
+        return sha
+
+    def _is_ancestor(self, ctx: _Ctx, older: str, newer: str) -> bool:
+        res = self._run(
+            ctx, ["merge-base", "--is-ancestor", older, newer], check=False,
+        )
+        if res.exit_code == 0:
+            return True
+        if res.exit_code == 1:
+            return False
+        raise WorkspaceError(f"Could not find the common ancestor: {_short_error(res)}.")
+
+    def _update_ref(
+        self, ctx: _Ctx, ref: str, new_sha: str, old_sha: str,
+    ) -> proc.ProcResult:
+        return self._run(
+            ctx, ["update-ref", ref, new_sha, old_sha], check=False,
+        )
+
+    # --- record and safety -----------------------------------------------
+
+    def _key(self, path: Path) -> str:
+        raw = os.fsencode(str(path))
+        return hashlib.sha256(raw).hexdigest()
+
+    def _meta_path(self, path: Path) -> Path:
+        return self._meta_dir / f"{self._key(path)}.json"
+
+    def _save_record(self, rec: _Record) -> None:
+        self._records[rec.path] = rec
+        target = self._meta_path(rec.path)
+        tmp = target.with_name(f".{target.name}.{uuid.uuid4().hex}.tmp")
+        data = json.dumps(rec.to_json()).encode("utf-8")
+        fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+        try:
+            with os.fdopen(fd, "wb") as handle:
+                handle.write(data)
+            os.replace(tmp, target)
+        finally:
+            try:
+                tmp.unlink()
+            except FileNotFoundError:
+                pass
+
+    def _record(self, ws: WorkspaceInfo) -> _Record:
+        path = Path(ws.path)
+        rec = self._records.get(path)
+        if rec is None:
+            meta = self._meta_path(path)
+            if meta.is_file():
+                try:
+                    data = json.loads(meta.read_text("utf-8"))
+                    rec = _Record.from_json(data)
+                except (ValueError, KeyError, OSError) as exc:
+                    raise WorkspaceError(f"Could not read the workspace metadata: {exc}.") from exc
+                self._records[path] = rec
+        if rec is None:
+            raise WorkspaceError("This workspace is not prepared in this state directory.")
+        if rec.branch != ws.branch:
+            raise WorkspaceError("The workspace branch does not match the prepared worktree.")
+        return rec
+
+    def _validate_root(self, ws: WorkspaceInfo) -> _Record:
+        rec = self._record(ws)
+        if Path(ws.path) != rec.path:
+            raise WorkspaceError("The workspace path does not match the prepared worktree.")
+        wt = rec.path
+        if not wt.is_dir():
+            raise WorkspaceError(f"The worktree is missing: {json.dumps(str(wt.name))}.")
+        git_file = wt / ".git"
+        try:
+            st = os.lstat(git_file)
+        except OSError as exc:
+            raise WorkspaceError("The worktree root .git file is missing.") from exc
+        if not stat.S_ISREG(st.st_mode):
+            raise WorkspaceError("The worktree root .git is not a regular file.")
+        try:
+            content = git_file.read_bytes()
+        except OSError as exc:
+            raise WorkspaceError("The worktree root .git file is unreadable.") from exc
+        if content != rec.git_file:
+            raise WorkspaceError("The worktree root .git file was replaced.")
+        return rec
+
+    def _quarantine_root(self, rec: _Record) -> Path:
+        return self._state_dir / "quarantine" / rec.path.name
+
+    def _quarantine_move(self, rec: _Record, path: Path, relative: str) -> None:
+        quoted = _quote_relpath(relative)
+        base = self._quarantine_root(rec)
+        try:
+            base.mkdir(parents=True, exist_ok=True, mode=0o700)
+        except OSError as exc:
+            raise WorktreeRepairable(
+                f"Could not quarantine nested .git entry {quoted}: "
+                f"{exc.strerror or 'cannot create quarantine directory'}."
+            ) from exc
+        largest = 0
+        try:
+            for child in base.iterdir():
+                if child.is_dir() and child.name.isdigit():
+                    largest = max(largest, int(child.name))
+        except OSError as exc:
+            raise WorktreeRepairable(
+                f"Could not quarantine nested .git entry {quoted}: "
+                f"{exc.strerror or 'cannot read quarantine directory'}."
+            ) from exc
+        number = largest + 1
+        dest: Path | None = None
+        while dest is None:
+            candidate = base / str(number)
+            try:
+                candidate.mkdir(mode=0o700)
+                dest = candidate
+            except FileExistsError:
+                number += 1
+            except OSError as exc:
+                raise WorktreeRepairable(
+                    f"Could not quarantine nested .git entry {quoted}: "
+                    f"{exc.strerror or 'cannot create quarantine directory'}."
+                ) from exc
+        target = dest / path.name
+        try:
+            _make_accessible(path)   # moving a directory needs write permission on the directory itself
+            os.rename(path, target)
+        except OSError as exc:
+            try:
+                dest.rmdir()
+            except OSError:
+                pass
+            raise WorktreeRepairable(
+                f"Could not move nested .git entry {quoted} out of the worktree: "
+                f"{exc.strerror or 'move failed'}."
+            ) from exc
+        log_path = dest / "log"
+        try:
+            fd = os.open(log_path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+            try:
+                os.write(fd, (json.dumps(relative) + "\n").encode("utf-8", "replace"))
+            finally:
+                os.close(fd)
+        except OSError as exc:
+            try:
+                os.rename(target, path)
+            except OSError:
+                pass
+            try:
+                shutil.rmtree(dest, ignore_errors=True)
+            except OSError:
+                pass
+            raise WorktreeRepairable(
+                f"Could not record the quarantine log for nested .git entry {quoted}: "
+                f"{exc.strerror or 'write failed'}."
+            ) from exc
+
+    def _secure_record(self, rec: _Record) -> tuple[str, ...]:
+        """Move every nested .git out. One that resists does not stop the others; it raises at the end."""
+        root = rec.path
+        moved: list[str] = []
+        failed: list[str] = []
+        opened: list[tuple[Path, int]] = []   # directories made accessible, with their original mode
+        stack = [root]
+        try:
+            while stack:
+                directory = stack.pop()
+                try:
+                    mode = _make_accessible(directory)
+                    if mode is not None:
+                        opened.append((directory, mode))
+                    with os.scandir(directory) as scan:
+                        entries = sorted(scan, key=lambda item: os.fsencode(item.name))
+                except OSError as exc:
+                    failed.append(
+                        f"Could not inspect worktree directory {_quote_path(root, directory)}: "
+                        f"{exc.strerror or 'inspect failed'}."
+                    )
+                    continue
+                for entry in entries:
+                    path = Path(entry.path)
+                    if directory == root and entry.name == ".git":
+                        continue
+                    if entry.name.lower() == ".git":
+                        relative = os.path.relpath(path, root).replace(os.sep, "/")
+                        try:
+                            self._quarantine_move(rec, path, relative)
+                            moved.append(relative)
+                        except WorktreeRepairable as exc:
+                            failed.append(str(exc))
+                        continue
+                    try:
+                        if entry.is_dir(follow_symlinks=False):
+                            stack.append(path)
+                    except OSError as exc:
+                        failed.append(
+                            f"Could not inspect worktree entry {_quote_path(root, path)}: "
+                            f"{exc.strerror or 'inspect failed'}."
+                        )
+        finally:
+            for directory, mode in reversed(opened):
+                try:
+                    os.chmod(directory, mode)
+                except OSError:
+                    pass
+        if failed:
+            more = f" (and {len(failed) - 3} more)" if len(failed) > 3 else ""
+            raise WorktreeRepairable(" ".join(failed[:3]) + more)
+        return tuple(moved)
+
+    @_scoped
+    def secure(self, ws: WorkspaceInfo) -> tuple[str, ...]:
+        rec = self._validate_root(ws)
+        return self._secure_record(rec)
+
+    def _assert_safe(self, ws: WorkspaceInfo) -> _Record:
+        rec = self._validate_root(ws)
+        self._secure_record(rec)
+        return rec
+
+    # --- worktree discovery helpers --------------------------------------
+
+    def _parse_worktrees(self, ctx: _Ctx) -> list[dict[str, str]]:
+        res = self._run(ctx, ["worktree", "list", "--porcelain", "-z"], max_output=_LIST_CAP)
+        records: list[dict[str, str]] = []
+        current: dict[str, str] = {}
+        for token in res.stdout.split(b"\0"):
+            if token == b"":
+                if current:
+                    records.append(current)
+                    current = {}
+                continue
+            key, _, value = token.partition(b" ")
+            current[_decode(key)] = _decode(value)
+        if current:
+            records.append(current)
+        return records
+
+    def _find_worktree(
+        self, ctx: _Ctx, path: Path,
+    ) -> tuple[dict[str, str] | None, list[dict[str, str]]]:
+        target = os.path.normpath(str(path))
+        entries = self._parse_worktrees(ctx)
+        for entry in entries:
+            if os.path.normpath(entry.get("worktree", "")) == target:
+                return entry, entries
+        return None, entries
+
+    def _unmerged(self, ctx: _Ctx) -> list[str]:
+        res = self._run(ctx, ["ls-files", "-u", "-z"], max_output=_LIST_CAP)
+        paths: list[str] = []
+        seen: set[str] = set()
+        for entry in res.stdout.split(b"\0"):
+            if not entry:
+                continue
+            _, sep, raw_path = entry.partition(b"\t")
+            if not sep:
+                continue
+            path = _decode(raw_path)
+            if path not in seen:
+                seen.add(path)
+                paths.append(path)
+        return paths
+
+    def _has_markers(self, worktree: Path, rel: str) -> bool:
+        path = worktree / rel
+        try:
+            st = os.lstat(path)
+        except OSError:
+            return False
+        if not stat.S_ISREG(st.st_mode):
+            return False
+        try:
+            with path.open("rb") as handle:
+                for line in handle:
+                    if line.startswith(b"<<<<<<< ") or line.startswith(b">>>>>>> "):
+                        return True
+        except OSError as exc:
+            raise WorkspaceError(
+                f"Could not read conflicted file {_quote_relpath(rel)}: "
+                f"{exc.strerror or 'read failed'}."
+            ) from exc
+        return False
+
+    def _check_unresolved(self, rec: _Record, ctx: _Ctx) -> None:
+        bad = [p for p in self._unmerged(ctx) if self._has_markers(rec.path, p)]
+        if bad:
+            quoted = ", ".join(_quote_relpath(path) for path in bad)
+            raise WorktreeRepairable(
+                f"unresolved: conflict markers remain in {quoted}. "
+                "Resolve the conflicts, then try again."
+            )
+
+    def _pending_merge(self, rec: _Record) -> bool:
+        return (rec.git_dir / "MERGE_HEAD").is_file()
+
+    def _correct_lock(self, rec: _Record) -> None:
+        lock = rec.git_dir / "index.lock"
+        try:
+            lock.unlink()
+        except FileNotFoundError:
+            pass
+        except IsADirectoryError as exc:
+            raise WorkspaceError(f"Could not remove the leftover lock file {lock}: {exc}.") from exc
+
+    # --- repository checks -----------------------------------------------
+
+    def _discover(self, repo: Path) -> tuple[Path, Path, Path]:
+        if not repo.exists() or not repo.is_dir():
+            raise WorkspaceError("Not a git repository: the path does not exist.")
+        if not (repo / ".git").exists() and (repo / "HEAD").is_file() and (repo / "objects").is_dir():
+            raise WorkspaceError("Bare repositories are not supported.")
+        res = self._run(
+            _Ctx(cwd=repo, git_dir=None, work_tree=None),  # type: ignore[arg-type]
+            ["rev-parse", "--is-bare-repository", "--is-inside-work-tree"], check=False,
+        )
+        if res.exit_code != 0:
+            raise WorkspaceError("Not a git repository.")
+        flags = [_decode(x).strip() for x in res.stdout.splitlines()]
+        if flags and flags[0] == "true":
+            raise WorkspaceError("Bare repositories are not supported.")
+        if len(flags) < 2 or flags[1] != "true":
+            raise WorkspaceError("The repository has no working tree.")
+        boot = _Ctx(cwd=repo, git_dir=None, work_tree=None)  # type: ignore[arg-type]
+        top = self._one(boot, ["rev-parse", "--show-toplevel"])
+        root = Path(top)
+        git_dir = Path(self._one(boot, ["rev-parse", "--path-format=absolute", "--absolute-git-dir"]))
+        common = Path(self._one(boot, ["rev-parse", "--path-format=absolute", "--git-common-dir"]))
+        root = root.resolve()
+        repo_ctx = _Ctx(cwd=root, git_dir=git_dir, work_tree=root)
+        if self._rev(repo_ctx, "HEAD") is None:
+            raise WorkspaceError("The repository is empty: there are no commits yet.")
+        return root, git_dir, common
+
+    def _find_filter_attribute(self, ctx: _Ctx, commit: str) -> str | None:
+        res = self._run(ctx, ["ls-tree", "-r", "-z", "--full-tree", commit], max_output=_LIST_CAP)
+        checked: set[str] = set()
+        for entry in res.stdout.split(b"\0"):
+            if not entry:
+                continue
+            meta, sep, raw_path = entry.partition(b"\t")
+            if not sep:
+                continue
+            parts = meta.split(b" ")
+            if len(parts) < 3 or parts[1] != b"blob":
+                continue
+            path = _decode(raw_path)
+            if path.rsplit("/", 1)[-1] != ".gitattributes":
+                continue
+            blob = _decode(parts[2])
+            if blob in checked:
+                continue
+            checked.add(blob)
+            blob_res = self._run(ctx, ["cat-file", "blob", blob])
+            if self._attributes_use_filter(blob_res.stdout):
+                return path
+        return None
+
+    def _check_filter_attributes(self, ctx: _Ctx, commit: str) -> None:
+        path = self._find_filter_attribute(ctx, commit)
+        if path is not None:
+            raise WorkspaceError(
+                f"This repository uses filter= attributes in {_quote_relpath(path)}; "
+                "filter drivers such as Git LFS are not supported."
+            )
+
+    @staticmethod
+    def _attributes_use_filter(content: bytes) -> bool:
+        for raw_line in content.splitlines():
+            line = raw_line.strip()
+            if not line or line.startswith(b"#"):
+                continue
+            try:
+                tokens = shlex.split(line.decode("utf-8", "replace"))
+            except ValueError:
+                tokens = line.split()
+            for token in tokens[1:]:
+                if token == "filter" or token.startswith("filter="):
+                    return True
+        return False
+
+    def _start_commit(self, common_ctx: _Ctx, repo_ctx: _Ctx) -> str:
+        ref = f"refs/heads/{self._integration_branch}"
+        sha = self._rev(common_ctx, ref)
+        if sha is not None:
+            return sha
+        sym = self._run(
+            common_ctx, ["symbolic-ref", "--quiet", "refs/remotes/origin/HEAD"], check=False,
+        )
+        if sym.exit_code == 0:
+            target = _line(sym.stdout).strip()
+            prefix = "refs/remotes/origin/"
+            if target.startswith(prefix):
+                short = target[len(prefix):]
+                for candidate in (f"refs/heads/{short}", target):
+                    found = self._rev(common_ctx, candidate)
+                    if found is not None:
+                        return found
+        for name in ("main", "master", "trunk"):
+            found = self._rev(common_ctx, f"refs/heads/{name}")
+            if found is not None:
+                return found
+        found = self._rev(repo_ctx, "HEAD")
+        if found is not None:
+            return found
+        raise WorkspaceError("Could not determine a starting commit for the ticket branch.")
+
+    def _merge_base(self, ctx: _Ctx, left: str, right: str) -> str | None:
+        res = self._run(ctx, ["merge-base", left, right], check=False)
+        if res.exit_code != 0:
+            return None
+        return _line(res.stdout)
+
+    def _base_for_ref(self, common_ctx: _Ctx, repo_ctx: _Ctx, ref: str) -> str | None:
+        tip = self._rev(common_ctx, ref)
+        if tip is None:
+            return None
+        integration = self._rev(common_ctx, f"refs/heads/{self._integration_branch}")
+        if integration is not None:
+            base = self._merge_base(common_ctx, tip, integration)
+            if base is not None:
+                return base
+        start = self._start_commit(common_ctx, repo_ctx)
+        base = self._merge_base(common_ctx, tip, start)
+        return base or tip
+
+    def _read_gitfile(self, path: Path) -> tuple[bytes, Path]:
+        try:
+            st = os.lstat(path)
+        except OSError as exc:
+            raise WorkspaceError("The worktree .git file is missing.") from exc
+        if not stat.S_ISREG(st.st_mode):
+            raise WorkspaceError("The worktree .git entry is not a regular file.")
+        content = path.read_bytes()
+        prefix = b"gitdir: "
+        if not content.startswith(prefix):
+            raise WorkspaceError("The worktree .git file has unexpected content.")
+        raw = content[len(prefix):]
+        if raw.endswith(b"\n"):
+            raw = raw[:-1]
+        target = Path(_decode(raw))
+        if not target.is_absolute():
+            target = (path.parent / target).resolve()
+        return content, target
+
+    def _finish_checkout(self, rec: _Record) -> None:
+        info = WorkspaceInfo(path=rec.path, branch=rec.branch, base_sha=rec.base_sha)
+        self._validate_root(info)
+        self._secure_record(rec)
+        ctx = _Ctx(cwd=rec.path, git_dir=rec.git_dir, work_tree=rec.path)
+        head_tree = self._rev_tree(ctx, "HEAD")
+        self._run(ctx, ["read-tree", "HEAD"])
+        self._run(
+            ctx, ["checkout-index", "--all", "--force"],
+            extra_global=(f"--attr-source={head_tree}",),
+        )
+
+    @staticmethod
+    def _is_partial_worktree_dir(wt: Path) -> bool:
+        if not wt.is_dir() or wt.is_symlink():
+            return False
+        try:
+            entries = list(wt.iterdir())
+        except OSError:
+            return False
+        for entry in entries:
+            if entry.name != ".git":
+                return False
+            try:
+                st = os.lstat(entry)
+            except OSError:
+                return False
+            if not stat.S_ISREG(st.st_mode):
+                return False
+        return True
+
+    @staticmethod
+    def _admin_for_worktree(common_dir: Path, wt: Path) -> Path | None:
+        parent = common_dir / "worktrees"
+        try:
+            children = list(parent.iterdir())
+        except OSError:
+            return None
+        target = os.path.normpath(str(wt / ".git"))
+        for child in children:
+            if not child.is_dir():
+                continue
+            try:
+                raw = (child / "gitdir").read_bytes()
+            except OSError:
+                continue
+            if raw.endswith(b"\n"):
+                raw = raw[:-1]
+            value = _decode(raw)
+            if os.path.isabs(value):
+                candidates = [os.path.normpath(value)]
+            else:
+                candidates = [
+                    os.path.normpath(str(child / value)),
+                    os.path.normpath(str(parent.parent.parent / value)),
+                ]
+            if target in candidates:
+                return child
+        return None
+
+    def _clear_partial_worktree(self, common_ctx: _Ctx, common_dir: Path, wt: Path) -> None:
+        self._run(common_ctx, ["worktree", "unlock", str(wt)], check=False)
+        git_file = wt / ".git"
+        if git_file.exists() or git_file.is_symlink():
+            try:
+                st = os.lstat(git_file)
+            except OSError as exc:
+                raise WorkspaceError(f"Could not inspect {git_file}: {exc}.") from exc
+            if not stat.S_ISREG(st.st_mode):
+                raise WorkspaceError(
+                    f"Refusing to remove partial worktree {wt}: {git_file} is not a regular file."
+                )
+            git_file.unlink()
+        if wt.is_dir():
+            try:
+                wt.rmdir()
+            except OSError as exc:
+                raise WorkspaceError(
+                    f"Refusing to remove non-empty directory {wt}: remove it manually."
+                ) from exc
+        elif wt.exists() or wt.is_symlink():
+            raise WorkspaceError(f"Refusing to remove partial worktree path {wt}.")
+        self._run(common_ctx, ["worktree", "prune", "--expire", "now"], check=False)
+        admin = self._admin_for_worktree(common_dir, wt)
+        if admin is not None:
+            try:
+                shutil.rmtree(admin)
+            except OSError as exc:
+                raise WorkspaceError(
+                    f"Could not clear partial worktree registration {admin}: {exc}."
+                ) from exc
+        remaining, _ = self._find_worktree(common_ctx, wt)
+        if remaining is not None:
+            raise WorkspaceError("Could not clear the partial worktree registration.")
+
+    def _reset_worktree_to_head(self, rec: _Record, ctx: _Ctx, head_tree: str) -> None:
+        self._run(ctx, ["read-tree", "--reset", "HEAD"])
+        self._run(
+            ctx, ["checkout-index", "--all", "--force"],
+            extra_global=(f"--attr-source={head_tree}",),
+        )
+        self._run(ctx, ["clean", "-fdq"])
+
+    def _next_discard_ref(self, common_ctx: _Ctx, branch: str) -> str:
+        prefix = f"refs/factory-graph/discarded/{branch}/"
+        res = self._run(
+            common_ctx, ["for-each-ref", "--format=%(refname)", prefix],
+            max_output=_LIST_CAP,
+        )
+        largest = 0
+        for raw in res.stdout.splitlines():
+            name = _decode(raw)
+            if not name.startswith(prefix):
+                continue
+            suffix = name[len(prefix):]
+            if suffix.isdigit():
+                largest = max(largest, int(suffix))
+        return f"{prefix}{largest + 1}"
+
+    def _append_discard_log(self, ref: str, commit: str, branch: str) -> None:
+        path = self._meta_dir / "discarded.log"
+        fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_APPEND, 0o600)
+        try:
+            os.write(fd, f"{ref} {commit} {branch}\n".encode("utf-8", "replace"))
+        finally:
+            os.close(fd)
+
+    def _save_discarded(
+        self, ctx: _Ctx, common_ctx: _Ctx, ws: WorkspaceInfo, tree: str, head: str,
+    ) -> str:
+        ref = self._next_discard_ref(common_ctx, ws.branch)
+        message = f"factory-graph: discarded uncommitted worktree changes from {ws.branch}"
+        commit = self._one(
+            ctx, ["commit-tree", tree, "-p", head, "-m", message],
+            conf=self._identity_conf(ctx),
+        )
+        prefix = ref.rsplit("/", 1)[0] + "/"
+        number = int(ref.rsplit("/", 1)[1])
+        zeros = "0" * len(head)
+        last = None
+        for _ in range(32):
+            last = self._run(
+                common_ctx,
+                [
+                    "update-ref", "--create-reflog", "-m",
+                    f"factory-graph: discarded worktree changes from {ws.branch}",
+                    ref, commit, zeros,
+                ],
+                check=False,
+            )
+            if last.exit_code == 0:
+                self._append_discard_log(ref, commit, ws.branch)
+                return ref
+            if self._rev(common_ctx, ref) is not None:
+                number += 1
+                ref = f"{prefix}{number}"
+                continue
+            break
+        detail = _short_error(last) if last is not None else "failed"
+        raise WorkspaceError(
+            f"Could not save discarded worktree changes under {ref}: {detail}."
+        )
+
+    # --- Workspace protocol ----------------------------------------------
+
+    @_scoped
+    def prepare(self, ticket_id: str, title: str, repo: Path) -> WorkspaceInfo:
+        if not ticket_id or "/" in ticket_id or ticket_id in (".", "..") or "\0" in ticket_id:
+            raise WorkspaceError("Invalid ticket id for a worktree.")
+        repo_path = Path(repo)
+        root, repo_git_dir, common_dir = self._discover(repo_path)
+        repo_ctx = _Ctx(cwd=root, git_dir=repo_git_dir, work_tree=root)
+        common_ctx = _Ctx(cwd=root, git_dir=common_dir)
+
+        head = self._rev(repo_ctx, "HEAD")
+        assert head is not None
+        self._check_filter_attributes(repo_ctx, head)
+        integ = self._rev(common_ctx, f"refs/heads/{self._integration_branch}")
+        if integ is not None and integ != head:
+            self._check_filter_attributes(common_ctx, integ)
+
+        branch = f"factory/{ticket_id}"
+        ref = f"refs/heads/{branch}"
+        wt = self._worktrees_dir / ticket_id
+        entry, _ = self._find_worktree(common_ctx, wt)
+
+        if entry is not None and not (wt.exists() or wt.is_symlink()):
+            self._clear_partial_worktree(common_ctx, common_dir, wt)
+            entry, _ = self._find_worktree(common_ctx, wt)
+
+        if entry is not None:
+            if not wt.is_dir() or wt.is_symlink():
+                raise WorkspaceError(f"The worktree path exists but is not a directory: {wt}.")
+            partial_dir = self._is_partial_worktree_dir(wt)
+            admin_hint = self._admin_for_worktree(common_dir, wt)
+            head_value = entry.get("HEAD", "")
+            incomplete = (
+                "locked" in entry
+                or not head_value.strip("0")
+                or (admin_hint is not None and not (admin_hint / "HEAD").is_file())
+            )
+            if incomplete:
+                if partial_dir:
+                    self._clear_partial_worktree(common_ctx, common_dir, wt)
+                    entry = None
+                else:
+                    raise WorkspaceError(
+                        f"The registered worktree is incomplete; remove it manually: {wt}."
+                    )
+
+        if entry is not None:
+            try:
+                content, admin = self._read_gitfile(wt / ".git")
+            except WorkspaceError:
+                if self._is_partial_worktree_dir(wt):
+                    self._clear_partial_worktree(common_ctx, common_dir, wt)
+                    entry = None
+                else:
+                    raise
+            if entry is not None:
+                admin_parent = (common_dir / "worktrees").resolve()
+                try:
+                    admin_resolved = admin.resolve()
+                except OSError as exc:
+                    raise WorkspaceError("Could not resolve the worktree gitdir.") from exc
+                if admin_resolved.parent != admin_parent:
+                    raise WorkspaceError("The worktree .git file points outside this repository.")
+                if entry.get("branch") != ref:
+                    raise WorkspaceError("The registered worktree is on a different branch.")
+                previous = self._records.get(wt)
+                if previous is None:
+                    meta = self._meta_path(wt)
+                    if meta.is_file():
+                        try:
+                            previous = _Record.from_json(json.loads(meta.read_text("utf-8")))
+                        except (ValueError, KeyError, OSError):
+                            previous = None
+                if previous is not None and previous.git_file != content:
+                    raise WorkspaceError(
+                        "The worktree root .git file does not match its creation record."
+                    )
+                branch_tip = self._rev(common_ctx, ref)
+                if branch_tip is not None and branch_tip not in (head, integ):
+                    self._check_filter_attributes(common_ctx, branch_tip)
+                base = previous.base_sha if previous is not None else (
+                    self._base_for_ref(common_ctx, repo_ctx, ref) or head
+                )
+                needs_checkout = (
+                    (previous.checkout_pending if previous is not None else False)
+                    or not (admin_resolved / "index").is_file()
+                )
+                rec = _Record(
+                    path=wt, branch=branch, git_dir=admin_resolved, common_dir=common_dir,
+                    repo=root, git_file=content, base_sha=base,
+                    checkout_pending=needs_checkout,
+                )
+                self._save_record(rec)
+                self._correct_lock(rec)
+                if needs_checkout:
+                    self._finish_checkout(rec)
+                    rec = replace(rec, checkout_pending=False)
+                    self._save_record(rec)
+                info = WorkspaceInfo(path=wt, branch=branch, base_sha=base)
+                self._validate_root(info)
+                self._secure_record(rec)
+                return info
+
+        if entry is None and (wt.exists() or wt.is_symlink()):
+            partial_branch = self._rev(common_ctx, ref)
+            partial_admin = self._admin_for_worktree(common_dir, wt)
+            if (
+                wt.is_dir()
+                and not wt.is_symlink()
+                and self._is_partial_worktree_dir(wt)
+                and (partial_branch is not None or partial_admin is not None)
+            ):
+                self._clear_partial_worktree(common_ctx, common_dir, wt)
+            else:
+                raise WorkspaceError(
+                    f"Refusing to touch foreign directory {wt}: "
+                    "it is not a registered worktree of this repository."
+                )
+
+        start = self._start_commit(common_ctx, repo_ctx)
+        if start not in (head, integ):
+            self._check_filter_attributes(common_ctx, start)
+        branch_tip = self._rev(common_ctx, ref)
+        if branch_tip is not None and branch_tip not in (head, integ, start):
+            self._check_filter_attributes(common_ctx, branch_tip)
+        wt.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
+        if branch_tip is None:
+            self._run(
+                common_ctx,
+                ["worktree", "add", "--no-checkout", "--no-track", "-b", branch, str(wt), start],
+            )
+            base = start
+        else:
+            self._run(common_ctx, ["worktree", "add", "--no-checkout", str(wt), branch])
+            base = self._base_for_ref(common_ctx, repo_ctx, ref) or branch_tip
+        content, admin = self._read_gitfile(wt / ".git")
+        admin_parent = (common_dir / "worktrees").resolve()
+        admin_resolved = admin.resolve()
+        if admin_resolved.parent != admin_parent:
+            raise WorkspaceError("The created worktree has an unexpected gitdir.")
+        rec = _Record(
+            path=wt, branch=branch, git_dir=admin_resolved, common_dir=common_dir,
+            repo=root, git_file=content, base_sha=base, checkout_pending=True,
+        )
+        self._save_record(rec)
+        self._correct_lock(rec)
+        self._finish_checkout(rec)
+        rec = replace(rec, checkout_pending=False)
+        self._save_record(rec)
+        info = WorkspaceInfo(path=wt, branch=branch, base_sha=base)
+        self._validate_root(info)
+        self._secure_record(rec)
+        return info
+
+    def _detach_plain_gitlinks(self, rec: _Record, ctx: _Ctx, env: dict[str, str]) -> None:
+        res = self._run(ctx, ["ls-files", "-s", "-z"], env_extra=env, max_output=_LIST_CAP)
+        remove: list[str] = []
+        for entry in res.stdout.split(b"\0"):
+            if not entry:
+                continue
+            meta, sep, raw_path = entry.partition(b"\t")
+            if not sep:
+                continue
+            parts = meta.split(b" ")
+            if len(parts) < 2 or parts[0] != b"160000":
+                continue
+            path = _decode(raw_path)
+            target = rec.path / path
+            try:
+                st = os.lstat(target)
+            except OSError:
+                continue
+            if stat.S_ISDIR(st.st_mode):
+                try:
+                    entries = list(os.scandir(target))
+                except OSError:
+                    entries = [target]
+                if not entries:
+                    continue
+            remove.append(path)
+        if remove:
+            self._run(
+                ctx, ["update-index", "--force-remove", "--", *remove], env_extra=env,
+            )
+
+    def _worktree_tree(self, rec: _Record, ctx: _Ctx) -> str:
+        temp = self._tmp_dir / f"index-{uuid.uuid4().hex}"
+        lock = temp.with_name(temp.name + ".lock")
+        real = rec.git_dir / "index"
+        try:
+            if real.is_file():
+                real_stat = real.stat()
+                shutil.copyfile(real, temp)
+                os.utime(temp, ns=(real_stat.st_atime_ns, real_stat.st_mtime_ns))
+            env = {"GIT_INDEX_FILE": str(temp)}
+            self._detach_plain_gitlinks(rec, ctx, env)
+            self._run(ctx, ["add", "-A"], env_extra=env)
+            return self._one(ctx, ["write-tree"], env_extra=env)
+        finally:
+            for path in (temp, lock):
+                try:
+                    path.unlink()
+                except FileNotFoundError:
+                    pass
+
+    @_scoped
+    def snapshot(self, ws: WorkspaceInfo) -> str:
+        rec = self._assert_safe(ws)
+        ctx = _Ctx(cwd=rec.path, git_dir=rec.git_dir, work_tree=rec.path)
+        self._check_unresolved(rec, ctx)
+        tree = self._worktree_tree(rec, ctx)
+        bad = self._find_filter_attribute(ctx, tree)
+        if bad is not None:
+            raise WorktreeRepairable(
+                f"This tree adds filter= attributes in {_quote_relpath(bad)}; "
+                "filter drivers such as Git LFS are not supported. Remove that attribute and try again."
+            )
+        return tree
+
+    def _validate_tree(self, tree: str) -> None:
+        if not _HEX_OBJECT.fullmatch(tree):
+            raise WorkspaceError(f"Invalid tree id: {tree!r}.")
+
+    def _validate_relpath(self, path: str) -> str:
+        if not path or "\0" in path or os.path.isabs(path):
+            raise WorkspaceError("Invalid path for diff.")
+        parts = path.split("/")
+        if any(part in ("", ".", "..") for part in parts):
+            raise WorkspaceError("Invalid path for diff.")
+        if any(part.lower() == ".git" for part in parts):
+            raise WorkspaceError("Invalid path for diff.")
+        return path
+
+    @_scoped
+    def diff(
+        self, ws: WorkspaceInfo, path: str | None = None, max_chars: int = 200_000,
+    ) -> DiffResult:
+        rec = self._assert_safe(ws)
+        if path is not None:
+            path = self._validate_relpath(path)
+        ctx = _Ctx(cwd=rec.path, git_dir=rec.git_dir, work_tree=rec.path)
+        common_ctx = _Ctx(cwd=rec.repo, git_dir=rec.common_dir)
+        snap_tree = self.snapshot(ws)
+        integration = self._rev(common_ctx, f"refs/heads/{self._integration_branch}")
+        head = self._rev(ctx, "HEAD")
+        if head is None:
+            raise WorkspaceError("The ticket worktree has no commit.")
+        left_commit: str
+        if self._pending_merge(rec):
+            left_commit = integration or rec.base_sha
+        elif integration is not None:
+            base = self._merge_base(ctx, head, integration)
+            if base is None:
+                raise WorkspaceError("The ticket branch has no common ancestor with the integration branch.")
+            left_commit = base
+        else:
+            base = self._merge_base(ctx, head, rec.base_sha)
+            left_commit = base or rec.base_sha
+        left_tree = self._rev_tree(ctx, left_commit)
+        empty = self._empty_tree(ctx)
+        base_args = [
+            "diff", "--text", "--no-ext-diff", "--no-textconv",
+            "--ignore-submodules=none", "--no-renames",
+        ]
+        tail = [left_tree, snap_tree]
+        if path is not None:
+            tail += ["--", path]
+        files_res = self._run(
+            ctx, [*base_args, "--name-only", "-z", *tail],
+            extra_global=(f"--attr-source={empty}",), max_output=_LIST_CAP,
+        )
+        files = tuple(sorted(
+            _decode(item) for item in files_res.stdout.split(b"\0") if item
+        ))
+        text_res = self._run(
+            ctx, [*base_args, *tail], extra_global=(f"--attr-source={empty}",),
+            allow_truncated=True,
+        )
+        text = text_res.stdout.decode("utf-8", "replace")
+        truncated = text_res.truncated or len(text) > max_chars
+        if truncated:
+            text = text[:max_chars]
+        return DiffResult(files=files, text=text, truncated=truncated)
+
+    @_scoped
+    @contextmanager
+    def export(self, ws: WorkspaceInfo, tree: str) -> Iterator[Path]:
+        self._validate_tree(tree)
+        rec = self._assert_safe(ws)
+        ctx = _Ctx(cwd=rec.path, git_dir=rec.git_dir, work_tree=rec.path)
+        temp = self._tmp_dir / f"export-{uuid.uuid4().hex}"
+        lock = temp.with_name(temp.name + ".lock")
+        export_dir = Path(tempfile.mkdtemp(prefix="factory-graph-export-"))
+        try:
+            env = {"GIT_INDEX_FILE": str(temp)}
+            self._run(ctx, ["read-tree", tree], env_extra=env)
+            self._run(
+                ctx,
+                ["checkout-index", "--all", "--force", f"--prefix={export_dir}{os.sep}"],
+                env_extra=env,
+                extra_global=(f"--attr-source={tree}",),
+            )
+            yield export_dir
+        finally:
+            shutil.rmtree(export_dir, ignore_errors=True)
+            for path in (temp, lock):
+                try:
+                    path.unlink()
+                except FileNotFoundError:
+                    pass
+
+    def _identity_conf(self, ctx: _Ctx) -> tuple[str, ...]:
+        conf: list[str] = []
+        for key, fallback in (
+            ("user.name", "factory-graph"),
+            ("user.email", "factory-graph@localhost"),
+        ):
+            res = self._run(ctx, ["config", "--get", key], check=False)
+            value = _line(res.stdout).strip() if res.exit_code == 0 else ""
+            if not value:
+                conf.append(f"{key}={fallback}")
+        return tuple(conf)
+
+    @_scoped
+    def commit(self, ws: WorkspaceInfo, message: str, expected_tree: str) -> str:
+        self._validate_tree(expected_tree)
+        rec = self._assert_safe(ws)
+        ctx = _Ctx(cwd=rec.path, git_dir=rec.git_dir, work_tree=rec.path)
+        tree = self.snapshot(ws)
+        if tree != expected_tree:
+            raise WorkspaceError(
+                f"Commit refused: expected tree {expected_tree}, but the worktree is {tree}."
+            )
+        pending = self._pending_merge(rec)
+        head = self._rev(ctx, "HEAD")
+        if head is None:
+            raise WorkspaceError("The ticket worktree has no commit.")
+        if not pending:
+            head_tree = self._rev_tree(ctx, "HEAD")
+            if head_tree == expected_tree:
+                index_clean = self._run(
+                    ctx, ["diff-index", "--cached", "--quiet", "HEAD", "--"], check=False,
+                )
+                if index_clean.exit_code == 0:
+                    return head
+                if index_clean.exit_code not in (0, 1):
+                    raise WorkspaceError(f"Could not check the index: {_short_error(index_clean)}.")
+        self._run(ctx, ["add", "-A"])
+        real_tree = self._one(ctx, ["write-tree"])
+        if real_tree != expected_tree:
+            raise WorkspaceError(
+                f"Commit refused: the index tree {real_tree} does not match {expected_tree}."
+            )
+        conf = self._identity_conf(ctx)
+        self._run(
+            ctx,
+            ["commit", "--file=-", "--cleanup=whitespace"],
+            conf=conf,
+            ok=(0,),
+            input=message.encode("utf-8", "replace"),
+        )
+        new_head = self._rev(ctx, "HEAD")
+        if new_head is None:
+            raise WorkspaceError("The commit did not produce a HEAD.")
+        return new_head
+
+    @_scoped
+    def abort_merge(self, ws: WorkspaceInfo) -> None:
+        rec = self._assert_safe(ws)
+        ctx = _Ctx(cwd=rec.path, git_dir=rec.git_dir, work_tree=rec.path)
+        if not self._pending_merge(rec):
+            return
+        common_ctx = _Ctx(cwd=rec.repo, git_dir=rec.common_dir)
+        head = self._rev(ctx, "HEAD")
+        tree = self._worktree_tree(rec, ctx)
+        if head is not None:
+            self._save_discarded(ctx, common_ctx, ws, tree, head)
+        res = self._run(ctx, ["merge", "--abort"], check=False)
+        if res.exit_code != 0 or self._pending_merge(rec):
+            head_tree = self._rev_tree(ctx, "HEAD")
+            self._reset_worktree_to_head(rec, ctx, head_tree)
+            for name in ("MERGE_HEAD", "MERGE_MSG", "MERGE_MODE", "AUTO_MERGE"):
+                try:
+                    (rec.git_dir / name).unlink()
+                except FileNotFoundError:
+                    pass
+        if not self._pending_merge(rec):
+            self._run(ctx, ["clean", "-fdq"])
+        if self._pending_merge(rec):
+            raise WorkspaceError("Could not abort the merge in the ticket worktree.")
+
+    @_scoped
+    def merge_integration(self, ws: WorkspaceInfo) -> MergeResult:
+        rec = self._assert_safe(ws)
+        ctx = _Ctx(cwd=rec.path, git_dir=rec.git_dir, work_tree=rec.path)
+        common_ctx = _Ctx(cwd=rec.repo, git_dir=rec.common_dir)
+        if self._pending_merge(rec):
+            files = tuple(sorted(self._unmerged(ctx)))
+            return MergeResult(status="conflict", files=files)
+        tip = self._rev(common_ctx, f"refs/heads/{self._integration_branch}")
+        if tip is None:
+            return MergeResult(status="up_to_date")
+        head = self._rev(ctx, "HEAD")
+        if head is None:
+            raise WorkspaceError("The ticket worktree has no commit.")
+        if self._is_ancestor(ctx, tip, head):
+            return MergeResult(status="up_to_date")
+        head_tree = self._rev_tree(ctx, "HEAD")
+        tree = self.snapshot(ws)
+        discarded_ref = ""
+        if tree != head_tree:
+            discarded_ref = self._save_discarded(ctx, common_ctx, ws, tree, head)
+            self._reset_worktree_to_head(rec, ctx, head_tree)
+            if self.snapshot(ws) != head_tree:
+                raise WorkspaceError("Could not reset the worktree before merging.")
+        discard_detail = (
+            f"Saved discarded worktree changes as {discarded_ref}." if discarded_ref else ""
+        )
+        empty = self._empty_tree(ctx)
+        res = self._run(
+            ctx,
+            ["merge", "--no-edit", "--no-ff", tip],
+            extra_global=(f"--attr-source={empty}",),
+            conf=self._identity_conf(ctx),
+            check=False,
+        )
+        if res.exit_code == 0:
+            return MergeResult(status="merged", detail=discard_detail)
+        if self._pending_merge(rec):
+            files = tuple(sorted(self._unmerged(ctx)))
+            return MergeResult(status="conflict", files=files, detail=discard_detail)
+        message = f"Could not merge the integration branch: {_short_error(res)}."
+        if discarded_ref:
+            message += f" Uncommitted changes were saved as {discarded_ref}."
+        raise WorkspaceError(message)
+
+    @_scoped
+    def integrate(self, ws: WorkspaceInfo) -> IntegrationResult:
+        rec = self._assert_safe(ws)
+        ctx = _Ctx(cwd=rec.path, git_dir=rec.git_dir, work_tree=rec.path)
+        common_ctx = _Ctx(cwd=rec.repo, git_dir=rec.common_dir)
+        if self._pending_merge(rec):
+            raise WorkspaceError("Cannot integrate while a merge is in progress.")
+        sym = self._run(ctx, ["symbolic-ref", "--quiet", "--short", "HEAD"], check=False)
+        if sym.exit_code != 0 or _line(sym.stdout).strip() != ws.branch:
+            raise WorkspaceError("The ticket worktree is not on its ticket branch.")
+        head = self._rev(ctx, "HEAD")
+        if head is None:
+            raise WorkspaceError("The ticket worktree has no commit.")
+        tree = self.snapshot(ws)
+        head_tree = self._rev_tree(ctx, "HEAD")
+        if tree != head_tree:
+            raise WorkspaceError("Cannot integrate: the worktree is not clean.")
+        index_clean = self._run(
+            ctx, ["diff-index", "--cached", "--quiet", "HEAD", "--"], check=False,
+        )
+        if index_clean.exit_code != 0:
+            raise WorkspaceError("Cannot integrate: the index is not clean.")
+
+        ref = f"refs/heads/{self._integration_branch}"
+        old = self._rev(common_ctx, ref)
+        if old is not None and self._is_ancestor(common_ctx, head, old):
+            return IntegrationResult(status="integrated", sha=head, detail="")
+        if old is not None and not self._is_ancestor(common_ctx, old, head):
+            return IntegrationResult(
+                status="moved", sha=None,
+                detail=f"Integration branch {self._integration_branch} advanced to {old}.",
+            )
+        checked_out, _ = self._find_checked_out(common_ctx, ref)
+        if checked_out is not None:
+            path = checked_out.get("worktree", "")
+            command = (
+                f"git -C {shlex.quote(path)} merge --ff-only {shlex.quote(ws.branch)}"
+            )
+            return IntegrationResult(
+                status="blocked", sha=None,
+                detail=(
+                    f"Integration branch {self._integration_branch} is checked out at {path}; "
+                    f"run: {command}"
+                ),
+            )
+        old_value = old if old is not None else "0" * len(head)
+        res = self._update_ref(common_ctx, ref, head, old_value)
+        if res.exit_code == 0:
+            return IntegrationResult(status="integrated", sha=head, detail="")
+        now = self._rev(common_ctx, ref)
+        if now != old:
+            return IntegrationResult(
+                status="moved", sha=None,
+                detail=f"Integration branch {self._integration_branch} advanced to {now}.",
+            )
+        raise WorkspaceError(f"Could not update the integration branch: {_short_error(res)}.")
+
+    def _find_checked_out(
+        self, ctx: _Ctx, ref: str,
+    ) -> tuple[dict[str, str] | None, list[dict[str, str]]]:
+        entries = self._parse_worktrees(ctx)
+        for entry in entries:
+            if entry.get("branch") == ref:
+                return entry, entries
+        return None, entries
+
+    @_scoped
+    def is_integrated(self, ws: WorkspaceInfo, sha: str) -> bool:
+        if not _HEX_SHA.fullmatch(sha):
+            return False
+        rec = self._record(ws)
+        common_ctx = _Ctx(cwd=rec.repo, git_dir=rec.common_dir)
+        ref = f"refs/heads/{self._integration_branch}"
+        if self._rev(common_ctx, ref) is None:
+            return False
+        res = self._run(
+            common_ctx, ["merge-base", "--is-ancestor", sha, ref], check=False,
+        )
+        if res.timed_out:
+            raise WorkspaceError("Checking whether the commit is integrated timed out.")
+        return res.exit_code == 0
+
+    @_scoped
+    def cleanup(self, ws: WorkspaceInfo, sha: str) -> None:
+        if not self.is_integrated(ws, sha):
+            raise WorkspaceError("Refusing cleanup: the commit is not integrated.")
+        rec = self._record(ws)
+        common_ctx = _Ctx(cwd=rec.repo, git_dir=rec.common_dir)
+        ref = f"refs/heads/{ws.branch}"
+        tip = self._rev(common_ctx, ref)
+        if tip is not None and tip != sha:
+            raise WorkspaceError(
+                "Refusing cleanup: the ticket branch holds commits after the integrated commit."
+            )
+        entry, _ = self._find_worktree(common_ctx, rec.path)
+        if entry is not None:
+            if rec.path.exists() or rec.path.is_symlink():
+                if not rec.path.is_dir():
+                    raise WorkspaceError("Refusing cleanup: the worktree path is not a directory.")
+                self._assert_safe(ws)
+                res = self._run(
+                    common_ctx, ["worktree", "remove", "--force", str(rec.path)], check=False,
+                )
+                if res.exit_code != 0:
+                    if rec.path.exists():
+                        raise WorkspaceError(f"Could not remove the worktree: {_short_error(res)}.")
+            else:
+                self._run(common_ctx, ["worktree", "prune", "--expire", "now"])
+                remaining, _ = self._find_worktree(common_ctx, rec.path)
+                if remaining is not None:
+                    raise WorkspaceError("Could not clear the stale worktree registration.")
+        elif rec.path.exists() or rec.path.is_symlink():
+            raise WorkspaceError("Refusing cleanup: the directory is not a registered worktree.")
+        if tip is not None:
+            res = self._run(common_ctx, ["branch", "-D", ws.branch], check=False)
+            if res.exit_code != 0 and self._rev(common_ctx, ref) is not None:
+                raise WorkspaceError(f"Could not delete the ticket branch: {_short_error(res)}.")
