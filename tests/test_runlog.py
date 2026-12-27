@@ -365,6 +365,80 @@ def test_constructor_does_not_migrate_and_errors_are_swallowed(
     assert "runlog" in caplog.text
 
 
+def test_failed_flush_rolls_back_buffered_events_and_keeps_recorder_usable(
+    tmp_path: Path,
+) -> None:
+    path = tmp_path / "queue.db"
+    _db(path)
+    with sqlite3.connect(path) as conn:
+        conn.execute(
+            "CREATE TRIGGER fail_boom BEFORE INSERT ON events "
+            "WHEN NEW.kind = 'boom' BEGIN SELECT RAISE(ABORT, 'boom'); END"
+        )
+    rec = Recorder(path)
+    rec.event("notice", {
+        "level": "info", "code": "ticket_done", "params": {"marker": "first"},
+    }, ticket_id="t1")
+    rec.event("boom", {"marker": "boom"}, ticket_id="t1")
+    rec.flush()
+    rec.event("notice", {
+        "level": "info", "code": "ticket_done", "params": {"marker": "later"},
+    }, ticket_id="t1")
+    rec.flush()
+    rec.close()
+    rows = _rows(path, "SELECT kind, data FROM events WHERE ticket_id = 't1'")
+    assert [row["kind"] for row in rows] == ["notice"]
+    assert json.loads(rows[0]["data"])["params"]["marker"] == "later"
+
+
+def test_failed_run_finished_rolls_back_and_keeps_recorder_usable(
+    tmp_path: Path,
+) -> None:
+    path = tmp_path / "queue.db"
+    _db(path)
+    with sqlite3.connect(path) as conn:
+        conn.execute(
+            "CREATE TRIGGER fail_bad_finish BEFORE INSERT ON events "
+            "WHEN NEW.kind = 'run_finished' AND NEW.data LIKE '%\"model\":\"bad\"%' "
+            "BEGIN SELECT RAISE(ABORT, 'boom'); END"
+        )
+    rec = Recorder(path)
+    run_id = _start(rec, key="k")
+    rec.run_finished("k", state="ok", model="bad")
+    rec.run_finished("k", state="ok", model="m")
+    rec.close()
+    row = _rows(path, "SELECT state, model FROM runs WHERE id = ?", (run_id,))[0]
+    assert row["state"] == "ok" and row["model"] == "m"
+    finished = _rows(path, "SELECT kind FROM events WHERE run_id = ?", (run_id,))
+    assert [event["kind"] for event in finished].count("run_finished") == 1
+
+
+def test_failed_interrupt_running_rolls_back_and_keeps_recorder_usable(
+    tmp_path: Path,
+) -> None:
+    path = tmp_path / "queue.db"
+    _db(path)
+    rec = Recorder(path)
+    first = _start(rec, key="a", ticket_id="t1")
+    second = _start(rec, key="b", ticket_id="t1")
+    rec._conn.execute(
+        "CREATE TRIGGER fail_interrupt BEFORE UPDATE ON runs "
+        "WHEN OLD.state = 'running' BEGIN SELECT RAISE(ABORT, 'boom'); END"
+    )
+    rec.interrupt_running("t1")
+    rec._conn.execute("DROP TRIGGER fail_interrupt")
+    rec.interrupt_running("t1")
+    rec.close()
+    rows = {
+        row["id"]: row
+        for row in _rows(path, "SELECT id, state, ended_at FROM runs")
+    }
+    assert rows[first]["state"] == "interrupted"
+    assert rows[second]["state"] == "interrupted"
+    assert rows[first]["ended_at"] is not None
+    assert rows[second]["ended_at"] is not None
+
+
 def test_events_of_a_ticket_carry_its_project_and_stage_is_kept(tmp_path: Path) -> None:
     path = tmp_path / "queue.db"
     _db(path)

@@ -281,7 +281,8 @@ class Workspace(Protocol):
         ...
     def abort_merge(self, ws: WorkspaceInfo) -> tuple[str, ...] | None:
         """Drop a pending merge and return to the ticket branch's last commit. No pending merge: do nothing.
-        Returns paths left in the worktree that git refused or could not read, else None."""
+        Returns paths git skipped or could not read on the first add, else None. Skipped paths may
+        remain in the worktree; tracked ones may be reset, with any saved text in the discarded ref."""
         ...
     def merge_integration(self, ws: WorkspaceInfo) -> MergeResult:
         """Merge the integration branch into the ticket branch. On conflict, leave the markers to resolve."""

@@ -394,6 +394,14 @@ class MergeDesk:
 def _in_the_way(root: Path, name: str, tracked: set[str]) -> bool:
     """A file of the user's that git does not track, where a new one goes."""
     path = root / name
+    for parent in path.parents:
+        if parent == root:
+            break
+        if parent.is_symlink():
+            rel = parent.relative_to(root).as_posix()
+            if rel in tracked:
+                return False
+            return True
     if os.path.lexists(path):
         if path.is_dir() and not path.is_symlink():
             prefix = name + "/"

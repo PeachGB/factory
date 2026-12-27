@@ -39,7 +39,7 @@ from factory_graph.gitflow import GitWorkspace
 from factory_graph.graph import initial_state, thread_config
 from factory_graph.harness.fake import FakeHarness
 from factory_graph.harness.fallback import FallbackHarness
-from factory_graph.queue import TicketQueue
+from factory_graph.queue import CRASH_STOP, TicketQueue
 from factory_graph.worker import Worker
 
 
@@ -269,6 +269,82 @@ def test_change_saved_between_spin_off_and_done_becomes_a_ticket(tmp_path: Path)
     assert child.title == "late wish"
 
 
+def test_drain_claims_queued_tickets_after_a_crash_limit_stop(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    config = _config(tmp_path, "\n[limits]\ncrash_claims = 1\n")
+    state = tmp_path / "state"
+    queue = _queue(config, state)
+    crashed = queue.add("crashed", repo=str(tmp_path / "repo"), priority="high")
+    innocent = queue.add("innocent", repo=str(tmp_path / "repo"), priority="low")
+    _mark_ticket_running(state, crashed.id)
+    workspace = _CrashSecureWorkspace()
+    worker = Worker(
+        config, state, harness=FakeHarness(script={("build", 0): _touch_build(workspace)}),
+        workspace=workspace, queue=queue,
+    )
+
+    def fail_clear(ticket_id: str) -> None:
+        raise sqlite3.OperationalError("disk I/O error")
+
+    monkeypatch.setattr(queue, "clear_crashed", fail_clear)
+    assert worker.run("drain") == 0
+    after_crashed = queue.get(crashed.id)
+    after_innocent = queue.get(innocent.id)
+    assert after_crashed is not None and after_crashed.state == "failed"
+    assert after_innocent is not None and after_innocent.state == "done"
+    assert workspace.calls and set(workspace.calls) == {crashed.id}
+
+
+def test_change_saved_between_spin_off_and_done_becomes_a_ticket_for_research(
+    tmp_path: Path,
+) -> None:
+    config = _config(tmp_path)
+    state = tmp_path / "state"
+    workspace = FakeWorkspace()
+    queue = _queue(config, state)
+    worker = Worker(
+        config, state, harness=FakeHarness(), workspace=workspace, queue=queue,
+    )
+    ticket = queue.add(
+        "late research wish", repo=str(tmp_path), kind="research", template="research",
+    )
+    ws = workspace.prepare(ticket.id, ticket.title, tmp_path)
+    original = worker.app.redact_obj
+    saved: list[str] = []
+
+    def redact_and_save(value: Any) -> Any:
+        if not saved:
+            saved.append("late research wish")
+            queue.add_change(ticket.id, "late research wish")
+        return original(value)
+
+    worker.app.redact_obj = redact_and_save  # type: ignore[method-assign]
+    values = {
+        "reported_tree": "abc",
+        "result": {
+            "status": "reported",
+            "reports": {
+                "investigate": {
+                    "summary": "done", "files_changed": [], "checks_run": [],
+                    "risks": [], "follow_ups": [],
+                },
+            },
+        },
+    }
+    with queue.claim(ticket.id) as claim:
+        worker._record_finished(claim, ws, values)
+    after = queue.get(ticket.id)
+    assert after is not None and after.state == "done"
+    assert queue.pending_changes(ticket.id) == []
+    changes = queue.changes(ticket.id)
+    assert len(changes) == 1
+    assert changes[0].state == "moved" and changes[0].effect == "new_ticket"
+    child = queue.get(changes[0].new_ticket_id)
+    assert child is not None and child.state == "queued"
+    assert child.title == "late research wish"
+
+
 def test_worker_refuses_research_done_without_a_report(tmp_path: Path) -> None:
     config = _config(tmp_path)
     state = tmp_path / "state"
@@ -331,6 +407,65 @@ def test_worker_refuses_research_whose_worktree_changed_after_the_report(
     assert after.state == "failed"
     assert after.error is not None
     assert "research without a report or with a changed worktree" in after.error
+
+
+def test_failed_research_keeps_its_report_and_warns_if_securing_fails(
+    tmp_path: Path,
+) -> None:
+    config = _config(tmp_path)
+    state = tmp_path / "state"
+    workspace = FakeWorkspace()
+    queue = _queue(config, state)
+    worker = Worker(
+        config, state, harness=FakeHarness(), workspace=workspace, queue=queue,
+    )
+    ticket = queue.add(
+        "failed research keeps report", repo=str(tmp_path),
+        kind="research", template="research",
+    )
+    ws = workspace.prepare(ticket.id, ticket.title, tmp_path)
+    workspace.touch(ws)
+    report = {
+        "summary": "the answer", "files_changed": [], "checks_run": [],
+        "risks": [], "follow_ups": [],
+    }
+    values = {
+        "reported_tree": "abc",
+        "result": {"status": "reported", "reports": {"investigate": report}},
+    }
+    with queue.claim(ticket.id) as claim:
+        worker._record_finished(claim, ws, values)
+    after = queue.get(ticket.id)
+    assert after is not None and after.state == "failed"
+    assert after.result is not None
+    assert after.result["reports"]["investigate"]["summary"] == "the answer"
+    assert "research without a report or with a changed worktree" in (after.error or "")
+
+    warning_ws = _SecureFakeWorkspace(fail=True)
+    warning_queue = _queue(config, tmp_path / "warning-state")
+    warning_worker = Worker(
+        config, tmp_path / "warning-state", harness=FakeHarness(),
+        workspace=warning_ws, queue=warning_queue,
+    )
+    warning_ticket = warning_queue.add(
+        "failed research secure warning", repo=str(tmp_path),
+        kind="research", template="research",
+    )
+    warning_info = warning_ws.prepare(
+        warning_ticket.id, warning_ticket.title, tmp_path,
+    )
+    warning_ws.touch(warning_info)
+    warning_worker._active_ws = warning_info
+    with warning_queue.claim(warning_ticket.id) as claim:
+        warning_worker._record_finished(claim, warning_info, values)
+    failed = warning_queue.get(warning_ticket.id)
+    assert failed is not None and failed.state == "failed"
+    assert failed.error is not None
+    assert "The worktree may not be safe for git:" in failed.error
+    assert "secure failed" in failed.error
+    assert "secure_error" in [
+        event.kind for event in warning_queue.events(warning_ticket.id)
+    ]
 
 
 def test_question_needs_you_then_answer_resumes_with_guidance(tmp_path: Path) -> None:
@@ -2153,7 +2288,7 @@ def test_worker_does_not_spin_when_clearing_crashed_marker_fails(
     queue = _queue(config, state)
     ticket = queue.add("clear fails", repo=str(tmp_path / "repo"))
     _mark_ticket_running(state, ticket.id)
-    assert queue.claim(stop_on_crash=True) is None
+    assert queue.claim(stop_on_crash=True) is CRASH_STOP
     failed = queue.get(ticket.id)
     assert failed is not None and failed.state == "failed"
     workspace = _CrashSecureWorkspace()

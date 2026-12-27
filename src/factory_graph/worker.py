@@ -27,7 +27,7 @@ from .graph import (
     thread_config,
 )
 from .pipeline import Compiled
-from .queue import Claim, StateError, Ticket, TicketQueue, state_init_lock
+from .queue import CRASH_STOP, Claim, StateError, Ticket, TicketQueue, state_init_lock
 
 from langgraph.checkpoint.serde.jsonplus import JsonPlusSerializer
 from langgraph.checkpoint.sqlite import SqliteSaver
@@ -612,9 +612,14 @@ class Worker:
         reports = (values.get("result") or {}).get("reports")
         if not reports or self.app.workspace.diff(ws, max_chars=1000).files:
             warning = self._secure_active(claim.ticket.id)
-            claim.failed(self._with_warning(
-                "research without a report or with a changed worktree", warning,
-            ))
+            state_result = self._result_from_values(values)
+            claim.failed(
+                self._with_warning(
+                    "research without a report or with a changed worktree", warning,
+                ),
+                result=self.app.redact_obj(state_result)
+                if state_result is not None else None,
+            )
             return
         self._spin_off(claim.ticket.id)
         try:
@@ -815,11 +820,15 @@ class Worker:
 
     def _run_one(self) -> bool:
         self._secure_crashed()
-        claim = self.queue.claim(stop_on_crash=True)
-        if claim is None:
-            return self._secure_crashed()
-        self.process(claim)
-        return True
+        while True:
+            claim = self.queue.claim(stop_on_crash=True)
+            if claim is CRASH_STOP:
+                self._secure_crashed()
+                continue
+            if claim is None:
+                return self._secure_crashed()
+            self.process(claim)
+            return True
 
     def process(self, claim: Claim) -> None:
         """Run a claimed ticket until it is done, needs the user, or this process has to stop."""

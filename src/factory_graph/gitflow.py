@@ -328,9 +328,9 @@ def _add_error_paths(res: proc.ProcResult) -> list[str]:
     raw = (res.stderr + res.stdout).decode("utf-8", "replace")
     paths: list[str] = []
     for pattern in (
-        r"invalid path '([^']+)'", r"unable to add '([^']+)'",
-        r"unable to index file '([^']+)'", r'open\("([^"]+)"\)',
-        r"could not open directory '([^']+)'",
+        r"invalid path '(.*)'", r"unable to add '(.*)'",
+        r"unable to index file '(.*)'", r'open\("(.*)"\)',
+        r"could not open directory '(.*)'",
     ):
         for match in re.findall(pattern, raw):
             if match not in paths:
@@ -394,12 +394,16 @@ def _remove_tree(path: Path) -> list[str]:
     try:
         try:
             root_names = [entry.name for entry in os.scandir(root_fd)]
+            root_stat = os.fstat(root_fd)
         except OSError as exc:
             errors.append(f"could not list {json.dumps(str(path))}: {exc.strerror or exc}")
             return errors
+        root_id = (root_stat.st_dev, root_stat.st_ino)
         # Only the current directory descriptor is open; parents are reopened with ".." on
-        # unwind, so very deep trees do not exhaust the descriptor limit.
-        stack: list[list[object]] = [["", root_names, 0]]
+        # unwind, so very deep trees do not exhaust the descriptor limit. Each frame
+        # remembers the identity of itself and its parent, so a moved folder is not
+        # removed from wherever ".." points now.
+        stack: list[list[object]] = [["", root_names, 0, None, root_id]]
         while stack:
             frame = stack[-1]
             names = frame[1]
@@ -439,13 +443,19 @@ def _remove_tree(path: Path) -> list[str]:
                         continue
                     try:
                         child_names = [entry.name for entry in os.scandir(child_fd)]
+                        child_stat = os.fstat(child_fd)
+                        parent_stat = os.fstat(fd)
                     except OSError as exc:
                         errors.append(f"could not list exported folder: {exc.strerror or exc}")
                         os.close(child_fd)
                         continue
                     os.close(fd)
                     fd = child_fd
-                    stack.append([name, child_names, 0])
+                    stack.append([
+                        name, child_names, 0,
+                        (parent_stat.st_dev, parent_stat.st_ino),
+                        (child_stat.st_dev, child_stat.st_ino),
+                    ])
                 else:
                     try:
                         os.unlink(name, dir_fd=fd)
@@ -459,6 +469,14 @@ def _remove_tree(path: Path) -> list[str]:
                 os.close(fd)
                 fd = None
                 try:
+                    current = os.lstat(path)
+                except OSError as exc:
+                    errors.append(f"could not remove exported folder: {exc.strerror or exc}")
+                    break
+                if (current.st_dev, current.st_ino) != root_id:
+                    errors.append("could not remove exported folder: it was moved or replaced")
+                    break
+                try:
                     os.rmdir(path)
                 except OSError as exc:
                     errors.append(f"could not remove exported folder: {exc.strerror or exc}")
@@ -469,6 +487,39 @@ def _remove_tree(path: Path) -> list[str]:
                 )
             except OSError as exc:
                 errors.append(f"could not open exported folder: {exc.strerror or exc}")
+                os.close(fd)
+                fd = None
+                break
+            try:
+                parent_stat = os.fstat(parent_fd)
+            except OSError as exc:
+                errors.append(f"could not inspect exported folder: {exc.strerror or exc}")
+                os.close(parent_fd)
+                os.close(fd)
+                fd = None
+                break
+            expected_parent = frame[3]
+            if (parent_stat.st_dev, parent_stat.st_ino) != expected_parent:
+                errors.append(
+                    "could not remove exported folder: its parent moved during removal"
+                )
+                os.close(parent_fd)
+                os.close(fd)
+                fd = None
+                break
+            try:
+                current = os.stat(entry_name, dir_fd=parent_fd, follow_symlinks=False)
+            except OSError as exc:
+                errors.append(f"could not remove exported folder: {exc.strerror or exc}")
+                os.close(parent_fd)
+                os.close(fd)
+                fd = None
+                break
+            if (current.st_dev, current.st_ino) != frame[4]:
+                errors.append(
+                    "could not remove exported folder: it was replaced during removal"
+                )
+                os.close(parent_fd)
                 os.close(fd)
                 fd = None
                 break
@@ -1126,8 +1177,14 @@ class GitWorkspace:
     @_scoped
     def secure_ticket(self, ticket_id: str) -> tuple[str, ...]:
         rec = self._ticket_record(ticket_id)
-        if rec is None or not rec.path.is_dir() or rec.path.is_symlink():
+        if rec is None:
             return ()
+        if not os.path.lexists(rec.path):
+            return ()
+        if rec.path.is_symlink() or not rec.path.is_dir():
+            raise WorkspaceError(
+                f"The worktree path exists but is not a directory: {rec.path}."
+            )
         root_error = self._root_git_error(rec)
         try:
             moved = self._secure_record(rec)
@@ -1187,6 +1244,10 @@ class GitWorkspace:
                 seen.add(path)
                 paths.append(path)
         return paths
+
+    def _tracked_paths(self, ctx: _Ctx) -> set[str]:
+        res = self._run(ctx, ["ls-files", "-z"], max_output=_LIST_CAP)
+        return {_decode(entry) for entry in res.stdout.split(b"\0") if entry}
 
     def _has_markers(self, worktree: Path, rel: str) -> bool:
         parts = rel.split("/")
@@ -1382,8 +1443,10 @@ class GitWorkspace:
         if not re.fullmatch(r"[a-z0-9]+", fmt):
             fmt = "sha1"
         target = self._meta_dir / f"attr-check-{fmt}.git"
-        if (target / "HEAD").is_file() and (target / "config").is_file():
+        if self._attr_check_git_dir_ok(target):
             return target, common / "objects"
+        if os.path.lexists(target):
+            _remove_tree(target)
         temp = self._tmp_dir / f"attr-check-{uuid.uuid4().hex}.git"
         try:
             argv = [self._git_bin()]
@@ -1407,12 +1470,28 @@ class GitWorkspace:
             try:
                 os.rename(temp, target)
             except OSError:
-                if not (target / "HEAD").is_file():
+                if not self._attr_check_git_dir_ok(target):
                     raise
         finally:
             if temp.exists():
                 _remove_tree(temp)
         return target, common / "objects"
+
+    def _attr_check_git_dir_ok(self, target: Path) -> bool:
+        if not (target / "HEAD").is_file() or not (target / "config").is_file():
+            return False
+        argv = [self._git_bin()]
+        for conf in _GLOBAL_FLAGS:
+            argv.extend(["-c", conf])
+        argv.extend(["--git-dir", str(target), "rev-parse", "--git-dir"])
+        try:
+            res = proc.run(
+                argv, env=_env(), cwd=self._meta_dir, timeout_s=self._timeout_s,
+                max_output=_LIST_CAP,
+            )
+        except OSError:
+            return False
+        return not res.timed_out and res.exit_code == 0
 
     def _find_filter_attribute(self, ctx: _Ctx, commit: str) -> str | None:
         res = self._run(
@@ -1533,13 +1612,21 @@ class GitWorkspace:
             if raw_line[index] == ord('"'):
                 # Only a pattern that starts with a quote is C-style quoted; a quote
                 # or backslash later in the pattern is a literal character.
+                pattern_start = index
                 index += 1
+                closed = False
                 while index < length:
                     char = raw_line[index]
                     index += 1
                     if char == ord('"'):
+                        closed = True
                         break
                     if char == ord("\\") and index < length:
+                        index += 1
+                if not closed:
+                    # Git treats an unclosed quote as a literal character in the pattern.
+                    index = pattern_start
+                    while index < length and raw_line[index] not in b" \t\r":
                         index += 1
             else:
                 while index < length and raw_line[index] not in b" \t\r":
@@ -2284,9 +2371,17 @@ class GitWorkspace:
         )
         if skipped:
             self._make_conflicted_files_readable(ctx, skipped)
+            still_skipped: list[str] = []
             tree = self._worktree_tree(
-                rec, ctx, ignore_add_errors=True,
+                rec, ctx, ignore_add_errors=True, skipped=still_skipped,
             )
+            tracked = self._tracked_paths(ctx)
+            lost = sorted(path for path in still_skipped if path in tracked)
+            if lost:
+                shown = ", ".join(_quote_relpath(path) for path in lost)
+                raise WorkspaceError(
+                    f"Could not abort the merge: tracked paths were still left out: {shown}."
+                )
         if head is not None:
             self._save_discarded(ctx, common_ctx, ws, tree, head)
         res = self._run(ctx, ["merge", "--abort"], check=False)

@@ -24,6 +24,7 @@ CHANGE_EFFECTS = ("added", "reopened", "new_ticket")
 MERGE_STATES = ("preparing", "ready", "merged", "stale", "discarded")
 _PRIORITY_RANK = {"high": 0, "normal": 1, "low": 2}
 _LOCK_TIMEOUT_MS = 30000
+CRASH_STOP = object()                  # claim(stop_on_crash=True) hit the crash limit
 
 _FIELD_COLUMNS = {
     "title", "details", "repo", "project_id", "priority", "checks_json",
@@ -427,11 +428,11 @@ class TicketQueue:
 
     def claim(
         self, ticket_id: str | None = None, *, stop_on_crash: bool = False,
-    ) -> Claim | None:
+    ) -> Claim | None | object:
         """Return a Claim for the first claimable ticket (or that id), or None.
 
-        With stop_on_crash, a ticket that just hit the crash limit ends the scan so the
-        caller can secure its worktree before any other ticket is claimed.
+        With stop_on_crash, a ticket that just hit the crash limit ends the scan and
+        returns CRASH_STOP so the caller can secure its worktree, then claim again.
         """
         lock_fd: int | None = None
         try:
@@ -463,6 +464,7 @@ class TicketQueue:
                         (ticket_id, now),
                     ).fetchall()
                 claimed: Ticket | None = None
+                crash_stopped = False
                 for row in rows:
                     fd = self._try_lock(row["id"])
                     if fd is None:
@@ -500,6 +502,7 @@ class TicketQueue:
                             os.close(lock_fd)
                             lock_fd = None
                             if stop_on_crash:
+                                crash_stopped = True
                                 break
                             continue
                     attempts = row["attempts"] + 1
@@ -523,7 +526,7 @@ class TicketQueue:
                     claimed = self._row_to_ticket(fetched)
                     break
             if claimed is None:
-                return None
+                return CRASH_STOP if crash_stopped else None
             return Claim(self, claimed, lock_fd)
         except BaseException:
             if lock_fd is not None:

@@ -2607,7 +2607,12 @@ def test_export_cleanup_handles_deep_tree_and_keeps_outcome(h: Harness) -> None:
 
 
 @pytest.mark.parametrize(
-    "line", [b'*.bi[!"] filter=x\n', b'"*.bin"filter=x\n'],
+    "line", [
+        b'*.bi[!"] filter=x\n',
+        b'"*.bin"filter=x\n',
+        b'"*.bin filter=x\n',
+        b'"*.bin\\" filter=x\n',
+    ],
 )
 def test_filter_parser_quotes_only_at_pattern_start(h: Harness, line: bytes) -> None:
     repo = h.repo_with_dev()
@@ -2931,3 +2936,125 @@ def test_abort_merge_keeps_model_edit_on_top_of_diverged_dev_file(
     ref = "refs/factory-graph/discarded/factory/t-abort-dev-edit/1"
     assert h.git(repo, "show", f"{ref}:added.txt").stdout.decode() == "MODEL WORK\n"
     assert h.git(repo, "show", f"{ref}:changed.txt").stdout.decode() == "MODEL CHANGED WORK\n"
+
+
+def test_secure_ticket_raises_when_the_worktree_was_replaced_by_a_symlink(
+    h: Harness,
+) -> None:
+    repo = h.repo_with_dev()
+    state = h.tmp_path / "state"
+    gw = GitWorkspace(state, "dev")
+    info = gw.prepare("t-link", "title", repo)
+    elsewhere = h.tmp_path / "moved-worktree"
+    os.rename(info.path, elsewhere)
+    info.path.symlink_to(elsewhere)
+    with pytest.raises(WorkspaceError, match="not a directory"):
+        gw.secure_ticket("t-link")
+    assert gw.secure_ticket("t-never-prepared") == ()
+
+
+def test_damaged_attribute_check_repository_is_recreated(h: Harness) -> None:
+    repo = h.repo_with_dev()
+    state = h.tmp_path / "state"
+    gw = GitWorkspace(state, "dev")
+    info = gw.prepare("t-attr-damaged", "title", repo)
+    tree = gw.snapshot(info)
+    attr_dir = state / "gitflow" / "attr-check-sha1.git"
+    assert (attr_dir / "HEAD").is_file()
+    (attr_dir / "HEAD").unlink()
+    assert gw.snapshot(info) == tree
+    (attr_dir / "HEAD").write_text("not a ref\n")
+    assert gw.snapshot(info) == tree
+    assert (attr_dir / "HEAD").read_text().startswith("ref:")
+
+
+def test_remove_tree_stops_when_parent_moves_during_removal(
+    h: Harness, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    export = h.tmp_path / "export"
+    (export / "0").mkdir(parents=True)
+    (export / "0" / "inner.txt").write_text("inner\n")
+    (export / "a.txt").write_text("a\n")
+    (export / "b.txt").write_text("b\n")
+    outside = h.tmp_path / "outside"
+    outside.mkdir()
+    for name in ("a.txt", "b.txt", "keep.txt"):
+        (outside / name).write_text(f"{name} outside\n")
+    real_scandir = os.scandir
+    real_unlink = os.unlink
+    moved = [False]
+
+    def sorted_scandir(path=None):
+        entries = list(real_scandir(path))
+        if isinstance(path, int):
+            entries.sort(key=lambda entry: entry.name)
+        return entries
+
+    def unlink(path, *args, **kwargs):
+        if path == "inner.txt" and not moved[0]:
+            moved[0] = True
+            os.rename(export / "0", outside / "0")
+        return real_unlink(path, *args, **kwargs)
+
+    monkeypatch.setattr(gitflow.os, "scandir", sorted_scandir)
+    monkeypatch.setattr(gitflow.os, "unlink", unlink)
+    errors = gitflow._remove_tree(export)
+    assert moved[0]
+    assert errors
+    for name in ("a.txt", "b.txt", "keep.txt"):
+        assert (outside / name).read_text() == f"{name} outside\n"
+
+
+def test_abort_merge_keeps_unreadable_tracked_file_with_both_quote_types(
+    h: Harness,
+) -> None:
+    name = "a'b\"c.txt"
+    repo = h.init_repo(files={"d/a.txt": "A\n", name: "old\n"})
+    h.git(repo, "branch", "dev")
+    gw = GitWorkspace(h.tmp_path / "state", "dev")
+    info = gw.prepare("t-abort-quotes", "title", repo)
+    (info.path / "d/a.txt").write_text("mine\n")
+    gw.commit(info, "m", gw.snapshot(info))
+    theirs = h.new_commit(repo, "dev", {"d/a.txt": "theirs\n"})
+    h.move_ref(repo, "refs/heads/dev", theirs, h.rev(repo, "dev"))
+    assert gw.merge_integration(info).status == "conflict"
+    (info.path / "d/a.txt").write_text("resolution\n")
+    target = info.path / name
+    target.write_text("MODEL WORK\n")
+    target.chmod(0)
+    try:
+        gw.abort_merge(info)
+    finally:
+        target.chmod(0o644)
+    ref = "refs/factory-graph/discarded/factory/t-abort-quotes/1"
+    assert h.git(repo, "show", f"{ref}:{name}").stdout.decode() == "MODEL WORK\n"
+
+
+def test_abort_merge_raises_if_tracked_path_is_still_left_out(
+    h: Harness, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    repo = h.init_repo(files={"d/a.txt": "A\n", "plain.txt": "old\n"})
+    h.git(repo, "branch", "dev")
+    gw = GitWorkspace(h.tmp_path / "state", "dev")
+    info = gw.prepare("t-abort-left", "title", repo)
+    (info.path / "d/a.txt").write_text("mine\n")
+    gw.commit(info, "m", gw.snapshot(info))
+    theirs = h.new_commit(repo, "dev", {"d/a.txt": "theirs\n"})
+    h.move_ref(repo, "refs/heads/dev", theirs, h.rev(repo, "dev"))
+    assert gw.merge_integration(info).status == "conflict"
+    (info.path / "d/a.txt").write_text("resolution\n")
+    plain = info.path / "plain.txt"
+    plain.write_text("MODEL WORK\n")
+    plain.chmod(0)
+    # Simulate a path the second add still cannot restore and read.
+    monkeypatch.setattr(
+        GitWorkspace, "_make_conflicted_files_readable",
+        lambda self, ctx, paths=None: None,
+    )
+    try:
+        with pytest.raises(WorkspaceError, match="still left out"):
+            gw.abort_merge(info)
+        assert (_admin_dir(info.path) / "MERGE_HEAD").exists()
+    finally:
+        plain.chmod(0o644)
+    assert plain.read_text() == "MODEL WORK\n"

@@ -237,6 +237,25 @@ def test_v0_migrates_with_every_row_kept_and_backup(tmp_path: Path) -> None:
         assert columns == ["ticket_id", "at", "kind", "data"]
 
 
+def test_crash_event_index_exists_and_is_used(tmp_path: Path) -> None:
+    fresh = tmp_path / "fresh" / "queue.db"
+    db.open(fresh).close()
+    with sqlite3.connect(fresh) as conn:
+        assert conn.execute(
+            "SELECT COUNT(*) FROM sqlite_master "
+            "WHERE type = 'index' AND name = 'idx_events_crash'"
+        ).fetchone()[0] == 1
+        conn.execute("DROP INDEX idx_events_crash")
+    # An existing v1 database gets the index on the next open.
+    db.open(fresh).close()
+    with sqlite3.connect(fresh) as conn:
+        plan = conn.execute(
+            "EXPLAIN QUERY PLAN SELECT ticket_id, kind FROM events "
+            "WHERE kind IN ('needs_secure', 'crash_secured') ORDER BY seq ASC"
+        ).fetchall()
+    assert any("idx_events_crash" in str(row) for row in plan), plan
+
+
 def test_migration_twice_is_harmless(tmp_path: Path) -> None:
     state = tmp_path / "state"
     path = state / "queue.db"

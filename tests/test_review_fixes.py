@@ -729,6 +729,31 @@ def test_a_tracked_symlink_replaced_by_a_folder_can_be_applied(e: Env) -> None:
     assert (repo / "lnk" / "a.py").is_file()
 
 
+def test_a_tracked_symlink_replaced_by_a_folder_with_existing_names_can_be_applied(
+    e: Env,
+) -> None:
+    repo = _new_repo(e.tmp / "web")
+    (repo / "real").mkdir()
+    (repo / "real" / "same.txt").write_text("old\n", encoding="utf-8")
+    (repo / "lnk").symlink_to("real")
+    _git(repo, "add", "-A")
+    _git(repo, "commit", "-qm", "symlink")
+    pid = e.add(repo)["doc"]["id"]
+
+    def change(wt: Path) -> None:
+        (wt / "lnk").unlink()
+        (wt / "lnk").mkdir()
+        (wt / "lnk" / "same.txt").write_text("new\n", encoding="utf-8")
+
+    e.land(repo, change)
+    merge = e("merge.prepare", project_id=pid)
+    assert merge["blocked"] is None
+    applied = e("merge.apply", ticket_id=merge["ticket_id"], merge_sha=merge["merge_sha"])
+    assert applied["state"] == "merged"
+    assert (repo / "lnk" / "same.txt").read_text(encoding="utf-8") == "new\n"
+    assert (repo / "real" / "same.txt").read_text(encoding="utf-8") == "old\n"
+
+
 def test_pipeline_get_returns_the_frozen_pipeline_of_a_claimed_ticket(e: Env) -> None:
     repo = _new_repo(e.tmp / "web")
     pid = e.add(repo)["doc"]["id"]

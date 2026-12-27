@@ -86,6 +86,8 @@ DROP TABLE events;
 ALTER TABLE events_v1 RENAME TO events;
 CREATE INDEX idx_events_ticket ON events(ticket_id, seq);
 CREATE INDEX idx_events_run ON events(run_id, seq) WHERE run_id IS NOT NULL;
+CREATE INDEX idx_events_crash ON events(seq, kind, ticket_id)
+    WHERE kind IN ('needs_secure', 'crash_secured');
 
 CREATE TABLE runs (
     id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -309,6 +311,13 @@ def _ensure_retry_column(conn: sqlite3.Connection) -> None:
         )
 
 
+def _ensure_crash_index(conn: sqlite3.Connection) -> None:
+    conn.execute(
+        "CREATE INDEX IF NOT EXISTS idx_events_crash ON events(seq, kind, ticket_id) "
+        "WHERE kind IN ('needs_secure', 'crash_secured')"
+    )
+
+
 def open(path: str | Path) -> sqlite3.Connection:
     """Open the database at `path`, creating or migrating it to the current schema."""
     db_path = Path(path)
@@ -345,6 +354,7 @@ def open(path: str | Path) -> sqlite3.Connection:
                 _run_in_transaction(conn, scripts)
             elif version == SCHEMA_VERSION:
                 _ensure_retry_column(conn)
+                _ensure_crash_index(conn)
         finally:
             conn.close()
         os.chmod(db_path, 0o600)
