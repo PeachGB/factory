@@ -321,12 +321,15 @@ export interface ImportModel {
 }
 
 export interface ImportOptionalChange {
+  action?: "changed" | "removed";
   agent: string;
   from: boolean;
+  new_agent?: string | null;
+  new_role?: "lead" | "product" | "architect" | "design" | "build" | "qa" | "security" | "release" | "review" | "chat" | "intake" | null;
   node: string;
   pipeline: string;
   role: "lead" | "product" | "architect" | "design" | "build" | "qa" | "security" | "release" | "review" | "chat" | "intake";
-  to: boolean;
+  to?: boolean | null;
 }
 
 export interface ImportPreview {

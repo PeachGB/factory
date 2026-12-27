@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import copy
 import json
 import os
 from dataclasses import dataclass, replace
@@ -531,3 +532,55 @@ def test_apply_is_all_or_nothing_on_io_error(env: Env) -> None:
     assert store.get_pipeline("newpipe")[0].name == "Newpipe"
     got, _, _, _ = store.get_agent("build")
     assert got.prompt == "Prompt nuevo."
+
+
+def test_preview_reports_removed_renamed_or_reassigned_required_review_nodes(env: Env) -> None:
+    store = env.store
+    old = store.get_pipeline("classic")[0].model_dump(mode="json", by_alias=True)
+    old["id"] = "mine"
+    old["name"] = "Mine"
+    for node in old["nodes"]:
+        if node["id"] in ("qa", "security"):
+            node["optional"] = False
+    store.save_pipeline(PipelineDoc.model_validate(old))
+
+    def changes(raw: dict[str, Any]) -> set[tuple[str, str, str, bool | None, str | None]]:
+        preview = env.bundles.preview(_content(pipelines=[raw]))
+        return {
+            (item.node, item.action, item.role, item.to, item.new_role)
+            for item in preview.optionals
+        }
+
+    deleted = copy.deepcopy(old)
+    deleted["nodes"] = [node for node in deleted["nodes"] if node["id"] != "security"]
+    edges = []
+    for edge in deleted["edges"]:
+        if edge["from"] == "qa" and edge["on"] == "accept":
+            edge = {**edge, "to": "release"}
+        if edge["from"] == "security" or edge["to"] == "security":
+            continue
+        edges.append(edge)
+    deleted["edges"] = edges
+    assert ("security", "removed", "security", None, None) in changes(deleted)
+
+    renamed = copy.deepcopy(old)
+    renames = {"qa": "qa2", "security": "security2"}
+    for node in renamed["nodes"]:
+        if node["id"] in renames:
+            node["id"] = renames[node["id"]]
+            node["optional"] = True
+    for edge in renamed["edges"]:
+        edge["from"] = renames.get(edge["from"], edge["from"])
+        edge["to"] = renames.get(edge["to"], edge["to"])
+    renamed_entries = {
+        (node, action)
+        for node, action, _role, _to, _new_role in changes(renamed)
+    }
+    assert ("qa", "removed") in renamed_entries
+    assert ("security", "removed") in renamed_entries
+
+    reassigned = copy.deepcopy(old)
+    for node in reassigned["nodes"]:
+        if node["id"] == "security":
+            node["agent"] = "review"
+    assert ("security", "changed", "security", False, "review") in changes(reassigned)

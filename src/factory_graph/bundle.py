@@ -429,25 +429,39 @@ class BundleStore:
                 )
             if previous_doc is None:
                 continue
-            for node in doc.nodes:
-                if getattr(node, "type", None) != "agent":
-                    continue
-                old = old_nodes.get(node.id)
-                if old is None or getattr(old, "type", None) != "agent":
-                    continue
-                if bool(old.optional) == bool(node.optional):
+            new_nodes = {node.id: node for node in doc.nodes}
+            for old in previous_doc.nodes:
+                if getattr(old, "type", None) != "agent":
                     continue
                 old_agent = old_agents.get(old.agent)
-                new_agent = candidate_agents.get(node.agent)
                 old_role = old_agent.role if old_agent is not None else None
-                new_role = new_agent.role if new_agent is not None else None
-                if old_role not in protected_roles and new_role not in protected_roles:
+                if old_role not in protected_roles:
                     continue
-                role = new_role if new_role in protected_roles else old_role
+                old_optional = bool(old.optional)
+                replacement = new_nodes.get(old.id)
+                if replacement is None or getattr(replacement, "type", None) != "agent":
+                    if not old_optional:
+                        optionals.append(
+                            ImportOptionalChange(
+                                pipeline=doc.id, node=old.id, agent=old.agent,
+                                role=old_role, from_=old_optional, to=None,
+                                action="removed",
+                            )
+                        )
+                    continue
+                new_optional = bool(replacement.optional)
+                new_agent_doc = candidate_agents.get(replacement.agent)
+                new_role = new_agent_doc.role if new_agent_doc is not None else None
+                if old_optional == new_optional and old_role == new_role:
+                    continue
+                role_changed = new_role != old_role
                 optionals.append(
                     ImportOptionalChange(
-                        pipeline=doc.id, node=node.id, agent=node.agent,
-                        role=role, from_=bool(old.optional), to=bool(node.optional),
+                        pipeline=doc.id, node=old.id, agent=old.agent,
+                        role=old_role, from_=old_optional, to=new_optional,
+                        action="changed",
+                        new_agent=replacement.agent if role_changed else None,
+                        new_role=new_role if role_changed else None,
                     )
                 )
 

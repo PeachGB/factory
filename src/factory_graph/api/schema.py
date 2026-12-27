@@ -1016,7 +1016,10 @@ class ImportOptionalChange(_Strict):
     agent: Id
     role: BaseRole
     from_: bool = Field(alias="from")
-    to: bool
+    to: bool | None = None
+    action: Literal["changed", "removed"] = "changed"
+    new_agent: Id | None = None
+    new_role: BaseRole | None = None
 
 
 class ImportPromptChange(_Strict):

@@ -81,7 +81,7 @@ def add(ctx: RequestContext, params: s.ProjectAddParams) -> Any:
 
 @handler("project.update")
 def update(ctx: RequestContext, params: s.ProjectUpdateParams) -> Any:
-    previous = ctx.context.projects.get(params.id)
+    previous = ctx.context.projects.get(params.doc.id)
     stored = ctx.context.projects.update(params.doc, params.base_hash, has_worktrees=ctx.context.integration.has_worktrees)
     try:
         ctx.context.integration.refresh(stored.doc)

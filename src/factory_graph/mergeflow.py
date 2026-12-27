@@ -317,7 +317,7 @@ class MergeDesk:
             if not raw_path:
                 continue
             path = Path(raw_path)
-            if not path.is_dir() or path.is_symlink():
+            if not path.is_dir():
                 continue
             try:
                 git_dir = Path(git._one(
@@ -342,7 +342,7 @@ class MergeDesk:
         if entry is None:
             return None
         path = Path(entry["worktree"])
-        if not path.is_dir() or path.is_symlink():
+        if not path.is_dir():
             return None
         git_dir = Path(git._one(
             _Ctx(cwd=path, git_dir=None), ["rev-parse", "--path-format=absolute", "--absolute-git-dir"],  # type: ignore[arg-type]
@@ -352,7 +352,11 @@ class MergeDesk:
         if any((git_dir / name).exists() for name in _BUSY):
             raise MergeError("in_progress", "another git operation is in progress there", **where)
         status = git._run(
-            checkout, ["status", "--porcelain=v1", "-z", "--untracked-files=no", "--no-renames"],
+            checkout,
+            [
+                "status", "--porcelain=v1", "-z", "--untracked-files=no", "--no-renames",
+                "--ignore-submodules=dirty",
+            ],
             env_extra={"GIT_OPTIONAL_LOCKS": "0"}, allow_truncated=True,
         )
         dirty = [_decode(item[3:]) for item in status.stdout.split(b"\0") if item]
@@ -406,7 +410,8 @@ def _in_the_way(root: Path, name: str, tracked: set[str]) -> bool:
         if parent == root:
             break
         if parent.is_symlink():
-            return True
+            rel = parent.relative_to(root).as_posix()
+            return rel not in tracked
         if parent.is_file():
             rel = parent.relative_to(root).as_posix()
             return rel not in tracked

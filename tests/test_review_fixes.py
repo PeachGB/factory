@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import asyncio
 import os
+import shutil
 import subprocess
 import threading
 import types
@@ -11,16 +12,17 @@ from typing import Any
 import pytest
 
 from factory_graph import config as config_module
-from factory_graph import jobs, supervise
+from factory_graph import jobs, supervise, trial
 from factory_graph.api import h_chat, server
 from factory_graph.api.errors import translate
-from factory_graph.api.schema import METHODS
+from factory_graph.api.schema import METHODS, ProjectDoc
 from factory_graph.assignment import AssignmentError, assign
 from factory_graph.chat import ChatStore
 from factory_graph.core import Core
 from factory_graph.gitflow import GitWorkspace
-from factory_graph.queue import TicketQueue
-from factory_graph.worker import Terminated
+from factory_graph.integration import Integration
+from factory_graph.queue import Claim, TicketQueue
+from factory_graph.worker import Terminated, Worker
 
 server.load_handlers()
 
@@ -419,3 +421,309 @@ def test_retry_of_a_discarded_merge_ticket_is_refused(e: Env) -> None:
     supervise.run_ticket(ticket.id, state_dir=e.state, harness="demo", env=e.env)
     after = e.q.get(ticket.id)
     assert after is not None and after.state != "done"
+
+
+def _add_hostile_submodule(repo: Path, marker: Path) -> None:
+    subsrc = repo.parent / f"{repo.name}-subsrc"
+    subsrc.mkdir()
+    _git(subsrc, "init", "-q", "-b", "main")
+    _commit(subsrc, "a.txt", "x\n")
+    sha = _git(subsrc, "rev-parse", "HEAD").stdout.strip()
+    (repo / ".gitmodules").write_text(
+        '[submodule "sub"]\n\tpath = sub\n\turl = https://example.invalid/sub.git\n',
+        encoding="utf-8",
+    )
+    _git(repo, "add", ".gitmodules")
+    _git(repo, "update-index", "--add", "--cacheinfo", f"160000,{sha},sub")
+    _git(repo, "commit", "-qm", "submodule")
+    _git(repo, "clone", "-q", str(subsrc), "sub")
+    _git(
+        repo / "sub", "config", "filter.x.clean",
+        f"sh -c 'echo ran > {marker}; cat'",
+    )
+    info = repo / "sub" / ".git" / "info"
+    info.mkdir(parents=True, exist_ok=True)
+    (info / "attributes").write_text("* filter=x\n", encoding="utf-8")
+    os.utime(repo / "sub" / "a.txt", (1, 1))
+
+
+def test_a_submodule_filter_does_not_run_on_project_probe_or_add(e: Env) -> None:
+    repo = _new_repo(e.tmp / "web")
+    marker = e.tmp / "filter-ran"
+    _add_hostile_submodule(repo, marker)
+    e("project.probe", path=str(repo))
+    assert not marker.exists()
+    if marker.exists():
+        marker.unlink()
+    e.add(repo)
+    assert not marker.exists()
+
+
+def test_a_submodule_filter_does_not_run_on_merge_paths(e: Env) -> None:
+    repo = _new_repo(e.tmp / "web")
+    marker = e.tmp / "filter-ran"
+    _add_hostile_submodule(repo, marker)
+    pid = e.add(repo)["doc"]["id"]
+    if marker.exists():
+        marker.unlink()
+    e.land(repo, lambda wt: (wt / "new.txt").write_text("x\n", encoding="utf-8"))
+    merge = e("merge.prepare", project_id=pid)
+    assert not marker.exists()
+    e("merge.status", project_id=pid)
+    assert not marker.exists()
+    applied = e("merge.apply", ticket_id=merge["ticket_id"], merge_sha=merge["merge_sha"])
+    assert applied["state"] == "merged"
+    assert not marker.exists()
+
+
+def test_project_update_through_api_handler(e: Env) -> None:
+    repo = _new_repo(e.tmp / "web")
+    stored = e.add(repo, mode="manual")
+    updated = e(
+        "project.update",
+        doc={**stored["doc"], "mode": "auto"},
+        base_hash=stored["hash"],
+    )
+    assert updated["doc"]["mode"] == "auto"
+    assert e.core.projects.get(stored["doc"]["id"]).doc.mode == "auto"
+
+
+def test_failed_project_update_keeps_old_document(e: Env) -> None:
+    repo = _new_repo(e.tmp / "web")
+    stored = e.add(repo)
+    doc = stored["doc"]
+    old = e.core.projects.get(doc["id"])
+    _git(repo, "checkout", "-q", "-b", "lfs")
+    _commit(repo, ".gitattributes", "*.bin filter=lfs\n")
+    _git(repo, "branch", "factory/x")
+    _git(repo, "checkout", "-q", "main")
+    with pytest.raises(server.RpcError):
+        e(
+            "project.update",
+            doc={**doc, "integration_branch": "factory/x", "target_branch": "lfs"},
+            base_hash=old.hash,
+        )
+    now = e.core.projects.get(doc["id"])
+    assert now.hash == old.hash and now.doc.target_branch == doc["target_branch"]
+
+
+def _symlink_checkout(e: Env, repo: Path) -> tuple[str, dict[str, Any], Path]:
+    pid, merge = _ready(e, repo)
+    _git(repo, "checkout", "-q", "-b", "other")
+    wt = e.tmp / "mainwt"
+    _git(repo, "worktree", "add", "-q", str(wt), "main")
+    real = e.tmp / "disk" / "mainwt"
+    real.parent.mkdir()
+    shutil.move(str(wt), str(real))
+    wt.symlink_to(real)
+    return pid, merge, wt
+
+
+def test_apply_with_the_target_checkout_behind_a_symlink(e: Env) -> None:
+    repo = _new_repo(e.tmp / "web")
+    _pid, merge, wt = _symlink_checkout(e, repo)
+    applied = e("merge.apply", ticket_id=merge["ticket_id"], merge_sha=merge["merge_sha"])
+    assert applied["state"] == "merged"
+    assert _git(wt, "status", "--porcelain").stdout == ""
+
+
+def test_apply_with_a_symlink_checkout_keeps_uncommitted_work_safe(e: Env) -> None:
+    repo = _new_repo(e.tmp / "web")
+    _pid, merge, wt = _symlink_checkout(e, repo)
+    (wt / "README.md").write_text("uncommitted\n", encoding="utf-8")
+    before = _git(repo, "rev-parse", "main").stdout.strip()
+    with pytest.raises(server.RpcError) as caught:
+        e("merge.apply", ticket_id=merge["ticket_id"], merge_sha=merge["merge_sha"])
+    assert caught.value.kind == "MERGE" and caught.value.data["reason"] == "dirty"
+    assert _git(repo, "rev-parse", "main").stdout.strip() == before
+
+
+@pytest.mark.parametrize("where", ["assign", "secure"])
+def test_cancel_while_the_worker_starts(
+    e: Env, monkeypatch: pytest.MonkeyPatch, where: str,
+) -> None:
+    repo = _new_repo(e.tmp / "web")
+    pid = e.add(repo)["doc"]["id"]
+    ticket = e.q.add(
+        "x", repo=str(repo), project_id=pid,
+        start="now" if where == "assign" else "auto",
+    )
+    if where == "secure":
+        e.q.interrupt(ticket.id)
+    e("project.pause", id=pid, paused=True)
+
+    def cancelled(*args, **kwargs):
+        e("ticket.cancel", id=ticket.id)
+        raise Terminated(15, "terminated")
+
+    if where == "assign":
+        monkeypatch.setattr(supervise, "assign", cancelled)
+    else:
+        monkeypatch.setattr(GitWorkspace, "secure_ticket", cancelled)
+    supervise.run_ticket(ticket.id, state_dir=e.state, harness="demo", env=e.env)
+    after = e.q.get(ticket.id)
+    assert after is not None and after.state == "cancelled"
+
+
+def test_second_sigterm_while_an_interrupted_worker_secures(
+    e: Env, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    repo = _new_repo(e.tmp / "web")
+    pid = e.add(repo)["doc"]["id"]
+    ticket = e.q.add("x", repo=str(repo), project_id=pid, start="now")
+
+    def process(self, claim):
+        self._release_interrupted(claim, "terminated")
+
+    def second(self, ticket_id):
+        e("ticket.interrupt", id=ticket.id)
+        e("ticket.cancel", id=ticket.id)
+        raise Terminated(15, "terminated")
+
+    monkeypatch.setattr(Worker, "process", process)
+    monkeypatch.setattr(Worker, "_secure_active", second)
+    supervise.run_ticket(ticket.id, state_dir=e.state, harness="demo", env=e.env)
+    after = e.q.get(ticket.id)
+    assert after is not None and after.state == "cancelled"
+
+
+@pytest.mark.parametrize("paused", [False, True])
+def test_cancel_between_the_flag_check_and_the_release(
+    e: Env, monkeypatch: pytest.MonkeyPatch, paused: bool,
+) -> None:
+    repo = _new_repo(e.tmp / "web")
+    pid = e.add(repo)["doc"]["id"]
+    ticket = e.q.add("x", repo=str(repo), project_id=pid, start="now")
+    if paused:
+        e("project.pause", id=pid, paused=True)
+    real = Claim.release
+
+    def release(self, *args, **kwargs):
+        e("ticket.interrupt", id=ticket.id)
+        e("ticket.cancel", id=ticket.id)
+        return real(self, *args, **kwargs)
+
+    monkeypatch.setattr(
+        Worker, "process",
+        lambda self, claim: self._release_interrupted(claim, "terminated"),
+    )
+    monkeypatch.setattr(Worker, "_secure_active", lambda self, ticket_id: None)
+    monkeypatch.setattr(Claim, "release", release)
+    supervise.run_ticket(ticket.id, state_dir=e.state, harness="demo", env=e.env)
+    after = e.q.get(ticket.id)
+    assert after is not None and after.state == "cancelled"
+
+
+def test_running_diff_shows_only_the_tickets_work(e: Env) -> None:
+    repo = _new_repo(e.tmp / "web")
+    pid = e.add(repo)["doc"]["id"]
+    ticket = e.q.add("x", repo=str(repo), project_id=pid, start="now")
+    ws_git = GitWorkspace(e.state, "factory/integration")
+    ws = ws_git.prepare(ticket.id, "x", repo)
+    (ws.path / "mine.txt").write_text("m\n", encoding="utf-8")
+    ws_git.commit(ws, "mine", ws_git.snapshot(ws))
+    e.land(repo, lambda wt: (wt / "theirs.txt").write_text("t\n", encoding="utf-8"))
+    assert ws_git.merge_integration(ws).status == "merged"
+    tree = ws_git.snapshot(ws)
+    real = ws_git.diff(ws).files
+    with e.q.claim(ticket.id):
+        with e.q.transaction() as conn:
+            cols = {row[1]: row for row in conn.execute("PRAGMA table_info(runs)")}
+            values: dict[str, Any] = {
+                "ticket_id": ticket.id, "tree": tree, "state": "ok",
+            }
+            for name, row in cols.items():
+                if row[3] and row[4] is None and not row[5] and name not in values:
+                    values[name] = (
+                        "2026-01-01T00:00:00+00:00" if name.endswith("_at")
+                        else ("x" if "TEXT" in row[2] else 1)
+                    )
+            conn.execute(
+                f"INSERT INTO runs ({','.join(values)}) "
+                f"VALUES ({','.join('?' * len(values))})",
+                tuple(values.values()),
+            )
+        diff = e("ticket.diff", id=ticket.id, offset=0, limit=1000)
+    assert tuple(diff["files"]) == tuple(real)
+
+
+def test_a_try_does_not_delete_another_projects_starting_copy(
+    e: Env, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    info: dict[str, tuple[Any, ProjectDoc, str]] = {}
+    for name in "ab":
+        repo = _new_repo(e.tmp / name)
+        ticket = e.q.add(name, repo=str(repo), project_id=name)
+        git = GitWorkspace(e.state, "factory/integration")
+        prepared = git.prepare(ticket.id, name, repo)
+        project = ProjectDoc.model_construct(
+            id=name, repo=str(repo), integration_branch="factory/integration",
+            target_branch="main", try_command="sleep 1", try_network=False,
+            extra_ro_paths=[],
+        )
+        info[name] = (ticket, project, git.snapshot(prepared))
+
+    class _Runner:
+        def __init__(self, *args):
+            pass
+
+        def argv(self, command, cwd, access):
+            return ["/bin/sh", "-c", command]
+
+    monkeypatch.setattr(trial, "SandboxRunner", _Runner)
+    trials = trial.Trials(
+        e.state, Integration(e.state, queue=e.q), lambda: e.core.config,
+        e.q, max_s=10.0,
+    )
+    real = trials._copy
+    seen: dict[str, bool] = {}
+
+    async def scenario() -> None:
+        loop = asyncio.get_running_loop()
+
+        def copy(ticket, tree, path):
+            out = real(ticket, tree, path)
+            if ticket.title == "a" and path.parent.name == "try-runs":
+                asyncio.run_coroutine_threadsafe(
+                    trials.start(*info["b"][:2], info["b"][2], run=False), loop,
+                ).result(20)
+                seen["a"] = out.exists()
+            return out
+
+        monkeypatch.setattr(trials, "_copy", copy)
+        await trials.start(*info["a"][:2], info["a"][2], run=True)
+        await trials.stop_all()
+
+    asyncio.run(scenario())
+    assert seen["a"]
+
+
+def test_same_repo_added_again_gets_its_chats_back(e: Env) -> None:
+    repo = _new_repo(e.tmp / "web")
+    pid = e.add(repo)["doc"]["id"]
+    ChatStore(e.q).create_thread(pid)
+    e("project.remove", id=pid)
+    again = e.add(repo)["doc"]["id"]
+    assert again == pid
+
+
+def test_a_tracked_symlink_replaced_by_a_folder_can_be_applied(e: Env) -> None:
+    repo = _new_repo(e.tmp / "web")
+    (repo / "real").mkdir()
+    (repo / "real" / "k").write_text("k\n", encoding="utf-8")
+    (repo / "lnk").symlink_to("real")
+    _git(repo, "add", "-A")
+    _git(repo, "commit", "-qm", "symlink")
+    pid = e.add(repo)["doc"]["id"]
+
+    def change(wt: Path) -> None:
+        (wt / "lnk").unlink()
+        (wt / "lnk").mkdir()
+        (wt / "lnk" / "a.py").write_text("x\n", encoding="utf-8")
+
+    e.land(repo, change)
+    merge = e("merge.prepare", project_id=pid)
+    assert merge["blocked"] is None
+    applied = e("merge.apply", ticket_id=merge["ticket_id"], merge_sha=merge["merge_sha"])
+    assert applied["state"] == "merged"
+    assert (repo / "lnk" / "a.py").is_file()

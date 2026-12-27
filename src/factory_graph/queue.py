@@ -1512,6 +1512,26 @@ class Claim:
     ) -> None:
         self._ensure_active()
         with self._queue._connect(immediate=True) as conn:
+            if to_state == "queued":
+                row = conn.execute(
+                    "SELECT cancel_requested FROM tickets WHERE id = ?",
+                    (self._ticket.id,),
+                ).fetchone()
+                if row is not None and int(row["cancel_requested"]):
+                    to_state = "cancelled"
+                    event_kind = "cancelled"
+                    event_data = {}
+                    fields = {
+                        **fields,
+                        "error": None,
+                        "result": None,
+                        "crashes": 0,
+                        "waits": 0,
+                        "retry_requested": False,
+                        "start": "auto",
+                        "not_before": None,
+                        "cancel_requested": False,
+                    }
             self._queue._transition(
                 self._ticket.id, ("running",), to_state, conn=conn, **fields,
             )

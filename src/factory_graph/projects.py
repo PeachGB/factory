@@ -21,6 +21,7 @@ from .docstore import (
     Invalid,
     NotFound,
     _model_issues,
+    atomic_write,
     document_hash,
     valid_id,
 )
@@ -216,7 +217,9 @@ def _inspect_repo(path: str | Path) -> tuple[str, list[str], str | None, bool]:
     if current_branch == "":
         current_branch = None
     res = _git(
-        repo_path, ["status", "--porcelain=v1", "-z", "--untracked-files=normal"], overrides=overrides,
+        repo_path,
+        ["status", "--porcelain=v1", "-z", "--untracked-files=normal", "--ignore-submodules=dirty"],
+        overrides=overrides,
     )
     if res.timed_out or res.exit_code != 0:
         raise RepoError("not_git", "could not read the repository status")
@@ -288,6 +291,19 @@ class ProjectStore:
     def _existing_ids(self) -> set[str]:
         return set(self.store.list_json_ids("projects"))
 
+    def _removed_repo(self, project_id: str) -> str | None:
+        path = self.store.config_dir / "removed" / project_id
+        try:
+            fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_CLOEXEC)
+        except OSError:
+            return None
+        try:
+            with os.fdopen(fd, "rb") as handle:
+                text = handle.read(4096).decode("utf-8", "replace").strip()
+            return text or None
+        except OSError:
+            return None
+
     def _historical_busy_ids(self, repo: str) -> set[str]:
         """Ids mentioned by old tickets, merges or threads that belong to another repository."""
         if self.queue is None:
@@ -312,7 +328,10 @@ class ProjectStore:
             repos_by_id.setdefault(str(row["project_id"]), set()).add(row["repo"])
         busy: set[str] = set()
         for project_id in set(repos_by_id) | merge_ids | thread_ids:
-            repos = repos_by_id.get(project_id, set())
+            repos = repos_by_id.get(project_id)
+            if not repos:
+                removed = self._removed_repo(project_id)
+                repos = {removed} if removed else set()
             normalized = {
                 os.path.realpath(value) if isinstance(value, str) and value else None
                 for value in repos
@@ -613,6 +632,11 @@ class ProjectStore:
             stored = self.store.read_json("projects", project_id, ProjectDoc)
             if not stored.exists:
                 raise NotFound("project", project_id)
+            if isinstance(stored.doc, ProjectDoc):
+                atomic_write(
+                    self.store.config_dir / "removed" / project_id,
+                    (os.path.realpath(stored.doc.repo) + "\n").encode("utf-8"),
+                )
             self.store._delete_json_unlocked("projects", project_id)
 
     def list(self) -> list[StoredProject]:

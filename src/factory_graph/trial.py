@@ -50,6 +50,7 @@ class Trials:
         self.max_s = max_s
         self._running: dict[str, _Running] = {}
         self._starting: set[str] = set()
+        self._starting_tickets: set[str] = set()
 
     def path(self, ticket_id: str) -> Path:
         return self.state_dir / "try" / ticket_id
@@ -63,6 +64,7 @@ class Trials:
         ):
             raise Busy(project.id)
         self._starting.add(project.id)
+        self._starting_tickets.add(ticket.id)
         try:
             await self.stop(ticket.id)
             await asyncio.to_thread(self.remove_old)
@@ -79,6 +81,7 @@ class Trials:
             return path, run
         finally:
             self._starting.discard(project.id)
+            self._starting_tickets.discard(ticket.id)
 
     def _copy(self, ticket: Ticket, tree: str, path: Path) -> Path:
         git = GitWorkspace(self.state_dir)
@@ -166,7 +169,7 @@ class Trials:
         """Copies of tickets that are not waiting for an approval any more, and any older than a week."""
         root = self.state_dir / "try"
         for path in root.iterdir() if root.is_dir() else ():
-            if path.name in self._running:
+            if path.name in self._running or path.name in self._starting_tickets:
                 continue
             ticket = self.queue.get(path.name)
             waiting = ticket is not None and ticket.state in ("needs_you", "queued", "running")
@@ -174,7 +177,7 @@ class Trials:
                 _remove_tree(path) if path.is_dir() and not path.is_symlink() else path.unlink(missing_ok=True)
         runs = self.state_dir / "try-runs"
         for path in runs.iterdir() if runs.is_dir() else ():
-            if path.name in self._running:
+            if path.name in self._running or path.name in self._starting_tickets:
                 continue
             _remove_tree(path) if path.is_dir() and not path.is_symlink() else path.unlink(missing_ok=True)
 

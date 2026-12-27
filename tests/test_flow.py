@@ -306,3 +306,14 @@ def test_cancel_of_running_ticket_in_paused_project(flow: Flow) -> None:
     flow("ticket.cancel", id=ticket)
     flow.idle()
     assert flow("ticket.get", id=ticket)["ticket"]["state"] == "cancelled"
+
+
+def test_cancel_after_interrupt(flow: Flow) -> None:
+    project = flow.project(mode="auto")
+    ticket = flow.ticket(project, "Lento [slow]")
+    flow.until(lambda: flow("system.status")["workers"], "a worker")
+    flow("ticket.interrupt", id=ticket)
+    flow("ticket.cancel", id=ticket)
+    flow.idle()
+    time.sleep(1.5)
+    assert flow("ticket.get", id=ticket)["ticket"]["state"] == "cancelled"

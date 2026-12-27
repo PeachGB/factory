@@ -235,7 +235,14 @@ class Integration:
         if info is None:
             return empty
         try:
-            base_tree = git._rev_tree(git.repo, info.base_sha)
+            head = git._rev(git.repo, f"refs/heads/{info.branch}")
+            integration = git._rev(git.repo, f"refs/heads/{branch}")
+            base_commit = info.base_sha
+            if head is not None and integration is not None:
+                merged = git._merge_base(git.repo, head, integration)
+                if merged is not None:
+                    base_commit = merged
+            base_tree = git._rev_tree(git.repo, base_commit)
             tail = [base_tree, tree]
             if path is not None:
                 tail += ["--", git._validate_relpath(path)]

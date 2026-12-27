@@ -1745,6 +1745,15 @@
     "ImportOptionalChange": {
       "additionalProperties": false,
       "properties": {
+        "action": {
+          "default": "changed",
+          "enum": [
+            "changed",
+            "removed"
+          ],
+          "title": "Action",
+          "type": "string"
+        },
         "agent": {
           "pattern": "^[a-z][a-z0-9-]{0,31}$",
           "title": "Agent",
@@ -1753,6 +1762,44 @@
         "from": {
           "title": "From",
           "type": "boolean"
+        },
+        "new_agent": {
+          "anyOf": [
+            {
+              "pattern": "^[a-z][a-z0-9-]{0,31}$",
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "New Agent"
+        },
+        "new_role": {
+          "anyOf": [
+            {
+              "enum": [
+                "lead",
+                "product",
+                "architect",
+                "design",
+                "build",
+                "qa",
+                "security",
+                "release",
+                "review",
+                "chat",
+                "intake"
+              ],
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "New Role"
         },
         "node": {
           "pattern": "^[a-z][a-z0-9-]{0,31}$",
@@ -1782,8 +1829,16 @@
           "type": "string"
         },
         "to": {
-          "title": "To",
-          "type": "boolean"
+          "anyOf": [
+            {
+              "type": "boolean"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "To"
         }
       },
       "required": [
@@ -1791,8 +1846,7 @@
         "node",
         "agent",
         "role",
-        "from",
-        "to"
+        "from"
       ],
       "title": "ImportOptionalChange",
       "type": "object"
