@@ -28,7 +28,7 @@ function describeCondition(test: string | ConditionTest | null | undefined): str
 function describeFlowChange(change: ImportConditionChange): string {
   const name = change.kind === "condition" ? "la condición" : "la pregunta";
   const quote = (value: string) => change.kind === "question" ? `«${value}»` : value;
-  const from = quote(visible(describeCondition(change.from_)));
+  const from = quote(visible(describeCondition(change.from)));
   const to = quote(visible(describeCondition(change.to)));
   if (change.action === "added") return `agrega ${name}: ${to}`;
   if (change.action === "removed") return `quita ${name}: ${from}`;
