@@ -77,6 +77,27 @@ class MergeWorkspace(GitWorkspace):
     def _start_commit(self, common_ctx: _Ctx, repo_ctx: _Ctx) -> str:
         return self.merge.integration_sha
 
+    def commit(self, ws: WorkspaceInfo, message: str, expected_tree: str) -> str:
+        rec = self._assert_safe(ws)
+        ctx = _Ctx(cwd=rec.path, git_dir=rec.git_dir, work_tree=rec.path)
+        before = self._rev(ctx, "HEAD")
+        sha = super().commit(ws, message, expected_tree)
+        # A clean merge_integration already committed with git's default message; when the
+        # commit node concludes that same tree, put the plan's message on that merge commit.
+        if before is None or sha != before or sha == rec.base_sha:
+            return sha
+        parents = self._run(ctx, ["show", "-s", "--format=%P", sha]).stdout.split()
+        if len(parents) != 2:
+            return sha
+        current = self._run(ctx, ["log", "-1", "--format=%B", sha]).stdout.decode("utf-8", "replace")
+        if current.rstrip("\n") == message.rstrip("\n"):
+            return sha
+        self._run(
+            ctx, ["commit", "--amend", "--file=-", "--cleanup=whitespace"],
+            conf=self._identity_conf(ctx), input=message.encode("utf-8", "replace"),
+        )
+        return self._rev(ctx, "HEAD") or sha
+
     def integrate(self, ws: WorkspaceInfo) -> IntegrationResult:
         rec, common, head = self._landing(ws)
         target = self._rev(common, f"refs/heads/{self.merge.target_branch}")
