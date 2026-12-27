@@ -253,6 +253,114 @@ def test_preview_access_models_prompts_and_destinations(env: Env) -> None:
     assert entry.sends_code_to == []
 
 
+def _pipeline_with_approval(store: DocStore, pipeline_id: str = "mine") -> dict[str, Any]:
+    raw = store.get_pipeline("classic")[0].model_dump(mode="json", by_alias=True)
+    raw["id"] = pipeline_id
+    raw["name"] = "Mine"
+    for node in raw["nodes"]:
+        if node["id"] in ("qa", "security"):
+            node["optional"] = False
+    raw["nodes"].append({"id": "approve", "type": "approval"})
+    for edge in raw["edges"]:
+        if edge["from"] == "release" and edge["on"] == "ok":
+            edge["to"] = "approve"
+    raw["edges"].extend([
+        {"from": "approve", "on": "approved", "to": "review"},
+        {"from": "approve", "on": "rejected", "to": "build"},
+    ])
+    return raw
+
+
+def _weakened_pipeline(store: DocStore, pipeline_id: str = "mine") -> dict[str, Any]:
+    raw = store.get_pipeline("classic")[0].model_dump(mode="json", by_alias=True)
+    raw["id"] = pipeline_id
+    raw["name"] = "Mine"
+    for node in raw["nodes"]:
+        if node["id"] in ("qa", "security", "review"):
+            node["optional"] = node["id"] != "review"
+    return raw
+
+
+def test_preview_names_control_changes_prompts_escalation_and_provider_address(env: Env) -> None:
+    store = env.store
+    stored = PipelineDoc.model_validate(_pipeline_with_approval(store))
+    store.save_pipeline(stored)
+    for agent_id, text in (("build", "Reject anything that touches auth/"), ("release", "Old release")):
+        agent, digest, _, _ = store.get_agent(agent_id)
+        store.save_agent(agent.model_copy(update={"prompt": text}), base_hash=digest)
+    content = _content(
+        pipelines=[_weakened_pipeline(store)],
+        agents=[
+            _agent_json(store, "build", prompt=None),
+            _agent_json(store, "release", prompt="New release"),
+            _agent_json(store, "product", prompt="New product"),
+            _agent_json(store, "qa", escalation=["alt/newer"]),
+        ],
+    )
+    preview = env.bundles.preview(content)
+
+    assert [(a.pipeline, a.node, a.action) for a in preview.approvals] == [
+        ("mine", "approve", "removed"),
+    ]
+    assert {(o.node, o.agent, o.role, o.from_, o.to) for o in preview.optionals} == {
+        ("qa", "qa", "qa", False, True),
+        ("security", "security", "security", False, True),
+    }
+    assert all(item.model_dump(by_alias=True)["from"] is False for item in preview.optionals)
+    prompts = {item.agent: item for item in preview.prompt_changes}
+    assert prompts["build"].action == "removed"
+    assert prompts["build"].from_ == "Reject anything that touches auth/" and prompts["build"].to is None
+    assert prompts["release"].action == "changed"
+    assert prompts["release"].from_ == "Old release" and prompts["release"].to == "New release"
+    assert prompts["product"].action == "added"
+    assert prompts["product"].from_ is None and prompts["product"].to == "New product"
+    qa = next(item for item in preview.escalations if item.agent == "qa")
+    assert qa.to == ["alt/newer"] and qa.from_ == []
+    provider = next(item for item in preview.providers if item.provider == "alt")
+    assert provider.base_url == "https://alt.example.test/v1" and provider.used_by == ["qa"]
+
+    # The provider address is part of the preview hash: moving it invalidates apply.
+    moved = replace(env.cfg, providers={
+        **env.cfg.providers,
+        "alt": replace(env.cfg.providers["alt"], base_url="https://elsewhere.example/v1"),
+    })
+    original = store._config_provider
+    try:
+        store._config_provider = lambda: moved
+        moved_preview = env.bundles.preview(content)
+        assert moved_preview.preview_hash != preview.preview_hash
+        with pytest.raises(Conflict) as exc:
+            env.bundles.apply(content, preview.preview_hash)
+        assert exc.value.hash == moved_preview.preview_hash
+    finally:
+        store._config_provider = original
+
+
+def test_import_checks_and_lists_existing_agents_using_imported_skills(env: Env) -> None:
+    store = env.store
+    store.save_skill("one", _skill(name="One", body="a" * 50))
+    store.save_skill("two", _skill(name="Two", body="b" * 50))
+    for agent_id in ("build", "chat"):
+        agent, digest, _, _ = store.get_agent(agent_id)
+        store.save_agent(agent.model_copy(update={"skills": ["one", "two"]}), base_hash=digest)
+
+    small = _content(skills=[
+        {"id": "one", "text": _skill(name="One", body="a" * 100)},
+        {"id": "two", "text": _skill(name="Two", body="b" * 100)},
+    ])
+    preview = env.bundles.preview(small)
+    assert preview.affected_agents == ["build", "chat"]
+
+    big = _content(skills=[
+        {"id": "one", "text": _skill(name="One", body="a" * 50_000)},
+        {"id": "two", "text": _skill(name="Two", body="b" * 50_000)},
+    ])
+    with pytest.raises(Invalid) as exc:
+        env.bundles.preview(big)
+    oversized = {issue.path for issue in _errors(exc.value.issues) if issue.code == "A5"}
+    assert oversized == {"agents.build.skills", "agents.chat.skills"}
+
+
 def test_preview_rejects_hostile_and_invalid_bundles(env: Env) -> None:
     store = env.store
 

@@ -294,6 +294,18 @@ export interface ImportApplyResult {
   saved: SavedDoc[];
 }
 
+export interface ImportApprovalChange {
+  action: "added" | "removed";
+  node: string;
+  pipeline: string;
+}
+
+export interface ImportEscalationChange {
+  agent: string;
+  from: string[];
+  to: string[];
+}
+
 export interface ImportItem {
   action: "create" | "replace";
   id: string;
@@ -308,15 +320,30 @@ export interface ImportModel {
   to: string[];
 }
 
+export interface ImportOptionalChange {
+  agent: string;
+  from: boolean;
+  node: string;
+  pipeline: string;
+  role: "lead" | "product" | "architect" | "design" | "build" | "qa" | "security" | "release" | "review" | "chat" | "intake";
+  to: boolean;
+}
+
 export interface ImportPreview {
   access: ImportAccess[];
+  affected_agents: string[];
+  approvals: ImportApprovalChange[];
   commands: unknown[];
+  escalations: ImportEscalationChange[];
   issues: Issue[];
   items: ImportItem[];
   models: ImportModel[];
   network: unknown[];
+  optionals: ImportOptionalChange[];
   preview_hash: string;
+  prompt_changes: ImportPromptChange[];
   prompts: PromptText[];
+  providers: ImportProvider[];
   skills: SkillText[];
 }
 
@@ -326,14 +353,33 @@ export interface ImportPreviewParams {
 
 export interface ImportPreviewResult {
   access: ImportAccess[];
+  affected_agents: string[];
+  approvals: ImportApprovalChange[];
   commands: unknown[];
+  escalations: ImportEscalationChange[];
   issues: Issue[];
   items: ImportItem[];
   models: ImportModel[];
   network: unknown[];
+  optionals: ImportOptionalChange[];
   preview_hash: string;
+  prompt_changes: ImportPromptChange[];
   prompts: PromptText[];
+  providers: ImportProvider[];
   skills: SkillText[];
+}
+
+export interface ImportPromptChange {
+  action: "added" | "removed" | "changed";
+  agent: string;
+  from?: string | null;
+  to?: string | null;
+}
+
+export interface ImportProvider {
+  base_url?: string | null;
+  provider: string;
+  used_by: string[];
 }
 
 export interface InUseErrorData {

@@ -1595,6 +1595,67 @@
       "title": "ImportApplyResult",
       "type": "object"
     },
+    "ImportApprovalChange": {
+      "additionalProperties": false,
+      "properties": {
+        "action": {
+          "enum": [
+            "added",
+            "removed"
+          ],
+          "title": "Action",
+          "type": "string"
+        },
+        "node": {
+          "pattern": "^[a-z][a-z0-9-]{0,31}$",
+          "title": "Node",
+          "type": "string"
+        },
+        "pipeline": {
+          "pattern": "^[a-z][a-z0-9-]{0,31}$",
+          "title": "Pipeline",
+          "type": "string"
+        }
+      },
+      "required": [
+        "pipeline",
+        "node",
+        "action"
+      ],
+      "title": "ImportApprovalChange",
+      "type": "object"
+    },
+    "ImportEscalationChange": {
+      "additionalProperties": false,
+      "properties": {
+        "agent": {
+          "pattern": "^[a-z][a-z0-9-]{0,31}$",
+          "title": "Agent",
+          "type": "string"
+        },
+        "from": {
+          "items": {
+            "type": "string"
+          },
+          "title": "From",
+          "type": "array"
+        },
+        "to": {
+          "items": {
+            "type": "string"
+          },
+          "title": "To",
+          "type": "array"
+        }
+      },
+      "required": [
+        "agent",
+        "from",
+        "to"
+      ],
+      "title": "ImportEscalationChange",
+      "type": "object"
+    },
     "ImportItem": {
       "additionalProperties": false,
       "properties": {
@@ -1673,6 +1734,61 @@
       "title": "ImportModel",
       "type": "object"
     },
+    "ImportOptionalChange": {
+      "additionalProperties": false,
+      "properties": {
+        "agent": {
+          "pattern": "^[a-z][a-z0-9-]{0,31}$",
+          "title": "Agent",
+          "type": "string"
+        },
+        "from": {
+          "title": "From",
+          "type": "boolean"
+        },
+        "node": {
+          "pattern": "^[a-z][a-z0-9-]{0,31}$",
+          "title": "Node",
+          "type": "string"
+        },
+        "pipeline": {
+          "pattern": "^[a-z][a-z0-9-]{0,31}$",
+          "title": "Pipeline",
+          "type": "string"
+        },
+        "role": {
+          "enum": [
+            "lead",
+            "product",
+            "architect",
+            "design",
+            "build",
+            "qa",
+            "security",
+            "release",
+            "review",
+            "chat",
+            "intake"
+          ],
+          "title": "Role",
+          "type": "string"
+        },
+        "to": {
+          "title": "To",
+          "type": "boolean"
+        }
+      },
+      "required": [
+        "pipeline",
+        "node",
+        "agent",
+        "role",
+        "from",
+        "to"
+      ],
+      "title": "ImportOptionalChange",
+      "type": "object"
+    },
     "ImportPreview": {
       "additionalProperties": false,
       "properties": {
@@ -1683,9 +1799,31 @@
           "title": "Access",
           "type": "array"
         },
+        "affected_agents": {
+          "items": {
+            "pattern": "^[a-z][a-z0-9-]{0,31}$",
+            "type": "string"
+          },
+          "title": "Affected Agents",
+          "type": "array"
+        },
+        "approvals": {
+          "items": {
+            "$ref": "#/$defs/ImportApprovalChange"
+          },
+          "title": "Approvals",
+          "type": "array"
+        },
         "commands": {
           "items": {},
           "title": "Commands",
+          "type": "array"
+        },
+        "escalations": {
+          "items": {
+            "$ref": "#/$defs/ImportEscalationChange"
+          },
+          "title": "Escalations",
           "type": "array"
         },
         "issues": {
@@ -1714,16 +1852,37 @@
           "title": "Network",
           "type": "array"
         },
+        "optionals": {
+          "items": {
+            "$ref": "#/$defs/ImportOptionalChange"
+          },
+          "title": "Optionals",
+          "type": "array"
+        },
         "preview_hash": {
           "pattern": "^[0-9a-f]{64}$",
           "title": "Preview Hash",
           "type": "string"
+        },
+        "prompt_changes": {
+          "items": {
+            "$ref": "#/$defs/ImportPromptChange"
+          },
+          "title": "Prompt Changes",
+          "type": "array"
         },
         "prompts": {
           "items": {
             "$ref": "#/$defs/PromptText"
           },
           "title": "Prompts",
+          "type": "array"
+        },
+        "providers": {
+          "items": {
+            "$ref": "#/$defs/ImportProvider"
+          },
+          "title": "Providers",
           "type": "array"
         },
         "skills": {
@@ -1738,7 +1897,13 @@
         "preview_hash",
         "items",
         "access",
+        "approvals",
+        "optionals",
+        "prompt_changes",
         "models",
+        "escalations",
+        "providers",
+        "affected_agents",
         "prompts",
         "skills",
         "commands",
@@ -1773,9 +1938,31 @@
           "title": "Access",
           "type": "array"
         },
+        "affected_agents": {
+          "items": {
+            "pattern": "^[a-z][a-z0-9-]{0,31}$",
+            "type": "string"
+          },
+          "title": "Affected Agents",
+          "type": "array"
+        },
+        "approvals": {
+          "items": {
+            "$ref": "#/$defs/ImportApprovalChange"
+          },
+          "title": "Approvals",
+          "type": "array"
+        },
         "commands": {
           "items": {},
           "title": "Commands",
+          "type": "array"
+        },
+        "escalations": {
+          "items": {
+            "$ref": "#/$defs/ImportEscalationChange"
+          },
+          "title": "Escalations",
           "type": "array"
         },
         "issues": {
@@ -1804,16 +1991,37 @@
           "title": "Network",
           "type": "array"
         },
+        "optionals": {
+          "items": {
+            "$ref": "#/$defs/ImportOptionalChange"
+          },
+          "title": "Optionals",
+          "type": "array"
+        },
         "preview_hash": {
           "pattern": "^[0-9a-f]{64}$",
           "title": "Preview Hash",
           "type": "string"
+        },
+        "prompt_changes": {
+          "items": {
+            "$ref": "#/$defs/ImportPromptChange"
+          },
+          "title": "Prompt Changes",
+          "type": "array"
         },
         "prompts": {
           "items": {
             "$ref": "#/$defs/PromptText"
           },
           "title": "Prompts",
+          "type": "array"
+        },
+        "providers": {
+          "items": {
+            "$ref": "#/$defs/ImportProvider"
+          },
+          "title": "Providers",
           "type": "array"
         },
         "skills": {
@@ -1828,7 +2036,13 @@
         "preview_hash",
         "items",
         "access",
+        "approvals",
+        "optionals",
+        "prompt_changes",
         "models",
+        "escalations",
+        "providers",
+        "affected_agents",
         "prompts",
         "skills",
         "commands",
@@ -1836,6 +2050,91 @@
         "issues"
       ],
       "title": "ImportPreviewResult",
+      "type": "object"
+    },
+    "ImportPromptChange": {
+      "additionalProperties": false,
+      "properties": {
+        "action": {
+          "enum": [
+            "added",
+            "removed",
+            "changed"
+          ],
+          "title": "Action",
+          "type": "string"
+        },
+        "agent": {
+          "pattern": "^[a-z][a-z0-9-]{0,31}$",
+          "title": "Agent",
+          "type": "string"
+        },
+        "from": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "From"
+        },
+        "to": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "To"
+        }
+      },
+      "required": [
+        "agent",
+        "action"
+      ],
+      "title": "ImportPromptChange",
+      "type": "object"
+    },
+    "ImportProvider": {
+      "additionalProperties": false,
+      "properties": {
+        "base_url": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Base Url"
+        },
+        "provider": {
+          "pattern": "^[a-z][a-z0-9-]{0,31}$",
+          "title": "Provider",
+          "type": "string"
+        },
+        "used_by": {
+          "items": {
+            "pattern": "^[a-z][a-z0-9-]{0,31}$",
+            "type": "string"
+          },
+          "title": "Used By",
+          "type": "array"
+        }
+      },
+      "required": [
+        "provider",
+        "used_by"
+      ],
+      "title": "ImportProvider",
       "type": "object"
     },
     "InUseErrorData": {

@@ -8,6 +8,7 @@ import { Button, Dialog, Tag } from "../ui/kit";
 import { ErrorNote } from "../ui/kit-extra";
 
 const KIND = { pipeline: "Pipeline", agent: "Agente", skill: "Skill" };
+const PROMPT_ACTION = { added: "agrega instrucciones", removed: "quita instrucciones", changed: "cambia instrucciones" };
 
 /** Shows everything an imported file would change before anything is saved. */
 export function ImportDialog({ onClose }: { onClose: () => void }) {
@@ -31,8 +32,14 @@ export function ImportDialog({ onClose }: { onClose: () => void }) {
         <p className="muted">Un archivo importado no puede traer comandos, abrir la red ni agregar proveedores. Lo que sí trae es esto: leelo si no confiás en quien te lo pasó.</p>
         <ul className="tickets">{p.items.map((i) => <li key={i.kind + i.id} className="ticket"><div className="grow"><span className="ticket-title">{visible(i.name)}</span><span className="small muted">{KIND[i.kind]}, <code>{i.id}</code></span></div><Tag tone={i.action === "replace" ? "bad" : "ok"} icon={i.action === "replace" ? "warn" : "plus"}>{i.action === "replace" ? "reemplaza al que tenés" : "nuevo"}</Tag></li>)}</ul>
         {p.access.length > 0 && <section><h3>Permisos</h3><ul className="bullets">{p.access.map((a) => <li key={a.agent}><strong>{a.agent}</strong> {a.from ? <>pasa de «{ACCESS[a.from as keyof typeof ACCESS] ?? a.from}» a </> : null}«{ACCESS[a.to as keyof typeof ACCESS] ?? a.to}»</li>)}</ul></section>}
+        {p.approvals.length > 0 && <section><h3>Control de aprobación</h3><ul className="bullets">{p.approvals.map((a) => <li key={a.pipeline + a.node}><strong>{a.pipeline}</strong>: nodo de aprobación <code>{a.node}</code> {a.action === "added" ? "agregado" : "quitado"}</li>)}</ul></section>}
+        {p.optionals.length > 0 && <section><h3>Revisiones opcionales</h3><ul className="bullets">{p.optionals.map((o) => <li key={o.pipeline + o.node}><strong>{o.pipeline}</strong>: <code>{o.node}</code> ({o.role}) pasa de {o.from ? "opcional" : "obligatorio"} a {o.to ? "opcional" : "obligatorio"}</li>)}</ul></section>}
+        {p.prompt_changes.length > 0 && <section><h3>Instrucciones personalizadas</h3><ul className="bullets">{p.prompt_changes.map((c) => <li key={c.agent}><strong>{c.agent}</strong>: {PROMPT_ACTION[c.action]}{c.from && <details><summary>texto anterior</summary><pre className="well output">{visible(c.from)}</pre></details>}{c.to && <details><summary>texto nuevo</summary><pre className="well output">{visible(c.to)}</pre></details>}</li>)}</ul></section>}
         {elsewhere.length > 0 && <div className="notice notice-call"><Icon name="warn" /><div className="grow"><strong>Tu código se manda a otros proveedores</strong><ul className="bullets">{elsewhere.map((e) => <li key={e} className="wrap-anywhere">{visible(e)}</li>)}</ul></div></div>}
         {p.models.length > 0 && <section><h3>Modelos</h3><ul className="bullets">{p.models.map((m) => <li key={m.agent}><strong>{m.agent}</strong>: <span className="mono">{visible(m.to.join(", "))}</span></li>)}</ul></section>}
+        {p.escalations.length > 0 && <section><h3>Respaldos de modelos</h3><ul className="bullets">{p.escalations.map((e) => <li key={e.agent}><strong>{e.agent}</strong>: <span className="mono">{visible(e.from.join(", ") || "ninguno")}</span> → <span className="mono">{visible(e.to.join(", ") || "ninguno")}</span></li>)}</ul></section>}
+        {p.providers.length > 0 && <section><h3>Direcciones de los proveedores</h3><ul className="bullets">{p.providers.map((pr) => <li key={pr.provider}><strong>{pr.provider}</strong> → <span className="wrap-anywhere">{visible(pr.base_url ?? "dirección predeterminada")}</span> ({pr.used_by.join(", ")})</li>)}</ul></section>}
+        {p.affected_agents.length > 0 && <section><h3>Otros agentes afectados</h3><p className="muted">Ya usan una skill importada: <span className="mono">{p.affected_agents.join(", ")}</span></p></section>}
         {p.prompts.map((t) => <details key={t.agent} open><summary>Instrucciones de {t.agent}</summary><pre className="well output">{visible(t.text)}</pre></details>)}
         {p.skills.map((t) => <details key={t.id} open><summary>Skill {t.id}</summary><pre className="well output">{visible(t.text)}</pre></details>)}
         {p.issues.map((i) => <div key={i.path + i.code} className={`notice ${i.severity === "error" ? "notice-bad" : ""}`}><Icon name="warn" /><span className="grow wrap-anywhere">{i.message}</span></div>)}

@@ -1004,6 +1004,40 @@ class ImportModel(_Strict):
     sends_code_to: list[str]
 
 
+class ImportApprovalChange(_Strict):
+    pipeline: Id
+    node: Id
+    action: Literal["added", "removed"]
+
+
+class ImportOptionalChange(_Strict):
+    pipeline: Id
+    node: Id
+    agent: Id
+    role: BaseRole
+    from_: bool = Field(alias="from")
+    to: bool
+
+
+class ImportPromptChange(_Strict):
+    agent: Id
+    action: Literal["added", "removed", "changed"]
+    from_: str | None = Field(default=None, alias="from")
+    to: str | None = None
+
+
+class ImportEscalationChange(_Strict):
+    agent: Id
+    from_: list[str] = Field(alias="from")
+    to: list[str]
+
+
+class ImportProvider(_Strict):
+    provider: Id
+    base_url: str | None = None
+    used_by: list[Id]
+
+
 class PromptText(_Strict):
     agent: Id
     text: str
@@ -1025,7 +1059,13 @@ class ImportPreview(_Strict):
     preview_hash: Hash
     items: list[ImportItem]
     access: list[ImportAccess]
+    approvals: list[ImportApprovalChange]
+    optionals: list[ImportOptionalChange]
+    prompt_changes: list[ImportPromptChange]
     models: list[ImportModel]
+    escalations: list[ImportEscalationChange]
+    providers: list[ImportProvider]
+    affected_agents: list[Id]
     prompts: list[PromptText]
     skills: list[SkillText]
     commands: list[Any]

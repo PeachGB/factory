@@ -7,7 +7,6 @@ import os
 import stat
 from pathlib import Path
 from typing import Any
-from urllib.parse import urlparse
 
 from pydantic import ValidationError
 
@@ -17,9 +16,14 @@ from .api.schema import (
     AgentDoc,
     Bundle,
     ImportAccess,
+    ImportApprovalChange,
+    ImportEscalationChange,
     ImportItem,
     ImportModel,
+    ImportOptionalChange,
     ImportPreview,
+    ImportPromptChange,
+    ImportProvider,
     Issue,
     PipelineDoc,
     PromptText,
@@ -50,13 +54,7 @@ def _issue(path: str, code: str, message: str, *, severity: str = "error") -> Is
 def _destination(provider: str, config: Any) -> str:
     cfg = config.providers.get(provider)
     base_url = getattr(cfg, "base_url", None) if cfg is not None else None
-    host: str | None = None
-    if base_url:
-        try:
-            host = urlparse(base_url).hostname
-        except ValueError:
-            host = None
-    return f"{provider} ({host})" if host else provider
+    return f"{provider} ({base_url})" if base_url else provider
 
 
 def _snapshot(path: Path) -> bytes | None:
@@ -262,7 +260,8 @@ class BundleStore:
                     )
                 )
 
-        candidate_agents = store.effective_agents()
+        old_agents = store.effective_agents()
+        candidate_agents = dict(old_agents)
         for agent in bundle.agents:
             candidate_agents[agent.id] = agent
         for index, doc in enumerate(bundle.pipelines):
@@ -295,6 +294,24 @@ class BundleStore:
                         message=issue.message,
                         node_id=issue.node_id,
                         severity="error",
+                    )
+                )
+
+        imported_skill_ids = {skill.id for skill in bundle.skills}
+        affected_agents = sorted(
+            agent_id for agent_id, agent in old_agents.items()
+            if agent_id not in imported_agent_ids
+            and any(skill_id in imported_skill_ids for skill_id in agent.skills)
+        )
+        for agent_id in affected_agents:
+            for issue in store._agent_issues(old_agents[agent_id], config, all_skill_texts):
+                issues.append(
+                    Issue(
+                        path=f"agents.{agent_id}.{issue.path}",
+                        code=issue.code,
+                        message=issue.message,
+                        node_id=issue.node_id,
+                        severity=issue.severity,
                     )
                 )
 
@@ -341,10 +358,11 @@ class BundleStore:
                 return stored.doc if isinstance(stored.doc, AgentDoc) else None
             return builtins.get(agent_id)
 
+        previous_agents = {agent.id: existing_agent(agent.id) for agent in bundle.agents}
         access: list[ImportAccess] = []
         models: list[ImportModel] = []
         for agent in bundle.agents:
-            previous = existing_agent(agent.id)
+            previous = previous_agents[agent.id]
             if previous is None or previous.access != agent.access:
                 access.append(
                     ImportAccess(
@@ -384,6 +402,96 @@ class BundleStore:
                     )
                 )
 
+        protected_roles = ("review", "qa", "security")
+        approvals: list[ImportApprovalChange] = []
+        optionals: list[ImportOptionalChange] = []
+        for doc in bundle.pipelines:
+            stored = store.read_json("pipelines", doc.id, PipelineDoc)
+            previous_doc = (
+                stored.doc if stored.exists and isinstance(stored.doc, PipelineDoc) else None
+            )
+            old_nodes = {node.id: node for node in previous_doc.nodes} if previous_doc else {}
+            old_approvals = {
+                node_id for node_id, node in old_nodes.items()
+                if getattr(node, "type", None) == "approval"
+            }
+            new_approvals = {
+                node.id for node in doc.nodes
+                if getattr(node, "type", None) == "approval"
+            }
+            for node_id in sorted(new_approvals - old_approvals):
+                approvals.append(
+                    ImportApprovalChange(pipeline=doc.id, node=node_id, action="added")
+                )
+            for node_id in sorted(old_approvals - new_approvals):
+                approvals.append(
+                    ImportApprovalChange(pipeline=doc.id, node=node_id, action="removed")
+                )
+            if previous_doc is None:
+                continue
+            for node in doc.nodes:
+                if getattr(node, "type", None) != "agent":
+                    continue
+                old = old_nodes.get(node.id)
+                if old is None or getattr(old, "type", None) != "agent":
+                    continue
+                if bool(old.optional) == bool(node.optional):
+                    continue
+                old_agent = old_agents.get(old.agent)
+                new_agent = candidate_agents.get(node.agent)
+                old_role = old_agent.role if old_agent is not None else None
+                new_role = new_agent.role if new_agent is not None else None
+                if old_role not in protected_roles and new_role not in protected_roles:
+                    continue
+                role = new_role if new_role in protected_roles else old_role
+                optionals.append(
+                    ImportOptionalChange(
+                        pipeline=doc.id, node=node.id, agent=node.agent,
+                        role=role, from_=bool(old.optional), to=bool(node.optional),
+                    )
+                )
+
+        prompt_changes: list[ImportPromptChange] = []
+        escalations: list[ImportEscalationChange] = []
+        for agent in bundle.agents:
+            previous = previous_agents[agent.id]
+            old_prompt = previous.prompt if previous is not None else None
+            new_prompt = agent.prompt
+            if old_prompt != new_prompt:
+                if old_prompt is None:
+                    action = "added"
+                elif new_prompt is None:
+                    action = "removed"
+                else:
+                    action = "changed"
+                prompt_changes.append(
+                    ImportPromptChange(
+                        agent=agent.id, action=action, from_=old_prompt, to=new_prompt,
+                    )
+                )
+            old_escalation = list(previous.escalation) if previous is not None else []
+            new_escalation = list(agent.escalation)
+            if old_escalation != new_escalation:
+                escalations.append(
+                    ImportEscalationChange(
+                        agent=agent.id, from_=old_escalation, to=new_escalation,
+                    )
+                )
+
+        provider_usage: dict[str, set[str]] = {}
+        for agent in bundle.agents:
+            for ref in (*agent.models, *agent.escalation):
+                provider = str(ref).split("/", 1)[0]
+                provider_usage.setdefault(provider, set()).add(agent.id)
+        providers = [
+            ImportProvider(
+                provider=provider_id,
+                base_url=getattr(config.providers.get(provider_id), "base_url", None),
+                used_by=sorted(provider_usage[provider_id]),
+            )
+            for provider_id in sorted(provider_usage)
+        ]
+
         prompts = [
             PromptText(agent=agent.id, text=agent.prompt)
             for agent in bundle.agents
@@ -422,16 +530,34 @@ class BundleStore:
                     else raw_hash(stored_skill.raw)
                 )
             replacements[f"{item.kind}:{item.id}"] = digest
+        provider_addresses = [
+            {
+                "id": provider_id,
+                "kind": getattr(provider, "kind", None),
+                "base_url": getattr(provider, "base_url", None),
+            }
+            for provider_id, provider in sorted(config.providers.items())
+        ]
         preview_hash = hashlib.sha256(
             pipeline_module.canonical_json(
-                {"content": content, "replacements": replacements}
+                {
+                    "content": content,
+                    "replacements": replacements,
+                    "providers": provider_addresses,
+                }
             ).encode("utf-8")
         ).hexdigest()
         preview = ImportPreview(
             preview_hash=preview_hash,
             items=items,
             access=access,
+            approvals=approvals,
+            optionals=optionals,
+            prompt_changes=prompt_changes,
             models=models,
+            escalations=escalations,
+            providers=providers,
+            affected_agents=affected_agents,
             prompts=prompts,
             skills=preview_skills,
             commands=[],
