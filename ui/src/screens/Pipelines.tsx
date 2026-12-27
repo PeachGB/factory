@@ -1,5 +1,6 @@
 import { useEffect, useMemo, useState } from "react";
 import { call, transport, useAction, useQuery } from "../api/client";
+import { toApiError, type ApiError } from "../api/transport";
 import type { AgentDoc, Issue, PipelineDoc, PipelineGetResult, PipelineRow } from "../api/types.gen";
 import { usePipeline, useToast } from "../app/crew";
 import { format, go } from "../app/route";
@@ -9,7 +10,7 @@ import { Table } from "../table/Table";
 import { ROLE, TEMPLATE } from "../text/es";
 import { Icon } from "../ui/Icon";
 import { Button, Check, Dialog, Select, Tag, TextArea, TextField } from "../ui/kit";
-import { Confirm, ErrorNote, Loaded } from "../ui/kit-extra";
+import { Confirm, ErrorNote, Loaded, Skeleton } from "../ui/kit-extra";
 import { ImportDialog } from "./ImportDialog";
 
 const KIND = { work: "Para los tickets", research: "Para investigar", merge: "Para los merges" } as const;
@@ -51,14 +52,26 @@ function Edit({ id }: { id: string }) {
   const query = useQuery("pipeline.get", { id });
   const list = useQuery("agent.list", {}, (e) => e.kind === "document");
   const [crew, setCrew] = useState<Record<string, AgentDoc> | null>(null);
+  const [failed, setFailed] = useState<ApiError | null>(null);
+  const [attempt, setAttempt] = useState(0);
   const ids = list.data?.agents.map((a) => a.id).join(" ");
   useEffect(() => {
-    if (!ids) return;
+    if (!list.data) return;
+    if (!ids) { setCrew({}); setFailed(null); return; }
     let live = true;
-    void Promise.all(ids.split(" ").map((a) => call("agent.get", { id: a }))).then((all) => { if (live) setCrew(Object.fromEntries(all.map((a) => [a.doc.id, a.doc]))); }, () => {});
+    setFailed(null);
+    void Promise.all(ids.split(" ").map((a) => call("agent.get", { id: a }))).then(
+      (all) => { if (live) setCrew(Object.fromEntries(all.map((a) => [a.doc.id, a.doc]))); },
+      (reason) => { if (live) setFailed(toApiError(reason)); },
+    );
     return () => { live = false; };
-  }, [ids]);
-  return <div className="pipe-page"><Loaded query={query} lines={8}>{(got) => (crew ? <Editor got={got} crew={crew} /> : null)}</Loaded></div>;
+  }, [ids, list.data, attempt]);
+  return <div className="pipe-page"><Loaded query={query} lines={8}>{(got) => {
+    if (crew) return <Editor got={got} crew={crew} />;
+    if (failed) return <ErrorNote error={failed} retry={() => setAttempt((n) => n + 1)} />;
+    if (list.error) return <ErrorNote error={list.error} retry={list.reload} />;
+    return <Skeleton lines={8} />;
+  }}</Loaded></div>;
 }
 
 function Editor({ got, crew }: { got: PipelineGetResult; crew: Record<string, AgentDoc> }) {

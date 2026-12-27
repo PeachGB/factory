@@ -428,6 +428,18 @@ def test_list_shows_waiting_until_and_status_shows_runs(tmp_path: Path) -> None:
     assert payload["result"]["runs"] == runs
 
 
+def test_serve_refuses_config_path_that_is_not_a_regular_file(tmp_path: Path) -> None:
+    env = _env(tmp_path)
+    result = _run(
+        ["serve", "--config", "/dev/null", "--state-dir", str(tmp_path / "state"),
+         "--socket", str(tmp_path / "run" / "api.sock")],
+        env,
+    )
+    assert result.returncode == 1
+    assert "regular file" in result.stderr
+    assert "Traceback" not in result.stderr
+
+
 def test_config_command_prints_effective_config_without_secret(
     tmp_path: Path,
 ) -> None:

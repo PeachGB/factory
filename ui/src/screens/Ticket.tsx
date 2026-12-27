@@ -1,11 +1,11 @@
 import { useEffect, useMemo, useState } from "react";
 import { call, useAction, useQuery } from "../api/client";
 import type { Project, Run, Ticket as TicketDoc } from "../api/types.gen";
-import { usePipeline } from "../app/crew";
+import { usePipelineState } from "../app/crew";
 import { go } from "../app/route";
-import { slotStates, type Slot } from "../table/layout";
+import { currentRuns, slotStates, type Slot } from "../table/layout";
 import { Table } from "../table/Table";
-import { PIECE, PRIORITY, TEMPLATE, ago, ticketState } from "../text/es";
+import { PIECE, PRIORITY, TEMPLATE, ago, backendText, ticketState } from "../text/es";
 import { Icon } from "../ui/Icon";
 import { Button, Dialog, Empty, Segments, Tag, TextArea } from "../ui/kit";
 import { Confirm, ErrorNote, Loaded, useNow } from "../ui/kit-extra";
@@ -19,13 +19,13 @@ type Tab = "activity" | "diff" | "request" | "usage";
 
 export function Ticket({ project, id }: { project: Project; id: string }) {
   const query = useQuery("ticket.get", { id }, (e) => e.ticket_id === id);
-  return <div className="ticket-page"><Loaded query={query} lines={8}>{({ ticket, runs, cursor }) => <Live project={project} ticket={ticket} runs={runs} cursor={cursor} />}</Loaded></div>;
+  return <div className="ticket-page"><Loaded query={query} lines={8}>{({ ticket, runs, cursor }) => <Live project={project} ticket={ticket} runs={runs} cursor={cursor} reload={query.reload} />}</Loaded></div>;
 }
 
-function Live({ project, ticket, runs, cursor }: { project: Project; ticket: TicketDoc; runs: Run[]; cursor: number }) {
+function Live({ project, ticket, runs, cursor, reload }: { project: Project; ticket: TicketDoc; runs: Run[]; cursor: number; reload: () => void }) {
   const manual = project.doc.mode === "manual";
-  const pipeline = usePipeline(ticket.pipeline ? { hash: ticket.pipeline.hash } : { id: ticket.kind === "merge" ? project.doc.devops_pipeline : ticket.kind === "research" ? project.doc.research_pipeline : project.doc.pipeline }, manual || ticket.question?.kind === "approval");
-  const current = useMemo(() => runs.filter((r) => r.id > 0), [runs]);
+  const { pipeline, error: pipelineError, reload: reloadPipeline } = usePipelineState(ticket.pipeline ? { hash: ticket.pipeline.hash } : { id: ticket.kind === "merge" ? project.doc.devops_pipeline : ticket.kind === "research" ? project.doc.research_pipeline : project.doc.pipeline }, manual || ticket.question?.kind === "approval");
+  const current = useMemo(() => currentRuns(ticket, runs), [runs, ticket.generation]);
   const [picked, setPicked] = useState<string | null>(null);
   const [tab, setTab] = useState<Tab>("activity");
   const [changing, setChanging] = useState(false);
@@ -56,7 +56,7 @@ function Live({ project, ticket, runs, cursor }: { project: Project; ticket: Tic
         <Button kind="quiet" small icon="left" onClick={() => go({ at: "project", project: project.doc.id })}>{project.doc.name}</Button>
         <div className="row" style={{ alignItems: "flex-start" }}>
           <h1 className="grow wrap-anywhere">{ticket.title}</h1>
-          <Actions project={project} ticket={ticket} onChange={() => setChanging(true)} />
+          <Actions project={project} ticket={ticket} onChange={() => setChanging(true)} reload={reload} />
         </div>
         <p className="row muted small" style={{ flexWrap: "wrap" }}>
           <Tag tone={look.tone} icon={look.icon}>{look.text}</Tag>
@@ -64,11 +64,14 @@ function Live({ project, ticket, runs, cursor }: { project: Project; ticket: Tic
           <span className="mono selectable">{ticket.id}</span>
         </p>
       </header>
-      {ticket.state === "failed" && <div className="notice notice-bad"><Icon name="cross" /><span className="grow wrap-anywhere selectable">{ticket.error || "El ticket falló sin dejar un motivo."}</span></div>}
-      {ticket.state === "queued" && ticket.not_before && new Date(ticket.not_before) > new Date() && <div className="notice"><Icon name="clock" /><span className="grow">Ningún modelo de esta etapa está disponible. Reintenta solo {ago(ticket.not_before)}.{ticket.error && <span className="muted wrap-anywhere"> {ticket.error}</span>}</span></div>}
+      {ticket.state === "failed"
+        ? <div className="notice notice-bad"><Icon name="cross" /><span className="grow wrap-anywhere selectable">{backendText(ticket.error || "El ticket falló sin dejar un motivo.")}</span></div>
+        : ticket.error && <div className="notice notice-bad"><Icon name="warn" /><span className="grow wrap-anywhere selectable">{backendText(ticket.error)}</span></div>}
+      {ticket.state === "queued" && ticket.not_before && new Date(ticket.not_before) > new Date() && <div className="notice"><Icon name="clock" /><span className="grow">Ningún modelo de esta etapa está disponible. Reintenta solo {ago(ticket.not_before)}.</span></div>}
       {ticket.state === "done" && <Done ticket={ticket} project={project} />}
       {ticket.changes.filter((c) => c.state === "pending").map((c) => <div className="notice" key={c.id}><Icon name="edit" /><span className="grow wrap-anywhere">Cambio pedido, entra en la próxima etapa: {c.text}</span></div>)}
       {ticket.state === "needs_you" && ticket.question && <NeedsYou ticket={ticket} project={project} runs={current} slot={slots.find((s) => s.id === ticket.question!.context.node)} onDiff={() => setTab("diff")} />}
+      {pipelineError && <ErrorNote error={pipelineError} retry={reloadPipeline} />}
       {pipeline && <Table bars={pipeline.bars} states={states} selected={node} onSelect={pickNode} label="Etapas del ticket" />}
       <div className="row">
         <Segments label="Qué ver" value={tab} onChange={setTab} options={[["activity", "Actividad"], ["diff", "Cambios"], ["request", "Pedido y plan"], ["usage", "Consumo"]]} />
@@ -77,7 +80,7 @@ function Live({ project, ticket, runs, cursor }: { project: Project; ticket: Tic
       {tab === "activity" && <Activity node={node} slot={slot} runs={current} ticket={ticket} cursor={cursor} />}
       {tab === "diff" && <DiffView ticket={ticket} />}
       {tab === "request" && <Request ticket={ticket} runs={current} />}
-      {tab === "usage" && <UsageView runs={current} name={(id) => slots.find((s) => s.id === id)?.label ?? PIECE[id] ?? id} />}
+      {tab === "usage" && <UsageView runs={runs} name={(id) => slots.find((s) => s.id === id)?.label ?? PIECE[id] ?? id} />}
       {changing && <ChangeDialog ticket={ticket} onClose={() => setChanging(false)} />}
     </>
   );
@@ -118,13 +121,15 @@ function Request({ ticket, runs }: { ticket: TicketDoc; runs: Run[] }) {
 
 function Done({ ticket, project }: { ticket: TicketDoc; project: Project }) {
   const sha = typeof ticket.result?.sha === "string" ? ticket.result.sha : null;
-  return <div className="notice notice-ok"><Icon name="check" /><span className="grow">{ticket.kind === "research" ? "La investigación terminó. El informe está en la actividad de su última etapa." : <>Quedó en <code>{project.doc.integration_branch}</code>{sha && <> (<code className="selectable">{sha.slice(0, 10)}</code>)</>}. Tu rama no se tocó.</>}</span>{ticket.kind !== "research" && <Button small onClick={() => go({ at: "merge", project: project.doc.id })}>Ver el merge</Button>}</div>;
+  if (ticket.kind === "research") return <div className="notice notice-ok"><Icon name="check" /><span className="grow">La investigación terminó. El informe está en la actividad de su última etapa.</span></div>;
+  if (ticket.kind === "merge") return <div className="notice notice-ok"><Icon name="check" /><span className="grow">El merge terminó{sha && <> (<code className="selectable">{sha.slice(0, 10)}</code>)</>}. El resultado espera tu OK en la pantalla de merge.</span><Button small onClick={() => go({ at: "merge", project: project.doc.id })}>Ver el merge</Button></div>;
+  return <div className="notice notice-ok"><Icon name="check" /><span className="grow">Quedó en <code>{project.doc.integration_branch}</code>{sha && <> (<code className="selectable">{sha.slice(0, 10)}</code>)</>}.</span><Button small onClick={() => go({ at: "merge", project: project.doc.id })}>Ver el merge</Button></div>;
 }
 
-function Actions({ project, ticket, onChange }: { project: Project; ticket: TicketDoc; onChange: () => void }) {
+function Actions({ project, ticket, onChange, reload }: { project: Project; ticket: TicketDoc; onChange: () => void; reload: () => void }) {
   const act = useAction();
   const now = useNow(30_000);
-  const send = (method: "ticket.start" | "ticket.interrupt" | "ticket.cancel" | "ticket.retry") => void act.run(() => call(method, { id: ticket.id }));
+  const send = (method: "ticket.start" | "ticket.interrupt" | "ticket.cancel" | "ticket.retry") => void act.run(async () => { await call(method, { id: ticket.id }); reload(); });
   const waiting = ticket.not_before && new Date(ticket.not_before).getTime() > now;
   const open = ["queued", "running", "needs_you"].includes(ticket.state);
   return (
@@ -134,7 +139,7 @@ function Actions({ project, ticket, onChange }: { project: Project; ticket: Tick
         {ticket.state === "running" && <Button icon="pause" busy={act.busy} onClick={() => send("ticket.interrupt")}>Pausar</Button>}
         {(ticket.state === "failed" || ticket.state === "cancelled") && <Button kind="primary" icon="play" busy={act.busy} onClick={() => send("ticket.retry")}>Jugar de nuevo</Button>}
         {ticket.kind !== "merge" && ticket.state !== "cancelled" && <Button icon="edit" onClick={onChange}>Pedir un cambio</Button>}
-        {ticket.state === "queued" && <Priority project={project} ticket={ticket} />}
+        {ticket.state === "queued" && <Priority project={project} ticket={ticket} reload={reload} />}
         {open && <Confirm label="Cancelar" ask="¿Cancelar el ticket?" busy={act.busy} onYes={() => send("ticket.cancel")} />}
       </div>
       <ErrorNote error={act.error} />
@@ -142,9 +147,9 @@ function Actions({ project, ticket, onChange }: { project: Project; ticket: Tick
   );
 }
 
-function Priority({ ticket }: { project: Project; ticket: TicketDoc }) {
+function Priority({ ticket, reload }: { project: Project; ticket: TicketDoc; reload: () => void }) {
   const act = useAction();
-  return <select className="select" style={{ width: "auto" }} aria-label="Prioridad" disabled={act.busy} value={ticket.priority} onChange={(e) => void act.run(() => call("ticket.priority", { id: ticket.id, priority: e.target.value as TicketDoc["priority"] }))}>
+  return <select className="select" style={{ width: "auto" }} aria-label="Prioridad" disabled={act.busy} value={ticket.priority} onChange={(e) => void act.run(async () => { await call("ticket.priority", { id: ticket.id, priority: e.target.value as TicketDoc["priority"] }); reload(); })}>
     {(["high", "normal", "low"] as const).map((p) => <option key={p} value={p}>Prioridad {PRIORITY[p]}</option>)}
   </select>;
 }

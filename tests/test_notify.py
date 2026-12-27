@@ -272,3 +272,46 @@ def test_pump_runs_notify_send_only_without_notify_client(tmp_path: Path) -> Non
             await events.close()
 
     asyncio.run(scenario())
+
+
+def test_pump_never_runs_notify_send_when_the_switch_is_off(tmp_path: Path) -> None:
+    queue = TicketQueue(tmp_path / "state")
+    ticket = queue.add("Exportar CSV", project_id="tienda")
+    bindir, out = _fake_notify_send(
+        tmp_path, 'printf "%s\\n" "$@" > @@OUT@@\n',
+    )
+    env = {
+        "PATH": f"{bindir}:{os.environ.get('PATH', '')}",
+        "HOME": str(tmp_path),
+    }
+
+    async def scenario():
+        loop = asyncio.get_running_loop()
+        events = QueueEventSource(queue, poll_interval=0.05)
+        events.attach(loop)
+        pump = NoticePump(
+            queue, events, config_provider=lambda: _config(False),
+            notify_clients=lambda: 0, project_name={"tienda": "Tienda web"}, env=env,
+        )
+        task = asyncio.create_task(pump.run())
+        try:
+            await asyncio.sleep(0.08)
+            queue.event(
+                "done", {}, ticket_id=ticket.id, project_id="tienda",
+            )
+            deadline = loop.time() + 3.0
+            while len(_notice_events(queue)) < 1 and loop.time() < deadline:
+                await asyncio.sleep(0.02)
+            assert len(_notice_events(queue)) == 1
+            await asyncio.sleep(0.15)
+            assert not out.exists()
+        finally:
+            pump._closed = True
+            task.cancel()
+            try:
+                await task
+            except asyncio.CancelledError:
+                pass
+            await events.close()
+
+    asyncio.run(scenario())

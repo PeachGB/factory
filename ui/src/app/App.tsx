@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useRef, useState } from "react";
+import { Component, useCallback, useEffect, useRef, useState, type ReactNode } from "react";
 import { transport, useAction, useBridge, useQuery } from "../api/client";
 import type { Project, TicketRow } from "../api/types.gen";
 import { AddProject } from "../screens/AddProject";
@@ -13,11 +13,11 @@ import { Ticket } from "../screens/Ticket";
 import { ago, plural, ticketState } from "../text/es";
 import { Icon } from "../ui/Icon";
 import { Button, Empty } from "../ui/kit";
-import { ErrorNote } from "../ui/kit-extra";
+import { ErrorNote, Skeleton } from "../ui/kit-extra";
 import { Figure } from "../crew/Figure";
 import { CAPTAIN } from "../crew/look";
 import { Toasts, type Toast } from "./crew";
-import { format, go, useRoute, type Route } from "./route";
+import { format, go, recoverToStart, useRoute, type Route } from "./route";
 import { toggleTheme } from "./theme";
 
 export function App() {
@@ -34,12 +34,27 @@ export function App() {
   useEffect(() => { if (bridge.ready) setSeen(true); }, [bridge.ready]);
   return (
     <Toasts value={toast}>
-      {seen ? <Shell connected={bridge.connected} /> : <NoService />}
+      {seen ? <ErrorBoundary><Shell connected={bridge.connected} /></ErrorBoundary> : <NoService />}
       <div className="toasts" role="status" aria-live="polite">
         {toasts.map((t) => <div key={t.id} className={`toast ${t.bad ? "toast-bad" : ""}`}><Icon name={t.bad ? "warn" : "check"} /><span className="wrap-anywhere">{t.text}</span></div>)}
       </div>
     </Toasts>
   );
+}
+
+class ErrorBoundary extends Component<{ children: ReactNode }, { failed: boolean }> {
+  state = { failed: false };
+  static getDerivedStateFromError() { return { failed: true }; }
+  render() {
+    if (!this.state.failed) return this.props.children;
+    return (
+      <main className="gate" role="alert">
+        <Empty title="Algo falló al mostrar esta pantalla" action={<Button kind="primary" onClick={() => recoverToStart(() => location.reload())}>Recargar la ventana</Button>}>
+          <p>Podés recargar la ventana. Tus proyectos y tickets no se tocan.</p>
+        </Empty>
+      </main>
+    );
+  }
 }
 
 function NoService() {
@@ -81,24 +96,26 @@ function Shell({ connected }: { connected: boolean }) {
     return () => removeEventListener("keydown", keys);
   }, [list, route]);
 
+  const loading = projects.data === undefined && !projects.error;
   return (
     <div className="shell">
-      <TopBar route={route} projects={list ?? []} waiting={waiting.data?.tickets ?? []} onAdd={() => setAdding(true)} />
+      <TopBar route={route} projects={list ?? []} loading={loading} waiting={waiting.data?.tickets ?? []} onAdd={() => setAdding(true)} />
       {!connected && <div className="notice notice-bad offline" role="alert"><Icon name="warn" />Se cortó la conexión con el servicio. Reintentando… Lo que ves puede estar viejo.</div>}
       <main className="page" key={format(route)}>
-        <Screen route={route} projects={list} onAdd={() => setAdding(true)} error={<ErrorNote error={projects.error} retry={projects.reload} />} />
+        <Screen route={route} projects={list} loading={loading} onAdd={() => setAdding(true)} error={<ErrorNote error={projects.error} retry={projects.reload} />} />
       </main>
       {adding && <AddProject onClose={() => setAdding(false)} />}
     </div>
   );
 }
 
-function Screen({ route, projects, onAdd, error }: { route: Route; projects: Project[] | undefined; onAdd: () => void; error: React.ReactNode }) {
+function Screen({ route, projects, loading, onAdd, error }: { route: Route; projects: Project[] | undefined; loading: boolean; onAdd: () => void; error: ReactNode }) {
   switch (route.at) {
     case "pipelines": return <Pipelines id={route.pipeline} />;
     case "crew": return <Crew id={route.agent} />;
     case "settings": return <Settings />;
     case "welcome":
+      if (loading) return <Skeleton lines={8} />;
       if (!projects) return error;
       return projects.length ? null : (
         <div className="gate">
@@ -109,6 +126,7 @@ function Screen({ route, projects, onAdd, error }: { route: Route; projects: Pro
         </div>
       );
   }
+  if (loading) return <Skeleton lines={8} />;
   const project = projects?.find((p) => p.doc.id === route.project);
   if (!projects) return error;
   if (!project) return <Empty title="Este proyecto ya no está" action={<Button onClick={() => go({ at: "welcome" })}>Ver los demás</Button>} />;
@@ -121,18 +139,20 @@ function Screen({ route, projects, onAdd, error }: { route: Route; projects: Pro
   }
 }
 
-function TopBar({ route, projects, waiting, onAdd }: { route: Route; projects: Project[]; waiting: TicketRow[]; onAdd: () => void }) {
+function TopBar({ route, projects, loading, waiting, onAdd }: { route: Route; projects: Project[]; loading: boolean; waiting: TicketRow[]; onAdd: () => void }) {
   const current = "project" in route ? route.project : null;
   return (
     <header className="topbar">
       <nav className="tabs" aria-label="Proyectos">
-        {projects.map((p) => (
-          <a key={p.doc.id} className="tab" href={format({ at: "project", project: p.doc.id })} aria-current={p.doc.id === current ? "page" : undefined}>
-            <span className="truncate">{p.doc.name}</span>
-            {p.counts.needs_you > 0 ? <span className="dot dot-call" title="Te necesita" /> : p.counts.running > 0 ? <span className="dot dot-run" title="Trabajando" /> : null}
-          </a>
-        ))}
-        <Button kind="quiet" small icon="plus" onClick={onAdd}>{projects.length ? "Proyecto" : "Agregar proyecto"}</Button>
+        {loading ? <div className="skeleton" role="status" aria-label="Cargando proyectos"><span /></div> : <>
+          {projects.map((p) => (
+            <a key={p.doc.id} className="tab" href={format({ at: "project", project: p.doc.id })} aria-current={p.doc.id === current ? "page" : undefined}>
+              <span className="truncate">{p.doc.name}</span>
+              {p.counts.needs_you > 0 ? <span className="dot dot-call" title="Te necesita" /> : p.counts.running > 0 ? <span className="dot dot-run" title="Trabajando" /> : null}
+            </a>
+          ))}
+          <Button kind="quiet" small icon="plus" onClick={onAdd}>{projects.length ? "Proyecto" : "Agregar proyecto"}</Button>
+        </>}
       </nav>
       <Inbox tickets={waiting} projects={projects} />
       <nav className="tools" aria-label="Factory">
@@ -156,14 +176,15 @@ function Inbox({ tickets, projects }: { tickets: TicketRow[]; projects: Project[
     addEventListener("keydown", away);
     return () => { removeEventListener("mousedown", away); removeEventListener("keydown", away); };
   }, [open]);
-  if (!tickets.length) return null;
+  const known = tickets.filter((t) => t.project_id && projects.some((p) => p.doc.id === t.project_id));
+  if (!known.length) return null;
   const name = (id: string | null | undefined) => projects.find((p) => p.doc.id === id)?.doc.name ?? "";
   return (
     <div className="inbox" ref={box}>
-      <Button kind="call" small icon="bell" aria-expanded={open} onClick={() => setOpen(!open)}>Te necesita <span className="num">{tickets.length}</span></Button>
+      <Button kind="call" small icon="bell" aria-expanded={open} onClick={() => setOpen(!open)}>Te necesita <span className="num">{known.length}</span></Button>
       {open && (
-        <div className="inbox-list" role="dialog" aria-label={plural(tickets.length, "ticket te espera", "tickets te esperan")}>
-          {tickets.map((t) => t.project_id && (
+        <div className="inbox-list" role="dialog" aria-label={plural(known.length, "ticket te espera", "tickets te esperan")}>
+          {known.map((t) => t.project_id && (
             <a key={t.id} href={format({ at: "ticket", project: t.project_id, ticket: t.id })} onClick={() => setOpen(false)}>
               <strong className="wrap-anywhere">{t.title}</strong>
               <span className="small muted">{name(t.project_id)}, {ticketState(t, true).text} desde {ago(t.updated_at)}</span>

@@ -29,8 +29,8 @@ export function Crew({ id }: { id: string | undefined }) {
 }
 
 function Card({ id, bad }: { id: string; bad: boolean }) {
-  const { data } = useQuery("agent.get", { id }, (e) => e.kind === "document" && (!e.data.id || e.data.id === id));
-  if (!data) return <li className="card" aria-busy="true" />;
+  const { data, error, reload } = useQuery("agent.get", { id }, (e) => e.kind === "document" && (!e.data.id || e.data.id === id));
+  if (!data) return <li className="card" aria-busy={error ? undefined : true}>{error && <ErrorNote error={error} retry={reload} />}</li>;
   const { doc } = data;
   return (
     <li><a className="card" href={format({ at: "crew", agent: id })}>

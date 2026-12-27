@@ -20,7 +20,6 @@
       "capabilities": [
         "main"
       ],
-      "freezePrototype": true,
       "csp": {
         "default-src": "'none'",
         "script-src": "'self'",

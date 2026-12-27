@@ -1,72 +1,143 @@
-import { useLayoutEffect, useRef, useState } from "react";
+import { useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import { call, useAction, useQuery } from "../api/client";
+import { toApiError, type ApiError } from "../api/transport";
 import type { ChatMessage, Project, Proposal } from "../api/types.gen";
 import { format } from "../app/route";
 import { Figure } from "../crew/Figure";
 import { CAPTAIN } from "../crew/look";
-import { PRIORITY, TEMPLATE, visible } from "../text/es";
+import { PRIORITY, TEMPLATE, backendText, visible } from "../text/es";
 import { Icon } from "../ui/Icon";
+import { mergeChatMessages, rememberMessages } from "./chatHistory";
 import { Button, Tag, TextField } from "../ui/kit";
-import { ErrorNote, Loaded } from "../ui/kit-extra";
+import { ErrorNote, Loaded, Skeleton } from "../ui/kit-extra";
 import { ModelText } from "../ui/ModelText";
 
 export function Chat({ project }: { project: Project }) {
   const id = project.doc.id;
   const threads = useQuery("chat.threads", { project_id: id }, (e) => e.kind === "chat");
   const [thread, setThread] = useState<string | null | undefined>(undefined);
+  const [fresh, setFresh] = useState<string | null>(null);
+  const [text, setText] = useState("");
+  const [sent, setSent] = useState(0);
+  const send = useAction();
   const list = threads.data?.threads;
   const current = thread === undefined ? list?.[0]?.id ?? null : thread;
+  const pick = (next: string | null) => { setThread(next); setFresh(null); setText(""); send.clear(); };
+  const submit = (value?: string) => {
+    const body = (value ?? text).trim();
+    if (!body) return;
+    void send.run(async () => {
+      const target = current ?? fresh ?? (await call("chat.create", { project_id: id })).id;
+      if (!current && !fresh) setFresh(target);
+      await call("chat.send", { thread_id: target, text: body });
+      if (value === undefined) setText("");
+      if (!current) setThread(target);
+      setFresh(null);
+      if (current) setSent((n) => n + 1);
+    });
+  };
   return (
     <aside className="chat sheet" aria-label="Chat del proyecto">
       <header className="row chat-head">
         <h2 className="grow">Chat</h2>
         {list && list.length > 1 && (
-          <select className="select" aria-label="Conversación" style={{ width: 150 }} value={current ?? ""} onChange={(e) => setThread(e.target.value || null)}>
+          <select className="select" aria-label="Conversación" style={{ width: 150 }} value={current ?? ""} onChange={(e) => pick(e.target.value || null)}>
             {current === null && <option value="">Nueva</option>}
             {list.map((t) => <option key={t.id} value={t.id}>{t.title || "Sin título"}</option>)}
           </select>
         )}
-        {current && <Button kind="quiet" small icon="plus" onClick={() => setThread(null)}>Nueva</Button>}
+        {current && <Button kind="quiet" small icon="plus" onClick={() => pick(null)}>Nueva</Button>}
       </header>
-      <Loaded query={threads}>{() => <Thread key={current ?? "new"} project={project} thread={current} onCreated={setThread} />}</Loaded>
+      <ErrorNote error={send.error} />
+      <Loaded query={threads}>{() => <Thread key={current ?? "new"} project={project} thread={current} text={text} setText={setText} submit={submit} sendBusy={send.busy} sent={sent} />}</Loaded>
     </aside>
   );
 }
 
-function Thread({ project, thread, onCreated }: { project: Project; thread: string | null; onCreated: (id: string) => void }) {
+function Thread({ project, thread, text, setText, submit, sendBusy, sent }: {
+  project: Project; thread: string | null; text: string; setText: (value: string) => void;
+  submit: (value?: string) => void; sendBusy: boolean; sent: number;
+}) {
   const query = useQuery("chat.messages", thread ? { thread_id: thread, limit: 100 } : null, (e) => (e.kind === "chat" && e.data.thread_id === thread) || e.kind === "job");
-  const [text, setText] = useState("");
+  const { reload } = query;
+  const [older, setOlder] = useState<ChatMessage[]>([]);
+  const [seen, setSeen] = useState<ReadonlyMap<number, ChatMessage>>(() => new Map());
+  const [noMore, setNoMore] = useState(false);
+  const [loadingOlder, setLoadingOlder] = useState(false);
+  const [olderError, setOlderError] = useState<ApiError | null>(null);
   const act = useAction();
   const box = useRef<HTMLDivElement>(null);
-  const messages = query.data?.messages ?? [];
+  const stick = useRef(true);
+  const prepend = useRef<{ height: number; top: number } | null>(null);
+  const alive = useRef(true);
+  useEffect(() => { alive.current = true; return () => { alive.current = false; }; }, []);
+  useEffect(() => { if (sent > 0 && thread) reload(); }, [sent, thread, reload]);
+  const page = useMemo(() => query.data?.messages ?? [], [query.data]);
+  useEffect(() => {
+    if (!query.data) return;
+    setSeen((old) => rememberMessages(old, page));
+  }, [query.data, page]);
+  const messages = useMemo(() => mergeChatMessages([...seen.values()], older, page), [seen, older, page]);
   const job = query.data?.pending_job;
   const thinking = job?.state === "queued" || job?.state === "running";
-  useLayoutEffect(() => { if (box.current) box.current.scrollTop = box.current.scrollHeight; }, [messages.length, thinking]);
-  const send = () => void act.run(async () => {
-    const body = text.trim();
-    const target = thread ?? (await call("chat.create", { project_id: project.doc.id })).id;
-    await call("chat.send", { thread_id: target, text: body });
-    setText("");
-    if (!thread) onCreated(target); else query.reload();
-  });
+  const lastUser = [...messages].reverse().find((m) => m.author === "user");
+  const canOlder = !noMore && messages.length > 0 && (older.length > 0 || page.length >= 100);
+  const loadOlder = () => {
+    if (!thread || loadingOlder || !canOlder || !messages.length) return;
+    const first = messages[0]!.id;
+    const beforeHeight = box.current?.scrollHeight ?? 0;
+    const beforeTop = box.current?.scrollTop ?? 0;
+    setLoadingOlder(true);
+    setOlderError(null);
+    void call("chat.messages", { thread_id: thread, before: first, limit: 100 }).then(
+      (data) => {
+        if (!alive.current) return;
+        if (data.messages.length < 100) setNoMore(true);
+        if (data.messages.length) {
+          prepend.current = { height: beforeHeight, top: beforeTop };
+          setOlder((all) => [...data.messages, ...all]);
+        }
+      },
+      (reason) => { if (alive.current) setOlderError(toApiError(reason)); },
+    ).finally(() => { if (alive.current) setLoadingOlder(false); });
+  };
+  useLayoutEffect(() => {
+    const el = box.current;
+    if (!el) return;
+    const jump = prepend.current;
+    if (jump) {
+      el.scrollTop = el.scrollHeight - jump.height + jump.top;
+      prepend.current = null;
+    } else if (stick.current) {
+      el.scrollTop = el.scrollHeight;
+    }
+  }, [messages.length, thinking]);
   return (
     <>
-      <div className="chat-lines" ref={box} tabIndex={0} aria-live="polite">
-        {!messages.length && !query.loading && (
+      <div className="chat-lines" ref={box} tabIndex={0} aria-live="polite"
+        onScroll={(e) => {
+          const t = e.currentTarget;
+          stick.current = t.scrollHeight - t.scrollTop - t.clientHeight < 40;
+          if (t.scrollTop < 40 && canOlder && !loadingOlder) loadOlder();
+        }}>
+        {!messages.length && !query.loading && !older.length && (
           <div className="chat-hello">
             <Figure look={CAPTAIN} size={84} />
             <p>Contame qué querés hacer con <strong>{project.doc.name}</strong>. Te ayudo a pensarlo y armo los tickets, pero nada se crea hasta que lo confirmes.</p>
           </div>
         )}
         <ErrorNote error={query.error} retry={query.reload} />
+        {query.loading && !messages.length && <Skeleton lines={3} />}
+        {loadingOlder && <p className="muted small" role="status">Cargando mensajes anteriores…</p>}
+        {olderError && <ErrorNote error={olderError} retry={loadOlder} />}
         {messages.map((m) => <Message key={m.id} m={m} project={project} />)}
         {thinking && <p className="row muted small" role="status"><Icon name="spin" />Pensando…<Button kind="quiet" small onClick={() => void act.run(() => call("job.cancel", { id: job!.id }))}>Frenar</Button></p>}
-        {job?.state === "failed" && <div className="notice notice-bad"><Icon name="warn" /><span className="grow wrap-anywhere small">No pude contestar. {job.error}</span></div>}
+        {job?.state === "failed" && <div className="notice notice-bad"><Icon name="warn" /><span className="grow wrap-anywhere small">No pude contestar. {backendText(job.error ?? "")}</span>{lastUser && <Button small busy={sendBusy} onClick={() => submit(lastUser.text)}>Reintentar</Button>}</div>}
       </div>
-      <form className="chat-form" onSubmit={(e) => { e.preventDefault(); if (text.trim() && !thinking) send(); }}>
+      <form className="chat-form" onSubmit={(e) => { e.preventDefault(); if (text.trim() && !thinking && !sendBusy) submit(); }}>
         <textarea className="textarea" aria-label="Mensaje" rows={2} placeholder="Escribí un mensaje" value={text} maxLength={30000} onChange={(e) => setText(e.target.value)}
-          onKeyDown={(e) => { if (e.key === "Enter" && !e.shiftKey && !e.nativeEvent.isComposing) { e.preventDefault(); if (text.trim() && !thinking && !act.busy) send(); } }} />
-        <Button kind="primary" icon="send" type="submit" aria-label="Mandar" busy={act.busy} disabled={!text.trim() || thinking} />
+          onKeyDown={(e) => { if (e.key === "Enter" && !e.shiftKey && !e.nativeEvent.isComposing) { e.preventDefault(); if (text.trim() && !thinking && !sendBusy) submit(); } }} />
+        <Button kind="primary" icon="send" type="submit" aria-label="Mandar" busy={sendBusy} disabled={!text.trim() || thinking} />
       </form>
       <ErrorNote error={act.error} />
     </>
@@ -96,7 +167,8 @@ function ProposalCard({ p, project }: { p: Proposal; project: Project }) {
   const [title, setTitle] = useState(params.title ?? "");
   const pending = p.state === "pending";
   const target = useQuery("ticket.get", params.id ? { id: params.id } : null);
-  const made = p.result as { id?: string } | null | undefined;
+  const made = p.result as { id?: string; ticket_id?: string } | null | undefined;
+  const madeId = typeof made?.id === "string" ? made.id : typeof made?.ticket_id === "string" ? made.ticket_id : params.id;
   const confirm = () => void act.run(() => call("proposal.confirm", { id: p.id, params: params.title !== undefined && title !== params.title ? { ...p.params, title } : null }));
   return (
     <section className="proposal" aria-label={WHAT[p.kind][0]}>
@@ -110,7 +182,7 @@ function ProposalCard({ p, project }: { p: Proposal; project: Project }) {
       ))}
       {!!params.assumptions?.length && <div><p className="field-label">Supuestos</p><ul className="bullets">{params.assumptions.map((a, i) => <li key={i}>{a}</li>)}</ul></div>}
       {pending ? <div className="row"><Button small kind="primary" busy={act.busy} onClick={confirm}>{WHAT[p.kind][1]}</Button><Button small kind="quiet" disabled={act.busy} onClick={() => void act.run(() => call("proposal.dismiss", { id: p.id }))}>Descartar</Button></div>
-        : p.state === "confirmed" ? <p className="row"><Tag tone="ok" icon="check">hecho</Tag>{(made?.id ?? params.id) && <a href={format({ at: "ticket", project: project.doc.id, ticket: made?.id ?? params.id! })}>Ver el ticket</a>}</p>
+        : p.state === "confirmed" ? <p className="row"><Tag tone="ok" icon="check">hecho</Tag>{madeId && <a href={format({ at: "ticket", project: project.doc.id, ticket: madeId })}>Ver el ticket</a>}</p>
         : <Tag icon="cross">descartado</Tag>}
       <ErrorNote error={act.error} />
     </section>

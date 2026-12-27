@@ -521,6 +521,47 @@ def test_config_path_resolution_xdg_env_and_explicit(tmp_path: Path) -> None:
     assert load(None, only_home).limits.build_rounds == 3
 
 
+def test_config_path_must_be_a_regular_file_in_a_usable_directory(tmp_path: Path) -> None:
+    env = _env(tmp_path)
+    with pytest.raises(ConfigError, match="regular file"):
+        load("/dev/null", env)
+    shared = tmp_path / "shared"
+    shared.mkdir()
+    config = shared / "config.toml"
+    config.write_text("[limits]\nbuild_rounds = 2\n", encoding="utf-8")
+    shared.chmod(0o777)
+    try:
+        with pytest.raises(ConfigError, match="shared"):
+            load(config, env)
+    finally:
+        shared.chmod(0o700)
+    sticky = tmp_path / "sticky"
+    sticky.mkdir()
+    sticky_config = sticky / "config.toml"
+    sticky_config.write_text("[limits]\nbuild_rounds = 2\n", encoding="utf-8")
+    sticky.chmod(0o1777)
+    try:
+        with pytest.raises(ConfigError, match="shared"):
+            load(sticky_config, env)
+    finally:
+        sticky.chmod(0o700)
+
+
+def test_owned_755_and_775_config_dirs_work_without_changing_their_mode(tmp_path: Path) -> None:
+    env = _env(tmp_path)
+    for mode in (0o755, 0o775):
+        config_dir = tmp_path / f"config-{mode:o}"
+        config_dir.mkdir()
+        config = config_dir / "config.toml"
+        config.write_text("[limits]\nbuild_rounds = 4\n", encoding="utf-8")
+        config_dir.chmod(mode)
+        resolved = resolve_config_path(config, env)
+        assert resolved == config
+        assert stat.S_IMODE(config_dir.stat().st_mode) == mode
+        assert load(config, env).limits.build_rounds == 4
+        assert stat.S_IMODE(config_dir.stat().st_mode) == mode
+
+
 def test_missing_explicit_config_and_bad_toml_raise(tmp_path: Path) -> None:
     env = _env(tmp_path)
     missing = tmp_path / "missing.toml"

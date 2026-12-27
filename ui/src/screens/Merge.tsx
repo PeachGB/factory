@@ -1,7 +1,7 @@
 import { call, transport, useAction, useQuery } from "../api/client";
 import type { Merge as MergeDoc, Project } from "../api/types.gen";
 import { format, go } from "../app/route";
-import { MERGE, plural, visible } from "../text/es";
+import { MERGE, backendText, plural, visible } from "../text/es";
 import { Icon } from "../ui/Icon";
 import { Button, Empty } from "../ui/kit";
 import { Confirm, ErrorNote, Loaded } from "../ui/kit-extra";
@@ -18,6 +18,10 @@ export function Merge({ project }: { project: Project }) {
       <header><Button kind="quiet" small icon="left" onClick={() => go({ at: "project", project: id })}>{project.doc.name}</Button><h1>Llevar el trabajo a <code>{target ?? "tu rama"}</code></h1></header>
       <Loaded query={query}>{(status) => {
         const current = status.current && !["merged", "discarded"].includes(status.current.state) ? status.current : null;
+        if (!target) return <section className="stack">
+          <div className="notice notice-call"><Icon name="warn" /><span className="grow">{MERGE.no_target}</span><Button small onClick={() => go({ at: "project-settings", project: id })}>Elegir la rama</Button></div>
+          {current && <Current merge={current} project={project} busy={act.busy} run={done} />}
+        </section>;
         return <>
           {!status.ahead && !current ? (
             <Empty title="No hay nada para mergear" action={<Button icon="folder" onClick={() => act.run(() => transport.openFolder("integration", id))}>Abrir la carpeta de integración</Button>}><p>Cuando la factory termine un ticket, vas a poder pasarlo a tu rama desde acá.</p></Empty>
@@ -29,8 +33,7 @@ export function Merge({ project }: { project: Project }) {
             </section>
             {current ? <Current merge={current} project={project} busy={act.busy} run={done} />
               : <section className="stack"><p>DevOps une las dos ramas en una copia, resuelve los conflictos, corre los checks y revisa el resultado. Tu rama no se mueve hasta que vos lo aceptes.</p>
-                {target ? <div><Button kind="primary" icon="merge" busy={act.busy} onClick={() => done(() => call("merge.prepare", { project_id: id }))}>Preparar el merge</Button></div>
-                  : <div className="notice notice-call"><Icon name="warn" /><span className="grow">{MERGE.no_target}</span><Button small onClick={() => go({ at: "project-settings", project: id })}>Elegir la rama</Button></div>}</section>}
+                <div><Button kind="primary" icon="merge" busy={act.busy} onClick={() => done(() => call("merge.prepare", { project_id: id }))}>Preparar el merge</Button></div></section>}
           </>}
         </>;
       }}</Loaded>
@@ -42,8 +45,17 @@ export function Merge({ project }: { project: Project }) {
 function Current({ merge, project, busy, run }: { merge: MergeDoc; project: Project; busy: boolean; run: (work: () => Promise<unknown>) => void }) {
   const id = project.doc.id;
   const ticket = merge.ticket_id.startsWith("m-") ? null : merge.ticket_id;
+  const found = useQuery("ticket.get", ticket ? { id: ticket } : null, (e) => !!ticket && e.ticket_id === ticket);
   const discard = <Confirm kind="quiet" label="Descartar" ask="Se descarta este merge, no el trabajo." busy={busy} onYes={() => run(() => call("merge.discard", { ticket_id: merge.ticket_id }))} />;
-  if (merge.state === "preparing") return <div className="notice"><Icon name="spin" /><span className="grow">DevOps está preparando el merge.</span>{ticket && <Button small onClick={() => go({ at: "ticket", project: id, ticket })}>Ver cómo va</Button>}{discard}</div>;
+  if (merge.state === "preparing") {
+    const state = found.data?.ticket.state;
+    const reason = found.data?.ticket.error;
+    const log = ticket && <Button small onClick={() => go({ at: "ticket", project: id, ticket })}>Ver el log</Button>;
+    if (state === "failed") return <div className="notice notice-bad" role="alert"><Icon name="warn" /><span className="grow wrap-anywhere">El merge falló{reason ? `: ${backendText(reason)}` : "."}</span>{ticket && <Button small kind="primary" busy={busy} onClick={() => run(() => call("ticket.retry", { id: ticket }))}>Reintentar</Button>}{log}{discard}</div>;
+    if (state === "needs_you") return <div className="notice notice-call"><Icon name="bell" /><span className="grow">DevOps te necesita para seguir con el merge.</span>{ticket && <Button small kind="call" onClick={() => go({ at: "ticket", project: id, ticket })}>Ver cómo va</Button>}{discard}</div>;
+    if (state === "cancelled") return <div className="notice notice-call"><Icon name="warn" /><span className="grow">El merge se canceló.</span>{discard}</div>;
+    return <div className="notice"><Icon name="spin" /><span className="grow">DevOps está preparando el merge.</span>{ticket && <Button small onClick={() => go({ at: "ticket", project: id, ticket })}>Ver cómo va</Button>}{discard}</div>;
+  }
   if (merge.state === "stale") return <div className="notice notice-call"><Icon name="warn" /><span className="grow">{MERGE.target_moved}</span><Button kind="primary" small busy={busy} onClick={() => run(() => call("merge.prepare", { project_id: id }))}>Preparar de nuevo</Button></div>;
   const stop = merge.blocked;
   return (

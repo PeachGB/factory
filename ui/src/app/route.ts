@@ -43,6 +43,12 @@ export function format(route: Route): string {
 
 export const go = (route: Route) => { location.hash = format(route); };
 
+/** Leave a page that failed to render before reloading the window, so the same error does not repeat. */
+export function recoverToStart(reload: () => void) {
+  go({ at: "welcome" });
+  reload();
+}
+
 const subscribe = (cb: () => void) => { addEventListener("hashchange", cb); return () => removeEventListener("hashchange", cb); };
 let last = { hash: "", route: parse("") };
 export const useRoute = () => useSyncExternalStore(subscribe, () => {

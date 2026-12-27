@@ -2,10 +2,12 @@ import { useState } from "react";
 import { call, transport, useAction, useQuery } from "../../api/client";
 import type { Project, Run, Ticket } from "../../api/types.gen";
 import { Figure } from "../../crew/Figure";
+import { go } from "../../app/route";
 import { CAPTAIN } from "../../crew/look";
 import { rejected, type Slot } from "../../table/layout";
-import { QUESTION, plural, visible } from "../../text/es";
+import { QUESTION, backendText, plural, visible } from "../../text/es";
 import { Button, TextArea } from "../../ui/kit";
+import { Icon } from "../../ui/Icon";
 import { Confirm, ErrorNote } from "../../ui/kit-extra";
 import { ModelText } from "../../ui/ModelText";
 
@@ -15,8 +17,9 @@ export function NeedsYou({ ticket, project, runs, slot, onDiff }: { ticket: Tick
 }
 
 function Question({ ticket, slot }: { ticket: Ticket; slot: Slot | undefined }) {
-  const { kind, question, interrupt_id } = ticket.question!;
+  const { kind, question, interrupt_id, context } = ticket.question!;
   const known = QUESTION[kind];
+  const warning = typeof context.warning === "string" && context.warning ? context.warning : null;
   const [text, setText] = useState("");
   const act = useAction();
   const answer = (value: string) => void act.run(() => call("ticket.answer", { id: ticket.id, interrupt_id: interrupt_id ?? null, text: value }));
@@ -25,6 +28,7 @@ function Question({ ticket, slot }: { ticket: Ticket; slot: Slot | undefined }) 
       <Figure look={slot?.agent?.look ?? CAPTAIN} size={72} pose="calling" />
       <div className="grow stack">
         <h2>{known?.title ?? (slot ? `${slot.label} te pregunta` : "La factory te pregunta")}</h2>
+        {warning && <div className="notice notice-bad" role="alert"><Icon name="warn" /><span className="grow wrap-anywhere selectable">{backendText(warning)}</span></div>}
         {known ? <><p>{known.help}</p><details><summary>Ver el detalle</summary><pre className="well wrap-anywhere" style={{ whiteSpace: "pre-wrap", marginTop: 8 }}>{visible(question)}</pre></details></> : <ModelText>{question}</ModelText>}
         <form className="stack" onSubmit={(e) => { e.preventDefault(); if (text.trim()) answer(text.trim()); }}>
           <TextArea label={known ? "Tu indicación (opcional)" : "Tu respuesta"} rows={3} value={text} maxLength={20000} onChange={(e) => setText(e.target.value)}
@@ -32,6 +36,7 @@ function Question({ ticket, slot }: { ticket: Ticket; slot: Slot | undefined }) 
           <div className="row">
             {(!known?.quick || text.trim()) && <Button kind="call" type="submit" busy={act.busy} disabled={!text.trim()}>Responder</Button>}
             {known?.quick && !text.trim() && <Button kind="call" busy={act.busy} onClick={() => answer(known.quick!.text)}>{known.quick.label}</Button>}
+            {known?.settings && <Button icon="gear" onClick={() => go({ at: "settings" })}>Ir a Ajustes</Button>}
             <span className="grow" />
             <Confirm kind="quiet" label="Abandonar" ask="El ticket queda como fallido." busy={act.busy} onYes={() => answer("abandon")} />
           </div>
@@ -44,6 +49,7 @@ function Question({ ticket, slot }: { ticket: Ticket; slot: Slot | undefined }) 
 
 function Approval({ ticket, project, runs, onDiff }: { ticket: Ticket; project: Project; runs: Run[]; onDiff: () => void }) {
   const { interrupt_id, context } = ticket.question!;
+  const warning = typeof context.warning === "string" && context.warning ? context.warning : null;
   const tree = String(context.tree ?? "");
   const files = Array.isArray(context.files) ? context.files.length : null;
   const [rejecting, setRejecting] = useState(false);
@@ -58,6 +64,7 @@ function Approval({ ticket, project, runs, onDiff }: { ticket: Ticket; project: 
       <Figure look={CAPTAIN} size={72} pose="calling" />
       <div className="grow stack">
         <h2>Listo para probar</h2>
+        {warning && <div className="notice notice-bad" role="alert"><Icon name="warn" /><span className="grow wrap-anywhere selectable">{backendText(warning)}</span></div>}
         <p>
           {files !== null && <>{plural(files, "archivo cambiado", "archivos cambiados")}. </>}
           {ticket.checks.length ? (checks && !rejected(checks) ? "Pasaron los checks. " : "") : "Este proyecto no tiene checks. "}

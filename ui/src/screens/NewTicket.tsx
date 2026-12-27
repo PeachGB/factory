@@ -1,6 +1,7 @@
 import { useEffect, useRef, useState } from "react";
 import { call, useAction, useQuery } from "../api/client";
 import type { Preflight, Project } from "../api/types.gen";
+import { backendText } from "../text/es";
 import { go } from "../app/route";
 import { Figure } from "../crew/Figure";
 import { CAPTAIN } from "../crew/look";
@@ -110,7 +111,7 @@ function Review({ job, title, busy, start, setStart, error, onBack, onSend }: {
   const [dropped, setDropped] = useState<Set<number>>(new Set());
   const state = query.data?.state;
   if (query.error || state === "failed" || state === "cancelled") {
-    return <div className="form-page"><h1>No se pudo revisar el ticket</h1><ErrorNote error={query.error} /><p className="muted wrap-anywhere">{query.data?.error ?? "La revisión previa se cortó."}</p><p>Podés mandarlo igual: si falta algo importante, el líder te lo pregunta al planificar.</p>{error}<div className="row"><Button onClick={onBack}>Volver al ticket</Button><Button kind="primary" busy={busy} onClick={() => onSend([], [])}>Mandar igual</Button></div></div>;
+    return <div className="form-page"><h1>No se pudo revisar el ticket</h1><ErrorNote error={query.error} /><p className="muted wrap-anywhere">{query.data?.error ? backendText(query.data.error) : "La revisión previa se cortó."}</p><p>Podés mandarlo igual: si falta algo importante, el líder te lo pregunta al planificar.</p>{error}<div className="row"><Button onClick={onBack}>Volver al ticket</Button><Button kind="primary" busy={busy} onClick={() => onSend([], [])}>Mandar igual</Button></div></div>;
   }
   if (state !== "done") {
     return <div className="gate" role="status"><Figure look={CAPTAIN} size={110} bust={false} rod pose="working" /><p>Leyendo tu ticket y mirando el repositorio…</p><Button onClick={() => { void call("job.cancel", { id: job }).catch(() => {}); onBack(); }}>Volver al ticket</Button></div>;

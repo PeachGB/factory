@@ -183,6 +183,10 @@ def _ensure_private_dir(path: Path) -> None:
     st = os.lstat(path)
     if not stat.S_ISDIR(st.st_mode):
         raise OSError(f"not a real directory: {path}")
+    if st.st_uid != os.geteuid():
+        raise OSError(f"config directory is not owned by the current user: {path}")
+    if path == path.parent or path.is_mount():
+        raise OSError(f"refusing to change permissions of the shared directory {path}")
     if stat.S_IMODE(st.st_mode) != 0o700:
         os.chmod(path, 0o700)
 

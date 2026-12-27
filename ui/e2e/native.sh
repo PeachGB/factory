@@ -36,5 +36,11 @@ session=$(curl -sf -m 30 -X POST "$url" -H 'content-type: application/json' -d "
 sleep "${E2E_SETTLE:-3}"
 curl -sf -m 10 -X POST "$url/$session/execute/sync" -H 'content-type: application/json' \
   -d '{"script":"return [location.href, innerWidth, innerHeight, document.body.innerText]","args":[]}' | value
+mounted=$(curl -sf -m 10 -X POST "$url/$session/execute/sync" -H 'content-type: application/json' \
+  -d '{"script":"return Boolean(document.querySelector(\".shell, .gate\"))","args":[]}' 2>/dev/null | value || true)
+if [[ "$mounted" != "true" ]]; then
+  echo "native.sh: the app window did not mount (blank page)" >&2
+  exit 1
+fi
 curl -sf -m 20 "$url/$session/screenshot" \
   | python3 -c 'import base64,json,sys; open(sys.argv[1],"wb").write(base64.b64decode(json.load(sys.stdin)["value"]))' "$out"

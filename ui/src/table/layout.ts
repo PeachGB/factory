@@ -41,10 +41,15 @@ export function bars(doc: PipelineDoc, agents: Record<string, AgentDoc>, name: (
 
 export type SlotState = "waiting" | "working" | "ok" | "rejected" | "failed" | "calling" | "skipped";
 
+/** The runs of the generation the ticket is in now; a retry starts a new one. */
+export function currentRuns(ticket: Pick<Ticket, "generation">, runs: Run[]): Run[] {
+  return runs.filter((run) => run.generation === ticket.generation);
+}
+
 /** What each piece shows, from the runs of the current attempt and the place of the ticket. */
 export function slotStates(all: Bar[], ticket: Pick<Ticket, "state" | "stage" | "generation" | "question">, runs: Run[]): Record<string, SlotState> {
   const last = new Map<string, Run>();
-  for (const run of runs) last.set(run.node, run);
+  for (const run of currentRuns(ticket, runs)) last.set(run.node, run);
   const place = (id: string) => all.findIndex((bar) => bar.slots.some((s) => s.id === id));
   const asking = ticket.state === "needs_you";
   const askNode = typeof ticket.question?.context.node === "string" ? ticket.question.context.node : null;

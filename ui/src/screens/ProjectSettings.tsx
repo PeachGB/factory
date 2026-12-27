@@ -13,7 +13,10 @@ export function ProjectSettings({ project }: { project: Project }) {
   const [base] = useState(project);
   const [doc, setDoc] = useState(project.doc);
   const pipelines = useQuery("pipeline.list", {}, (e) => e.kind === "document").data?.pipelines ?? [];
+  const settings = useQuery("settings.get", {}, (e) => e.kind === "settings");
   const probe = useQuery("project.probe", { path: base.doc.repo });
+  const inheritedNetwork = (settings.data?.values as { sandbox?: { network?: boolean } } | undefined)?.sandbox?.network === true;
+  const network = doc.network ?? inheritedNetwork;
   const save = useAction();
   const remove = useAction();
   const toast = useToast();
@@ -45,7 +48,8 @@ export function ProjectSettings({ project }: { project: Project }) {
       </div>
       <h2>Checks y prueba</h2>
       <Lines label="Checks" hint="Tienen que terminar bien antes de cada revisión. Corren aislados en la copia del ticket." mono placeholder="make test" add="Agregar check" value={doc.checks} onChange={(checks) => set({ checks })} />
-      <Check checked={doc.network === true} onChange={(on) => set({ network: on ? true : null })}>Dar red a los checks y a los comandos de los agentes. Un agente podría mandar tu código afuera: dejalo apagado si no hace falta.</Check>
+      <Check checked={network} onChange={(on) => set({ network: on })}>Dar red a los checks y a los comandos de los agentes. Un agente podría mandar tu código afuera: dejalo apagado si no hace falta.</Check>
+      {(doc.network === null || doc.network === undefined) && <p className="field-hint">Ahora hereda de los ajustes generales: {inheritedNetwork ? "con red" : "sin red"}.</p>}
       <TextField label="Comando para probar el resultado (opcional)" hint="Lo corrés vos desde el ticket, en la caja de arena, antes de dar el OK." className="mono" placeholder="npm run dev" value={doc.try_command ?? ""} onChange={(e) => set({ try_command: e.target.value })} />
       {doc.try_command?.trim() && <Check checked={doc.try_network} onChange={(try_network) => set({ try_network })}>Dar red a la prueba. Hace falta para abrir un servidor en localhost.</Check>}
       <Lines label="Carpetas de solo lectura" hint="Herramientas fuera del repositorio que los comandos necesitan, por ejemplo ~/.cargo/bin." mono add="Agregar carpeta" value={doc.extra_ro_paths} onChange={(extra_ro_paths) => set({ extra_ro_paths })} />

@@ -1,12 +1,13 @@
 import { useEffect, useLayoutEffect, useRef, useState } from "react";
 import { call, transport } from "../../api/client";
+import { toApiError, type ApiError } from "../../api/transport";
 import type { AgentDoc, Event, Run } from "../../api/types.gen";
 import { Figure } from "../../crew/Figure";
 import { rejected } from "../../table/layout";
-import { RUN_STATE, SEVERITY, clock, lasted, visible } from "../../text/es";
+import { RUN_STATE, SEVERITY, backendText, clock, handoverText, lasted, visible } from "../../text/es";
 import { Icon } from "../../ui/Icon";
 import { Tag } from "../../ui/kit";
-import { useNow } from "../../ui/kit-extra";
+import { ErrorNote, useNow } from "../../ui/kit-extra";
 import { ModelText } from "../../ui/ModelText";
 
 export function RunView({ run, name, agent, cursor }: { run: Run; name: string; agent: AgentDoc | undefined; cursor: number }) {
@@ -23,8 +24,8 @@ export function RunView({ run, name, agent, cursor }: { run: Run; name: string; 
           </div>
           <Tag tone={look.tone} icon={look.icon}>{look.text}</Tag>
         </header>
-        {run.handovers.map((h, i) => <p key={i} className="small muted wrap-anywhere"><Icon name="right" size={12} /> Cambió de modelo: {h}</p>)}
-        {run.error && <pre className="notice notice-bad output">{visible(run.error)}</pre>}
+        {run.handovers.map((h, i) => <p key={i} className="small muted wrap-anywhere"><Icon name="right" size={12} /> Cambió de modelo: {handoverText(h)}</p>)}
+        {run.error && <pre className="notice notice-bad output">{visible(backendText(run.error))}</pre>}
         {run.output ? <Output output={run.output} /> : run.state === "running" && <p className="muted">Todavía no entregó el resultado.</p>}
       </section>
       <Log run={run} cursor={cursor} />
@@ -69,12 +70,16 @@ const LOG_KINDS = ["tool", "text"];
 /** History first, then live from the cursor of that reading, so no line is lost or repeated. */
 function Log({ run }: { run: Run; cursor: number }) {
   const [events, setEvents] = useState<Event[] | null>(null);
+  const [failure, setFailure] = useState<ApiError | null>(null);
+  const [attempt, setAttempt] = useState(0);
   const box = useRef<HTMLDivElement>(null);
   const stick = useRef(true);
   const live = run.state === "running";
   useEffect(() => {
     let gone = false;
     let stop: (() => void) | undefined;
+    setEvents(null);
+    setFailure(null);
     void (async () => {
       const past = await call("event.list", { run_id: run.id, kinds: LOG_KINDS, limit: 500 });
       if (gone) return;
@@ -85,14 +90,15 @@ function Log({ run }: { run: Run; cursor: number }) {
         if (mine.length && !gone) setEvents((old) => [...(old ?? []), ...mine].slice(-1000));
       });
       if (gone) off(); else stop = off;
-    })().catch(() => { if (!gone) setEvents((old) => old ?? []); });
+    })().catch((reason) => { if (!gone) setFailure(toApiError(reason)); });
     return () => { gone = true; stop?.(); };
-  }, [run.id, live]);
+  }, [run.id, live, attempt]);
   useLayoutEffect(() => { if (stick.current && box.current) box.current.scrollTop = box.current.scrollHeight; }, [events]);
   return (
     <section className="log" aria-label="Lo que fue haciendo">
+      {failure && <ErrorNote error={failure} retry={() => setAttempt((n) => n + 1)} />}
       <div className="log-lines" ref={box} tabIndex={0} onScroll={(e) => { const t = e.currentTarget; stick.current = t.scrollHeight - t.scrollTop - t.clientHeight < 40; }}>
-        {events === null ? <p className="muted">Cargando…</p> : events.length === 0 ? <p className="muted">{live ? "Está pensando. Cuando use una herramienta, aparece acá." : "No hay registro de esta etapa."}</p>
+        {events === null ? (failure ? null : <p className="muted">Cargando…</p>) : events.length === 0 ? <p className="muted">{live ? "Está pensando. Cuando use una herramienta, aparece acá." : "No hay registro de esta etapa."}</p>
           : events.map((e) => (e.kind === "tool" ? <ToolLine key={e.seq} e={e} /> : <div key={e.seq} className="log-text"><ModelText>{String(e.data.text ?? "")}</ModelText></div>))}
       </div>
     </section>
