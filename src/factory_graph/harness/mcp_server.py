@@ -16,7 +16,9 @@ import time
 from pathlib import Path
 from typing import Any, Callable
 
+from .. import proc
 from ..contracts import Access, Output
+from .errors import utf8_safe
 from .native import ToolBox, ToolOutcome
 
 MAX_MESSAGE_BYTES = 4 * 1024 * 1024
@@ -78,6 +80,9 @@ class McpServer:
         self._ready = ready
         self._closed = threading.Event()
         self._lock = threading.Lock()
+        self.lost_reason: str | None = None
+        self.lost_at: float | None = None
+        self.lost_by_us = False         # we ended the connection, so the peer did not decide to
 
     def _specs(self):
         return self._toolbox.specs(self._access, self._output)
@@ -85,13 +90,33 @@ class McpServer:
     def _visible_specs(self):
         return [spec for spec in self._specs() if not spec.finishing]
 
+    def _record_lost(self, reason: str, *, by_us: bool = False) -> None:
+        if self._closed.is_set() or self.lost_reason is not None:
+            return
+        self.lost_by_us = by_us
+        self.lost_reason = reason
+        self.lost_at = time.monotonic()
+
     def handle(self, message: dict) -> dict | None:
+        try:
+            response = self._handle(message)
+        except RecursionError:
+            request_id = _safe_id(message.get("id")) if isinstance(message, dict) else None
+            response = _error(request_id, -32600, "invalid request")
+        except Exception as exc:
+            request_id = _safe_id(message.get("id")) if isinstance(message, dict) else None
+            response = _error(request_id, -32603, f"internal error: {type(exc).__name__}")
+        if response is None:
+            return None
+        return utf8_safe(response)
+
+    def _handle(self, message: dict) -> dict | None:
         if not isinstance(message, dict):
             return _error(None, -32600, "invalid request")
         request_id = _safe_id(message.get("id"))
         try:
             encoded = json.dumps(message, separators=(",", ":")).encode("utf-8")
-        except (TypeError, ValueError):
+        except Exception:
             return _error(request_id, -32600, "invalid request")
         if len(encoded) > MAX_MESSAGE_BYTES:
             return _error(request_id, -32600, "message too large")
@@ -158,6 +183,14 @@ class McpServer:
                 "isError": True,
             })
         with self._lock:
+            if self._closed.is_set():
+                return _result(request_id, {
+                    "content": [{
+                        "type": "text",
+                        "text": "error: MCP server is closed",
+                    }],
+                    "isError": True,
+                })
             if name in finishing:
                 outcome = ToolOutcome(
                     text=f"error: tool {name!r} is not available over MCP",
@@ -173,8 +206,9 @@ class McpServer:
             if self._on_call is not None:
                 self._on_call(name, arguments, outcome)
         text = outcome.text if isinstance(outcome.text, str) else str(outcome.text)
+        text = utf8_safe(text)[:MAX_TOOL_RESULT_CHARS]
         return _result(request_id, {
-            "content": [{"type": "text", "text": text[:MAX_TOOL_RESULT_CHARS]}],
+            "content": [{"type": "text", "text": text}],
             "isError": bool(outcome.is_error),
         })
 
@@ -215,11 +249,21 @@ class _ServeThread(threading.Thread):
                     continue
                 except OSError:
                     break
+                if _peer_uid(conn) != os.getuid():
+                    try:
+                        conn.close()
+                    except OSError:
+                        pass
+                    continue
                 with self._conn_lock:
                     self._conn = conn
+                self._sock.close()          # one client per run: nobody else gets to connect
+                by_us = True
                 try:
-                    self._handle(conn)
+                    by_us = not self._handle(conn)
                 finally:
+                    if not self._stop_event.is_set() and not self._server._closed.is_set():
+                        self._server._record_lost("MCP connection closed", by_us=by_us)
                     with self._conn_lock:
                         if self._conn is conn:
                             self._conn = None
@@ -227,6 +271,9 @@ class _ServeThread(threading.Thread):
                         conn.close()
                     except OSError:
                         pass
+                break
+        except Exception as exc:
+            self._server._record_lost(f"MCP server error: {type(exc).__name__}", by_us=True)
         finally:
             try:
                 self._sock.close()
@@ -236,63 +283,67 @@ class _ServeThread(threading.Thread):
                 os.unlink(self._path)
             except OSError:
                 pass
+            if not self._stop_event.is_set() and not self._server._closed.is_set():
+                self._server._record_lost("MCP server stopped", by_us=True)
 
-    def _handle(self, conn: socket.socket) -> None:
-        uid = _peer_uid(conn)
-        if uid != os.getuid():
-            return
+    def _handle(self, conn: socket.socket) -> bool:
+        """Serve until one side ends it. True when that was the peer."""
         buf = bytearray()
         while not self._stop_event.is_set():
             try:
                 ready, _, _ = select.select([conn], [], [], 0.2)
             except (OSError, ValueError):
-                break
+                return False
             if not ready:
                 continue
             try:
                 chunk = conn.recv(65536)
             except OSError:
-                break
+                return True
             if not chunk:
-                if buf:
-                    if not self._dispatch(conn, bytes(buf)):
-                        return
-                break
+                return not buf or self._stop_event.is_set() or self._dispatch(conn, bytes(buf))
             buf.extend(chunk)
             while True:
+                if self._stop_event.is_set() or self._server._closed.is_set():
+                    return False
                 index = buf.find(b"\n")
                 if index < 0:
                     break
                 line = bytes(buf[:index])
                 del buf[:index + 1]
                 if not self._dispatch(conn, line):
-                    return
+                    return False
             if len(buf) > MAX_MESSAGE_BYTES:
-                return
+                return False
+        return False
 
     def _dispatch(self, conn: socket.socket, line: bytes) -> bool:
+        if self._stop_event.is_set() or self._server._closed.is_set():
+            return False
         if len(line) > MAX_MESSAGE_BYTES:
             return False
         if not line.strip():
             return True
         try:
             text = line.decode("utf-8")
-        except UnicodeDecodeError:
+            message = json.loads(text)
+        except Exception:
             return False
         try:
-            message = json.loads(text)
-        except ValueError:
+            response = self._server.handle(message)
+        except Exception:
             return False
-        response = self._server.handle(message)
         if response is not None:
             self._send(conn, response)
         return True
 
     def _send(self, conn: socket.socket, response: dict[str, Any]) -> None:
-        data = json.dumps(response, separators=(",", ":"), ensure_ascii=False).encode("utf-8")
         try:
+            data = json.dumps(
+                utf8_safe(response), separators=(",", ":"), ensure_ascii=False,
+            ).encode("utf-8")
             conn.sendall(data + b"\n")
-        except OSError:
+        except Exception:
             pass
 
     def close(self) -> None:
@@ -314,4 +365,7 @@ class _ServeThread(threading.Thread):
             except OSError:
                 pass
         if threading.current_thread() is not self:
-            self.join(5)
+            # A call that is still running must not touch the worktree after the role ends.
+            while self.is_alive():
+                proc.kill_running(self.ident)
+                self.join(0.1)

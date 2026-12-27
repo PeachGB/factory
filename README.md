@@ -226,6 +226,9 @@ What this does **not** protect you from:
 - If you add a `filter=` attribute to the integration branch while a ticket is in progress, build is told to
   remove it. Look for that in the ticket's diff.
 - `cancel` takes effect between steps, not in the middle of one.
+- With Claude Code, the account's e-mail address is in the model's context; with
+  `sandbox.network = true` a hostile repository or command could try to exfiltrate it, one more reason to
+  leave network off.
 
 ## Tests and what they do not cover
 

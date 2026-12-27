@@ -39,6 +39,10 @@ def host_path(path: str | None) -> str:
     return ":".join(entry for entry in path.split(":") if entry and os.path.isabs(entry))
 
 
+# The command each thread is waiting for, so another thread can end it (kill_running).
+_running: dict[int, subprocess.Popen] = {}
+
+
 class StopRun(Exception):
     """Raised by an on_stdout_line callback to kill the process group and stop run()."""
 
@@ -50,12 +54,18 @@ class StopRun(Exception):
 class _Capture(threading.Thread):
     """Drain a pipe to the end, keeping only the first and last half of `limit` bytes."""
 
-    def __init__(self, stream, limit: int, on_line: Callable[[bytes], None] | None = None) -> None:
+    def __init__(
+        self, stream, limit: int, on_line: Callable[[bytes], None] | None = None,
+        max_line: int | None = None, on_overflow: Callable[[], None] | None = None,
+    ) -> None:
         super().__init__(daemon=True)
         self._stream, self._half = stream, max(limit // 2, 1)
         self._head, self._tail, self.truncated = bytearray(), bytearray(), False
         self._on_line = on_line
+        self._max_line = max_line
+        self._on_overflow = on_overflow
         self._linebuf = bytearray()
+        self._skipping = False
         self.start()
 
     def run(self) -> None:
@@ -72,23 +82,45 @@ class _Capture(threading.Thread):
         except (OSError, ValueError):
             pass
         finally:
-            if self._on_line is not None and self._linebuf:
-                line = bytes(self._linebuf)
-                self._linebuf.clear()
-                self._emit(line)
+            if self._on_line is not None and not self._skipping and self._linebuf:
+                if self._max_line is not None and len(self._linebuf) > self._max_line:
+                    if self._on_overflow is not None:
+                        self._on_overflow()
+                else:
+                    line = bytes(self._linebuf)
+                    self._linebuf.clear()
+                    self._emit(line)
 
     def _feed_lines(self, chunk: bytes) -> None:
         self._linebuf.extend(chunk)
         start = 0
         while True:
+            if self._skipping:
+                index = self._linebuf.find(b"\n", start)
+                if index < 0:
+                    self._linebuf.clear()
+                    return
+                start = index + 1
+                self._skipping = False
+                continue
             index = self._linebuf.find(b"\n", start)
             if index < 0:
-                break
+                remaining = len(self._linebuf) - start
+                if self._max_line is not None and remaining > self._max_line:
+                    self._linebuf.clear()
+                    self._skipping = True
+                    if self._on_overflow is not None:
+                        self._on_overflow()
+                elif start:
+                    del self._linebuf[:start]
+                return
             line = bytes(self._linebuf[start:index])
             start = index + 1
+            if self._max_line is not None and len(line) > self._max_line:
+                if self._on_overflow is not None:
+                    self._on_overflow()
+                continue
             self._emit(line)
-        if start:
-            del self._linebuf[:start]
 
     def _emit(self, line: bytes) -> None:
         if line.endswith(b"\r"):
@@ -104,6 +136,7 @@ def run(
     argv: Sequence[str], *, env: Mapping[str, str], cwd: Path | str | None = None, timeout_s: float,
     max_output: int = 1_000_000, merge_stderr: bool = False, stdin: bytes | None = None,
     on_stdout_line: Callable[[bytes], None] | None = None,
+    max_line: int | None = None,
 ) -> ProcResult:
     """OSError only when our own interpreter cannot start; a missing program is exit code 127."""
     proc = subprocess.Popen(
@@ -112,22 +145,41 @@ def run(
         stdin=subprocess.DEVNULL if stdin is None else subprocess.PIPE,
         stdout=subprocess.PIPE, stderr=subprocess.STDOUT if merge_stderr else subprocess.PIPE,
     )
+    _running[threading.get_ident()] = proc
     stop_reason: str | None = None
 
-    def handle_line(line: bytes) -> None:
+    def stop(reason: str) -> None:
         nonlocal stop_reason
+        if stop_reason is not None:
+            return
+        stop_reason = reason
+        try:
+            os.killpg(proc.pid, signal.SIGKILL)
+        except (ProcessLookupError, PermissionError):
+            pass
+
+    def handle_line(line: bytes) -> None:
         if stop_reason is not None or on_stdout_line is None:
             return
         try:
             on_stdout_line(line)
         except StopRun as exc:
-            stop_reason = exc.reason or "stopped"
-            try:
-                os.killpg(proc.pid, signal.SIGKILL)
-            except (ProcessLookupError, PermissionError):
-                pass
+            stop(exc.reason or "stopped")
+        except Exception as exc:
+            message = str(exc).strip()
+            detail = f"{type(exc).__name__}: {message}" if message else type(exc).__name__
+            stop(f"stdout callback failed: {detail}")
 
-    out = _Capture(proc.stdout, max_output, handle_line if on_stdout_line is not None else None)
+    def handle_overflow() -> None:
+        if stop_reason is None:
+            stop(f"stdout line exceeded {max_line} bytes")
+
+    out = _Capture(
+        proc.stdout, max_output,
+        handle_line if on_stdout_line is not None else None,
+        max_line=max_line if on_stdout_line is not None else None,
+        on_overflow=handle_overflow if on_stdout_line is not None else None,
+    )
     err = None if merge_stderr else _Capture(proc.stderr, max_output)
     if stdin is not None:
         threading.Thread(target=_feed, args=(proc.stdin, stdin), daemon=True).start()
@@ -141,6 +193,7 @@ def run(
     except subprocess.TimeoutExpired:
         timed_out = True
     finally:
+        _running.pop(threading.get_ident(), None)
         _kill_group(proc)
     for capture in filter(None, (out, err)):
         capture.join(5)
@@ -149,6 +202,17 @@ def run(
         stdout=out.value(), stderr=err.value() if err else b"", timed_out=timed_out,
         truncated=out.truncated or bool(err and err.truncated), stop_reason=stop_reason,
     )
+
+
+def kill_running(thread_id: int | None) -> None:
+    """End the command that run() is waiting for in that thread, if there is one. It returns there as a
+    command killed by a signal."""
+    proc = _running.get(thread_id) if thread_id is not None else None
+    if proc is not None and proc.poll() is None:
+        try:
+            os.killpg(proc.pid, signal.SIGKILL)
+        except (ProcessLookupError, PermissionError):
+            pass
 
 
 def _feed(pipe, data: bytes) -> None:
