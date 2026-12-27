@@ -1321,7 +1321,7 @@ class BadStateErrorData(_Strict):
 
 
 class ConflictErrorData(_Strict):
-    hash: Hash | None = None       # the current version, when it is a document that changed
+    hash: Sha | None = None        # the current document version or the ready merge sha
 
 
 class InvalidDocumentErrorData(_Strict):

@@ -24,8 +24,10 @@ from factory_graph.api.server import RpcError, RpcServer
 from factory_graph.core import Core
 from factory_graph.gitflow import GitWorkspace
 from factory_graph.keys import EnvFileStore, KeyRing, KeyStoreError
+from factory_graph.mergeflow import MergeDesk, MergeWorkspace
 from factory_graph.proc import ProcResult
 from factory_graph.queue import TicketQueue
+from factory_graph.secrets import SecretStore
 from factory_graph.service import QueueEventSource
 
 
@@ -136,7 +138,7 @@ class Api:
         )
         # Use the real 0600 env-file fallback so tests never touch a session keyring.
         self.core.keys = KeyRing([EnvFileStore(self.core.config_dir / "env")])
-        self.socket_path = self.runtime / "factory-graph" / "api.sock"
+        self.socket_path = self.runtime / "api.sock"
         self._ready = threading.Event()
         self._loop: asyncio.AbstractEventLoop | None = None
         self._stop: asyncio.Event | None = None
@@ -191,8 +193,6 @@ class Api:
         if self._thread is not None:
             self._thread.join(10)
             assert not self._thread.is_alive(), "API server thread did not stop"
-        if self._source is not None:
-            pass
 
     def call(self, method: str, **params: Any) -> Any:
         assert self._client is not None
@@ -349,16 +349,15 @@ def test_merge_apply_target_moved_marks_stale_and_prepare_recovers(
     repo = _new_repo(tmp_path / "web")
     pid, merge = api.ready(repo)
     _commit(repo, "main-only.txt", "moved\n")
-    status = api.call("merge.status", project_id=pid)
-    assert status["current"]["state"] == "stale"
-    assert status["current"]["blocked"]["reason"] == "target_moved"
-
     kind, data = api.error(
         "merge.apply", ticket_id=merge["ticket_id"], merge_sha=merge["merge_sha"],
     )
     assert kind == "MERGE" and data["reason"] == "target_moved"
+    assert api.queue.get_merge(merge["ticket_id"]).state == "stale"
     assert _git(repo, "rev-parse", "main").stdout.strip() != merge["merge_sha"]
-    assert api.call("merge.status", project_id=pid)["current"]["blocked"]["reason"] == "target_moved"
+    status = api.call("merge.status", project_id=pid)
+    assert status["current"]["state"] == "stale"
+    assert status["current"]["blocked"]["reason"] == "target_moved"
 
     again = api.call("merge.prepare", project_id=pid)
     assert again["state"] == "preparing" and again["ticket_id"] != merge["ticket_id"]
@@ -386,10 +385,10 @@ def test_merge_apply_in_progress_refusals_through_api(api: Api, tmp_path: Path) 
     repo = _new_repo(tmp_path / "web")
     pid, merge = api.ready(repo)
     for marker in (
-        "MERGE_HEAD", "CHERRY_PICK_HEAD", "REVERT_HEAD", "BISECT_LOG", "rebase-merge", "index.lock",
+        "MERGE_HEAD", "CHERRY_PICK_HEAD", "REVERT_HEAD", "BISECT_LOG", "rebase-merge", "rebase-apply", "index.lock",
     ):
         busy = repo / ".git" / marker
-        if marker == "rebase-merge":
+        if marker in ("rebase-merge", "rebase-apply"):
             busy.mkdir()
         else:
             busy.write_text("x\n", encoding="utf-8")
@@ -516,14 +515,23 @@ def test_merge_apply_failed_reports_reason_path_command(
     assert "simulated merge failure" in str(caught.value)
     assert _git(repo, "rev-parse", "main").stdout.strip() != merge["merge_sha"]
 
+    # The failed message goes through the redactor before the length cap.
+    api.core.merges.redact = SecretStore({"ACME_API_KEY": "simulated merge failure"}).redact
+    with pytest.raises(RpcError) as caught:
+        api.call("merge.apply", ticket_id=merge["ticket_id"], merge_sha=merge["merge_sha"])
+    assert caught.value.data["reason"] == "failed"
+    assert "simulated merge failure" not in str(caught.value)
+    assert "[REDACTED:ACME_API_KEY]" in str(caught.value)
+
 
 def test_merge_apply_refuses_wrong_sha_and_unknown_ticket(api: Api, tmp_path: Path) -> None:
     repo = _new_repo(tmp_path / "web")
     _pid, merge = api.ready(repo)
-    kind, _data = api.error(
+    kind, data = api.error(
         "merge.apply", ticket_id=merge["ticket_id"], merge_sha="0" * 40,
     )
     assert kind == "CONFLICT"
+    assert data["hash"] == merge["merge_sha"]
     assert api.queue.get_merge(merge["ticket_id"]).state == "ready"
     kind, data = api.error("merge.apply", ticket_id="missing", merge_sha=merge["merge_sha"])
     assert kind == "NOT_FOUND" and data["what"] == "merge"
@@ -569,6 +577,39 @@ def test_merge_discard_after_a_finished_apply_keeps_merged_through_api(
     kind, data = api.error("merge.discard", ticket_id=merge["ticket_id"])
     assert kind == "BAD_STATE" and data["state"] == "merged"
     assert api.queue.get_merge(merge["ticket_id"]).state == "merged"
+
+def test_lost_race_keeps_the_users_commit(api: Api, tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """6.5 step 2: the target moves between reading the tips and update-ref."""
+    repo = _new_repo(tmp_path / "web")
+    _pid, merge = api.ready(repo)
+    _git(repo, "checkout", "-q", "-b", "other")
+    mine = _commit(repo, "mine.txt", "mine\n")
+    real = MergeDesk._check_checkout
+    first = [True]
+
+    def raced(self, *args):
+        out = real(self, *args)
+        if first:
+            first.pop()
+            _git(repo, "update-ref", "refs/heads/main", mine)
+        return out
+
+    monkeypatch.setattr(MergeDesk, "_check_checkout", raced)
+    with pytest.raises(RpcError) as caught:
+        api.call("merge.apply", ticket_id=merge["ticket_id"], merge_sha=merge["merge_sha"])
+    assert caught.value.data["reason"] == "target_moved"
+    assert _git(repo, "rev-parse", "main").stdout.strip() == mine
+    assert api.queue.get_merge(merge["ticket_id"]).state == "stale"
+
+
+def test_discard_running_interrupts(api: Api, tmp_path: Path) -> None:
+    repo = _new_repo(tmp_path / "web")
+    _pid, merge = api.diverge(repo)
+    with api.queue.transaction() as conn:
+        conn.execute("UPDATE tickets SET state='running' WHERE id=?", (merge["ticket_id"],))
+    assert api.call("merge.discard", ticket_id=merge["ticket_id"]) == {}
+    assert api.interrupted == [merge["ticket_id"]]
+    assert api.queue.get(merge["ticket_id"]).cancel_requested
 
 
 # --- provider and key handlers (section 3.9) -------------------------------------
@@ -625,6 +666,7 @@ def test_provider_list_and_save_base_url_rules_through_api(api: Api) -> None:
 
     bad_urls = (
         "http://api.example.com/v1",
+        "http://192.168.1.10/v1",
         "ftp://api.example.com/v1",
         "https://user:pass@api.example.com/v1",
         "https://api.example.com/v1?q=1",
@@ -784,6 +826,15 @@ def test_provider_key_never_moves_to_a_new_address_or_a_readded_provider_through
     assert api.call("provider.remove", id="peer") == {}
     assert api.core.keys.present("SHARED_KEY") is None
 
+    # A key left in the store for a provider that does not exist yet is cleared before it is saved.
+    api.core.keys.set_key("LEFTOVER_API_KEY", "secret-left-123")
+    leftover = api.call(
+        "provider.save", id="leftover", kind="openai",
+        base_url="https://leftover.example/v1", api_key_env="LEFTOVER_API_KEY",
+    )
+    assert leftover["key"] == "missing"
+    assert api.core.keys.present("LEFTOVER_API_KEY") is None
+
 
 def test_key_set_and_clear_handlers_and_errors_through_api(
     api: Api, monkeypatch: pytest.MonkeyPatch,
@@ -837,6 +888,27 @@ def test_canary_key_over_api_is_never_in_responses_logs_events_or_files(
     result = api.call("key.set", name="OPENCODE_API_KEY", value=canary)
     assert result == {"name": "OPENCODE_API_KEY", "store": "memory"}
     assert memory.get("OPENCODE_API_KEY") == canary
+
+    def check_error(method: str, **params: Any) -> None:
+        with pytest.raises(RpcError) as caught:
+            api.call(method, **params)
+        answer = json.dumps(
+            {"message": caught.value.message, "data": caught.value.data}, ensure_ascii=False,
+        )
+        assert canary not in str(caught.value)
+        assert canary not in answer
+        assert canary not in caplog.text
+
+    check_error("key.set", name="UNKNOWN_KEY", value=canary)
+    check_error("key.set", name="OPENCODE_API_KEY", value=canary + " bad")
+    check_error("key.set", name="OPENCODE_API_KEY", value=canary, extra=canary)
+
+    def fail_set(name: str, value: str) -> str:
+        raise KeyStoreError(f"store failed with {value}")
+
+    with pytest.MonkeyPatch.context() as patch:
+        patch.setattr(api.core.keys, "set_key", fail_set)
+        check_error("key.set", name="OPENCODE_API_KEY", value=canary)
 
     responses = [
         result,
@@ -1321,32 +1393,31 @@ def test_merge_preparing_ticket_finishes_ready_with_a_resolved_conflict_through_
     _commit(repo, "README.md", "main side\n")
     api.land(repo, lambda w: (w / "README.md").write_text("work side\n", encoding="utf-8"))
     merge = api.call("merge.prepare", project_id=pid)
+    tid = merge["ticket_id"]
     assert merge["state"] == "preparing"
 
-    wt = tmp_path / "mergewt"
-    _git(
-        repo, "worktree", "add", "-q", "-b", f"factory/{merge['ticket_id']}",
-        str(wt), "factory/integration",
+    ws_ = MergeWorkspace(api.state, api.queue.get_merge(tid))
+    ws = ws_.prepare(tid, "Merge", repo)
+    ws_.merge_integration(ws)
+    conflicted = Path(ws.path) / "README.md"
+    assert "<<<<" in conflicted.read_text(encoding="utf-8")
+    conflicted.write_text("resolved\n", encoding="utf-8")
+    tree = ws_.snapshot(ws)
+    sha = ws_.commit(
+        ws, "Merge main into factory/integration",
+        tree if isinstance(tree, str) else tree.tree,
     )
-    conflict = _git(wt, "merge", "main", check=False)
-    assert conflict.returncode != 0
-    (wt / "README.md").write_text("resolved\n", encoding="utf-8")
-    _git(wt, "add", "README.md")
-    _git(wt, "commit", "-qm", "Merge main into factory/integration")
-    merge_sha = _git(wt, "rev-parse", "HEAD").stdout.strip()
-    _git(repo, "update-ref", f"refs/factory-graph/merge/{merge['ticket_id']}", merge_sha)
+    res = ws_.integrate(ws)
+    assert ws_.is_integrated(ws, res.sha)
     with api.queue.transaction() as conn:
         conn.execute(
             "UPDATE tickets SET state='done', result_json=? WHERE id=?",
-            (json.dumps({"sha": merge_sha}), merge["ticket_id"]),
+            (json.dumps({"sha": res.sha}), tid),
         )
     status = api.call("merge.status", project_id=pid)
     assert status["current"]["state"] == "ready"
-    assert status["current"]["merge_sha"] == merge_sha
+    assert status["current"]["merge_sha"] == res.sha
     assert status["current"]["blocked"] is None
-    applied = api.call(
-        "merge.apply", ticket_id=merge["ticket_id"], merge_sha=merge_sha,
-    )
-    assert applied["state"] == "merged"
+    assert api.call("merge.apply", ticket_id=tid, merge_sha=res.sha)["state"] == "merged"
     assert (repo / "README.md").read_text(encoding="utf-8") == "resolved\n"
-    assert _git(repo, "rev-parse", "main").stdout.strip() == merge_sha
+    assert _git(repo, "rev-parse", "factory/integration").stdout.strip() == res.sha

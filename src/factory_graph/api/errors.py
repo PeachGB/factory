@@ -53,7 +53,7 @@ def translate(exc: Exception) -> RpcError | None:
         case MergeStateError():
             return RpcError("BAD_STATE", str(exc), state=exc.state, allowed=list(exc.allowed))
         case MergeConflict():
-            return RpcError("CONFLICT", "that is not the merge that is ready")
+            return RpcError("CONFLICT", "that is not the merge that is ready", hash=str(exc))
         case Busy():
             return RpcError("LIMIT", "another result of this project is running", what="try")
         case WorkspaceError():
