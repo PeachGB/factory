@@ -34,7 +34,7 @@ export const target = (doc: PipelineDoc, from: string, on: Outcome) => doc.edges
 
 export function freshId(doc: PipelineDoc, wish: string): string {
   const base = wish.replace(/[^a-z0-9-]/g, "").slice(0, 28) || "nodo";
-  const taken = new Set([...doc.nodes.map((n) => n.id), "prepare", "commit", "sync", "ask", "finish", "lead", "integrate"]);
+  const taken = new Set([...doc.nodes.map((n) => n.id), "prepare", "commit", "sync", "ask", "finish", "approval", "lead", "integrate"]);
   if (!taken.has(base)) return base;
   for (let i = 2; ; i++) if (!taken.has(`${base}-${i}`)) return `${base}-${i}`;
 }
