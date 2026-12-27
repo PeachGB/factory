@@ -85,14 +85,23 @@ def provider_save(ctx: RequestContext, params: s.ProviderSaveParams) -> Any:
             entry[key] = value
     # A stored key is never sent to an address the user did not type it for.
     if any(
-        other.api_key_env == params.api_key_env and other.base_url != params.base_url
+        other.api_key_env == params.api_key_env
+        and (other.base_url, other.kind) != (params.base_url, params.kind)
         for name, other in core.config.providers.items() if name != params.id
     ):
         raise _refuse(
             "api_key_env", "shared_key", "Otro proveedor ya usa esa clave con otra dirección: elegí otro nombre.",
         )
-    moved = current is not None and (current.base_url, current.kind) != (params.base_url, params.kind)
-    if moved and core.keys.present(params.api_key_env):
+    same_destination = (
+        current is not None
+        and current.api_key_env == params.api_key_env
+        and (current.base_url, current.kind) == (params.base_url, params.kind)
+    ) or any(
+        other.api_key_env == params.api_key_env
+        and (other.base_url, other.kind) == (params.base_url, params.kind)
+        for name, other in core.config.providers.items() if name != params.id
+    )
+    if params.api_key_env and not same_destination and core.keys.present(params.api_key_env):
         # Before the write: if that one fails, asking for the key again is the safe mistake.
         core.keys.clear_key(params.api_key_env)
     core.change_settings({f"providers.{params.id}": entry})
@@ -115,6 +124,12 @@ def provider_remove(ctx: RequestContext, params: s.ProviderRemoveParams) -> Any:
         )
         if used:
             raise RpcError("IN_USE", "agents use this provider", by=used)
+    current = core.config.providers[params.id]
+    if current.api_key_env and not any(
+        other.api_key_env == current.api_key_env
+        for name, other in core.config.providers.items() if name != params.id
+    ) and core.keys.present(current.api_key_env):
+        core.keys.clear_key(current.api_key_env)
     core.change_settings({f"providers.{params.id}": None})
     _event(ctx, params.id, "provider.removed")
     return {}
