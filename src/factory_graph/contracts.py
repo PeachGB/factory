@@ -355,6 +355,12 @@ class NullRecorder:
     ) -> None:
         return None
 
+    def interrupt_running(self, ticket_id: str) -> None:
+        return None
+
+    def close(self) -> None:
+        return None
+
 
 class ChangesPort(Protocol):
     def pending(self, ticket_id: str) -> Sequence[Any]:

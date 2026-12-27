@@ -556,12 +556,6 @@ def test_random_pipelines_with_random_agents_never_land_unreviewed_work(tmp_path
     landed = asked = 0
     for index in range(60):
         raw = _random_merge(rng, f"p{index}") if index % 5 == 0 else _random_work(rng, f"p{index}")
-        for node in raw["nodes"]:
-            if node["id"] == "approval":
-                node["id"] = "ok"
-        for edge in raw["edges"]:
-            for end in ("from", "to"):
-                edge[end] = "ok" if edge[end] == "approval" else edge[end]
         if _errors(pipeline.validate(PipelineDoc.model_validate(raw), AGENTS)):
             continue
         base = tmp_path / str(index)
