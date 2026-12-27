@@ -7,7 +7,7 @@ import { Figure } from "../crew/Figure";
 import { CAPTAIN } from "../crew/look";
 import { PRIORITY, TEMPLATE, backendText, visible } from "../text/es";
 import { Icon } from "../ui/Icon";
-import { mergeChatMessages, rememberMessages } from "./chatHistory";
+import { mergeChatMessages, rememberMessages, updateProposalInMessages, updateRememberedProposal } from "./chatHistory";
 import { Button, Tag, TextField } from "../ui/kit";
 import { ErrorNote, Loaded, Skeleton } from "../ui/kit-extra";
 import { ModelText } from "../ui/ModelText";
@@ -62,6 +62,7 @@ function Thread({ project, thread, text, setText, submit, sendBusy, sent }: {
   const { reload } = query;
   const [older, setOlder] = useState<ChatMessage[]>([]);
   const [seen, setSeen] = useState<ReadonlyMap<number, ChatMessage>>(() => new Map());
+  const [decided, setDecided] = useState<ReadonlyMap<number, Proposal>>(() => new Map());
   const [noMore, setNoMore] = useState(false);
   const [loadingOlder, setLoadingOlder] = useState(false);
   const [olderError, setOlderError] = useState<ApiError | null>(null);
@@ -77,7 +78,16 @@ function Thread({ project, thread, text, setText, submit, sendBusy, sent }: {
     if (!query.data) return;
     setSeen((old) => rememberMessages(old, page));
   }, [query.data, page]);
-  const messages = useMemo(() => mergeChatMessages([...seen.values()], older, page), [seen, older, page]);
+  const merged = useMemo(() => mergeChatMessages([...seen.values()], older, page), [seen, older, page]);
+  const messages = useMemo(() => merged.map((m) => {
+    if (!m.proposals.some((p) => decided.has(p.id))) return m;
+    return { ...m, proposals: m.proposals.map((p) => decided.get(p.id) ?? p) };
+  }), [merged, decided]);
+  const rememberDecided = (proposal: Proposal) => {
+    setDecided((old) => new Map(old).set(proposal.id, proposal));
+    setSeen((old) => updateRememberedProposal(old, proposal));
+    setOlder((old) => updateProposalInMessages(old, proposal));
+  };
   const job = query.data?.pending_job;
   const thinking = job?.state === "queued" || job?.state === "running";
   const lastUser = [...messages].reverse().find((m) => m.author === "user");
@@ -130,7 +140,7 @@ function Thread({ project, thread, text, setText, submit, sendBusy, sent }: {
         {query.loading && !messages.length && <Skeleton lines={3} />}
         {loadingOlder && <p className="muted small" role="status">Cargando mensajes anteriores…</p>}
         {olderError && <ErrorNote error={olderError} retry={loadOlder} />}
-        {messages.map((m) => <Message key={m.id} m={m} project={project} />)}
+        {messages.map((m) => <Message key={m.id} m={m} project={project} onDecided={rememberDecided} />)}
         {thinking && <p className="row muted small" role="status"><Icon name="spin" />Pensando…<Button kind="quiet" small onClick={() => void act.run(() => call("job.cancel", { id: job!.id }))}>Frenar</Button></p>}
         {job?.state === "failed" && <div className="notice notice-bad"><Icon name="warn" /><span className="grow wrap-anywhere small">No pude contestar. {backendText(job.error ?? "")}</span>{lastUser && <Button small busy={sendBusy} onClick={() => submit(lastUser.text)}>Reintentar</Button>}</div>}
       </div>
@@ -144,12 +154,12 @@ function Thread({ project, thread, text, setText, submit, sendBusy, sent }: {
   );
 }
 
-function Message({ m, project }: { m: ChatMessage; project: Project }) {
+function Message({ m, project, onDecided }: { m: ChatMessage; project: Project; onDecided: (proposal: Proposal) => void }) {
   return (
     <article className={`message message-${m.author}`}>
       <span className="sr-only">{m.author === "user" ? "Vos:" : "Factory:"}</span>
       {m.author === "user" ? <p className="wrap-anywhere selectable" style={{ whiteSpace: "pre-wrap" }}>{m.text}</p> : <ModelText>{m.text}</ModelText>}
-      {m.proposals.map((p) => <ProposalCard key={p.id} p={p} project={project} />)}
+      {m.proposals.map((p) => <ProposalCard key={p.id} p={p} project={project} onDecided={onDecided} />)}
     </article>
   );
 }
@@ -161,7 +171,7 @@ const WHAT: Record<Proposal["kind"], [string, string]> = {
 const FIELD: Record<string, string> = { description: "Descripción", acceptance: "Se da por bueno si", motivation: "Motivo", context: "Contexto", actual: "Qué pasa hoy", expected: "Qué debería pasar", steps: "Pasos", target: "Qué parte del código", question: "Pregunta", hypotheses: "Hipótesis", scope: "Alcance" };
 
 /** What the chat wants to do, in full. Nothing happens until the user confirms it here. */
-function ProposalCard({ p, project }: { p: Proposal; project: Project }) {
+function ProposalCard({ p, project, onDecided }: { p: Proposal; project: Project; onDecided: (proposal: Proposal) => void }) {
   const act = useAction();
   const params = p.params as { title?: string; template?: keyof typeof TEMPLATE; priority?: keyof typeof PRIORITY; fields?: Record<string, unknown>; assumptions?: string[]; text?: string; id?: string; start?: boolean; now?: boolean };
   const [title, setTitle] = useState(params.title ?? "");
@@ -169,7 +179,13 @@ function ProposalCard({ p, project }: { p: Proposal; project: Project }) {
   const target = useQuery("ticket.get", params.id ? { id: params.id } : null);
   const made = p.result as { id?: string; ticket_id?: string } | null | undefined;
   const madeId = typeof made?.id === "string" ? made.id : typeof made?.ticket_id === "string" ? made.ticket_id : params.id;
-  const confirm = () => void act.run(() => call("proposal.confirm", { id: p.id, params: params.title !== undefined && title !== params.title ? { ...p.params, title } : null }));
+  const confirm = () => void act.run(async () => {
+    const answer = await call("proposal.confirm", { id: p.id, params: params.title !== undefined && title !== params.title ? { ...p.params, title } : null });
+    onDecided(answer.proposal);
+  });
+  const dismiss = () => void act.run(async () => {
+    onDecided(await call("proposal.dismiss", { id: p.id }));
+  });
   return (
     <section className="proposal" aria-label={WHAT[p.kind][0]}>
       <h3>{WHAT[p.kind][0]}</h3>
@@ -181,7 +197,7 @@ function ProposalCard({ p, project }: { p: Proposal; project: Project }) {
         <div key={k}><p className="field-label">{FIELD[k] ?? k}</p>{Array.isArray(v) ? <ul className="bullets">{v.map((x, i) => <li key={i} className="wrap-anywhere">{visible(String(x))}</li>)}</ul> : <p className="wrap-anywhere" style={{ whiteSpace: "pre-wrap" }}>{visible(String(v))}</p>}</div>
       ))}
       {!!params.assumptions?.length && <div><p className="field-label">Supuestos</p><ul className="bullets">{params.assumptions.map((a, i) => <li key={i}>{a}</li>)}</ul></div>}
-      {pending ? <div className="row"><Button small kind="primary" busy={act.busy} onClick={confirm}>{WHAT[p.kind][1]}</Button><Button small kind="quiet" disabled={act.busy} onClick={() => void act.run(() => call("proposal.dismiss", { id: p.id }))}>Descartar</Button></div>
+      {pending ? <div className="row"><Button small kind="primary" busy={act.busy} onClick={confirm}>{WHAT[p.kind][1]}</Button><Button small kind="quiet" disabled={act.busy} onClick={dismiss}>Descartar</Button></div>
         : p.state === "confirmed" ? <p className="row"><Tag tone="ok" icon="check">hecho</Tag>{madeId && <a href={format({ at: "ticket", project: project.doc.id, ticket: madeId })}>Ver el ticket</a>}</p>
         : <Tag icon="cross">descartado</Tag>}
       <ErrorNote error={act.error} />

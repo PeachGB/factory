@@ -6,9 +6,21 @@ const { page, errors, close } = await open({ width: 1440, height: 900 });
 const edges = () => page.locator(".react-flow__edge").count();
 const nodes = () => page.locator(".react-flow__node").count();
 const piece = (name) => page.locator(".react-flow__node", { has: page.locator(".bp-name", { hasText: new RegExp(`^${name}$`) }) }).first();
+const rpc = (method, params) => page.evaluate(async ({ method, params }) => {
+  const token = document.querySelector('meta[name="factory-dev-token"]')?.getAttribute("content") ?? "";
+  const answer = await fetch("/__factory/rpc", {
+    method: "POST", headers: { "content-type": "application/json", "x-factory-token": token },
+    body: JSON.stringify({ method, params }),
+  });
+  return answer.json();
+}, { method, params });
+const removeSaved = async () => {
+  try { await rpc("pipeline.delete", { id: "con-prueba-manual" }); } catch {}
+};
 try {
   await page.goto(`${base}#/pipelines/default`);
   await piece("Checks").waitFor();
+  await removeSaved();
   const [n0, e0] = [await nodes(), await edges()];
   await piece("Checks").click();
   await page.getByLabel("Agregar una pieza").selectOption("approval:");
@@ -52,14 +64,6 @@ try {
     const button = [...document.querySelectorAll("button")].find((b) => b.textContent?.trim() === "Guardar");
     return button instanceof HTMLButtonElement && button.disabled && button.getAttribute("aria-busy") === null;
   });
-  const rpc = (method, params) => page.evaluate(async ({ method, params }) => {
-    const token = document.querySelector('meta[name="factory-dev-token"]')?.getAttribute("content") ?? "";
-    const answer = await fetch("/__factory/rpc", {
-      method: "POST", headers: { "content-type": "application/json", "x-factory-token": token },
-      body: JSON.stringify({ method, params }),
-    });
-    return answer.json();
-  }, { method, params });
 
   // R1 case 1: a document event from elsewhere must not remount the editor and lose edits or undo.
   const n1 = await nodes();
@@ -92,4 +96,4 @@ try {
   assert.equal(stored.result.doc.nodes.length, n1 + 2, "both saves persisted");
   assert.deepEqual(errors, []);
   console.log("editor ok");
-} catch (e) { await page.screenshot({ path: `${out}/editor-fail.png` }); console.error(e, errors); process.exitCode = 1; } finally { await close(); }
+} catch (e) { await page.screenshot({ path: `${out}/editor-fail.png` }); console.error(e, errors); process.exitCode = 1; } finally { await removeSaved(); await close(); }
