@@ -1980,3 +1980,61 @@ def test_worker_warns_when_root_git_is_not_a_regular_file(tmp_path: Path) -> Non
     assert "The worktree may not be safe for git:" in failed.error
     assert "Do not run git there." in failed.error
     assert not nested.exists()
+
+
+def test_worker_records_event_for_paths_left_out_of_aborted_merge(
+    tmp_path: Path,
+) -> None:
+    class MergeWorkspace(FakeWorkspace):
+        def abort_merge(self, ws):
+            return ("git~1",)
+
+    config = _config(tmp_path)
+    state = tmp_path / "state"
+    workspace = MergeWorkspace()
+    worker, queue, _fake = _worker(
+        config, state, {("build", 0): _touch_build(workspace)}, workspace,
+    )
+    ticket = queue.add("left out on abort", repo=str(tmp_path / "repo"))
+    deps = worker.app.graph_deps(ticket)
+    with worker._checkpointer() as saver:
+        compiled = graph.build_graph(deps, saver)
+        dead_state = graph.initial_state(
+            ticket.id, 0, ticket.title, ticket.details, ticket.repo or "", [],
+        )
+        compiled.update_state(
+            graph.thread_config(ticket.id, 0), dead_state, as_node="finish",
+        )
+    assert worker.run("once") == 0
+    queue.retry(ticket.id)
+    assert worker.run("once") == 0
+    events = queue.events(ticket.id)
+    left_out = [event for event in events if event.kind == "abort_left_out"]
+    assert len(left_out) == 1
+    assert left_out[0].data == {"paths": ["git~1"]}
+
+
+def test_worker_does_not_spin_when_clearing_crashed_marker_fails(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    config = _config(tmp_path, "\n[limits]\ncrash_claims = 1\n")
+    state = tmp_path / "state"
+    queue = _queue(config, state)
+    ticket = queue.add("clear fails", repo=str(tmp_path / "repo"))
+    _mark_ticket_running(state, ticket.id)
+    assert queue.claim(stop_on_crash=True) is None
+    failed = queue.get(ticket.id)
+    assert failed is not None and failed.state == "failed"
+    workspace = _CrashSecureWorkspace()
+    worker = Worker(
+        config, state, harness=FakeHarness(script={}),
+        workspace=workspace, queue=queue,
+    )
+
+    def fail_clear(ticket_id):
+        raise sqlite3.OperationalError("disk I/O error")
+
+    monkeypatch.setattr(queue, "clear_crashed", fail_clear)
+    assert worker._run_one() is False
+    assert queue.take_crashed() == [ticket.id]
+    assert workspace.calls

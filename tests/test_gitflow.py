@@ -1,4 +1,5 @@
 import base64
+import errno
 import fcntl
 import json
 import os
@@ -15,7 +16,7 @@ from pathlib import Path
 
 import pytest
 
-from factory_graph import proc
+from factory_graph import gitflow, proc
 from factory_graph.contracts import (
     DiffResult,
     IntegrationResult,
@@ -2648,11 +2649,12 @@ def test_abort_merge_salvages_work_despite_git_refused_name(
     (info.path / "a.txt").write_text("my resolution\n")
     (info.path / "new.txt").write_text("new work\n")
     (info.path / "git~1").write_text("x\n")
-    gw.abort_merge(info)
+    left_out = gw.abort_merge(info)
     ref = "refs/factory-graph/discarded/factory/t-abort-bad-name/1"
     assert h.git(repo, "show", f"{ref}:a.txt").stdout.decode() == "my resolution\n"
     assert h.git(repo, "show", f"{ref}:new.txt").stdout.decode() == "new work\n"
-    assert not (info.path / "git~1").exists()
+    assert (info.path / "git~1").read_text() == "x\n"
+    assert left_out is not None and "git~1" in left_out
     assert "git~1" in capsys.readouterr().err
 
 
@@ -2785,3 +2787,110 @@ def test_filter_check_supports_sha256_repositories(h: Harness) -> None:
     (info.path / "f.bin").write_text("x\n")
     with pytest.raises(WorktreeRepairable, match="filter"):
         gw.snapshot(info)
+
+
+def test_abort_merge_saves_unreadable_conflicted_resolution(h: Harness) -> None:
+    repo, gw, info = _conflicted_worktree(h, "t-abort-000-conflict")
+    conflict_file = info.path / "d/a.txt"
+    conflict_file.write_text("careful model resolution\n")
+    conflict_file.chmod(0)
+    try:
+        left_out = gw.abort_merge(info)
+    finally:
+        conflict_file.chmod(0o644)
+    assert left_out is None
+    ref = "refs/factory-graph/discarded/factory/t-abort-000-conflict/1"
+    assert h.git(repo, "show", f"{ref}:d/a.txt").stdout.decode() == "careful model resolution\n"
+    assert not (_admin_dir(info.path) / "MERGE_HEAD").exists()
+    assert (info.path / "d/a.txt").read_text() == "mine\n"
+
+
+def test_filter_message_names_the_attributes_file_with_the_rule(h: Harness) -> None:
+    repo = h.repo_with_dev()
+    gw = GitWorkspace(h.tmp_path / "state", "dev")
+    info = gw.prepare("t-attr-message", "title", repo)
+    (info.path / "s").mkdir()
+    (info.path / ".gitattributes").write_text("*.bin filter=z\n")
+    (info.path / "s/.gitattributes").write_text("*.c text\n")
+    (info.path / "s/x.bin").write_text("x\n")
+    with pytest.raises(WorktreeRepairable) as excinfo:
+        gw.snapshot(info)
+    assert json.dumps(".gitattributes") in str(excinfo.value)
+    assert json.dumps("s/.gitattributes") not in str(excinfo.value)
+
+
+@pytest.mark.parametrize("text", [
+    "error: invalid path 'git~1'\nerror: unable to add 'git~1' to index\nfatal: adding files failed",
+    "error: invalid path 'no space left on device/git~1'\nfatal: adding files failed",
+    "error: ruta inválida 'git~1'\nerror: no se pudo agregar 'git~1' al índice\nfatal: falló al agregar archivos",
+    "error: 'sub/' does not have a commit checked out\nerror: unable to index file 'sub/'\nfatal: adding files failed",
+])
+def test_add_error_path_classification_accepts_translated_and_path_names(text: str) -> None:
+    class Result:
+        stderr = text.encode()
+        stdout = b""
+
+    assert gitflow._add_error_names_path(Result())
+
+
+@pytest.mark.parametrize("text", [
+    "error: unable to create temporary file: Disk quota exceeded\nerror: x: failed to insert into database\nerror: unable to index file 'x'\nfatal: adding files failed",
+    "error: insufficient permission for adding an object to repository database .git/objects\nerror: x: failed to insert into database\nerror: unable to index file 'x'\nfatal: adding files failed",
+    "error: unable to create temporary file: No space left on device\nerror: unable to index file 'x'",
+    "error: unable to create temporary file: Read-only file system\nerror: unable to index file 'x'",
+])
+def test_add_error_path_classification_rejects_environment_failures(text: str) -> None:
+    class Result:
+        stderr = text.encode()
+        stdout = b""
+
+    assert not gitflow._add_error_names_path(Result())
+
+
+def test_git_env_forces_c_locale_for_messages(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv("LANG", "es_ES.UTF-8")
+    env = gitflow._env()
+    assert env["LC_ALL"] == "C.UTF-8"
+
+
+def test_remove_tree_listing_failure_does_not_leak_or_crash(
+    h: Harness, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    repo = h.repo_with_dev()
+    state = h.tmp_path / "state"
+    gw = GitWorkspace(state, "dev")
+    info = gw.prepare("t-remove-list-fail", "title", repo)
+    tree = gw.snapshot(info)
+    dead = state / "exports" / "export-dead"
+    dead.mkdir(parents=True)
+    real_scandir = os.scandir
+
+    def scandir(path=None):
+        if isinstance(path, int):
+            raise OSError(errno.EMFILE, "Too many open files")
+        return real_scandir(path)
+
+    monkeypatch.setattr(os, "scandir", scandir)
+    before = len(os.listdir("/proc/self/fd"))
+    errors = gitflow._remove_tree(dead)
+    assert errors and "could not list" in errors[0]
+    assert gw.cleanup_exports()
+    assert GitWorkspace(state, "dev") is not None
+    assert len(os.listdir("/proc/self/fd")) == before
+    monkeypatch.undo()
+    with gw.export(info, tree) as exported:
+        assert exported.is_dir()
+
+
+def test_abort_merge_keeps_unreadable_new_file(h: Harness) -> None:
+    repo, gw, info = _conflicted_worktree(h, "t-abort-new-000")
+    report = info.path / "report.md"
+    report.write_text("model work\n")
+    report.chmod(0)
+    try:
+        left_out = gw.abort_merge(info)
+        assert left_out is not None and "report.md" in left_out
+        assert report.exists()
+    finally:
+        report.chmod(0o644)
+    assert report.read_text() == "model work\n"

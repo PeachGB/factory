@@ -224,22 +224,21 @@ class Worker:
             return False
         secured = False
         for ticket_id in crashed:
-            def secure_and_clear() -> None:
+            def secure_and_clear() -> bool:
                 warning = self._secure_ticket(ticket_id)
                 if warning:
                     self._apply_warning(ticket_id, warning)
                 try:
                     clear(ticket_id)
                 except Exception:
-                    pass
+                    return False
+                return True
             try:
                 if callable(ticket_lock):
                     with ticket_lock(ticket_id) as locked:
-                        if locked:
-                            secure_and_clear()
+                        if locked and secure_and_clear():
                             secured = True
-                else:
-                    secure_and_clear()
+                elif secure_and_clear():
                     secured = True
             except Exception:
                 continue
@@ -579,7 +578,12 @@ class Worker:
         self, compiled: Any, claim: Claim, ws: Any, ticket: Any, generation: int,
     ) -> None:
         if generation > 0:
-            self.app.workspace.abort_merge(ws)
+            left_out = self.app.workspace.abort_merge(ws)
+            if left_out:
+                self._record_event(
+                    ticket.id, "abort_left_out",
+                    {"paths": self.app.redact_obj(list(left_out))},
+                )
         if self._cancel_requested(ticket.id):
             warning = self._secure_active(ticket.id)
             claim.cancelled()

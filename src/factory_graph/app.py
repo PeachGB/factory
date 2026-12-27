@@ -134,10 +134,11 @@ class _TrackingWorkspace:
     def commit(self, ws: WorkspaceInfo, message: str, expected_tree: str) -> str:
         return self.inner.commit(ws, message, expected_tree)
 
-    def abort_merge(self, ws: WorkspaceInfo) -> None:
+    def abort_merge(self, ws: WorkspaceInfo):
         abort = getattr(self.inner, "abort_merge", None)
         if callable(abort):
-            abort(ws)
+            return abort(ws)
+        return None
 
     def secure(self, ws: WorkspaceInfo) -> tuple[str, ...]:
         secure = getattr(self.inner, "secure", None)

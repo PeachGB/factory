@@ -209,6 +209,7 @@ def _env() -> dict[str, str]:
         "PATH": proc.host_path(raw_path),
         "HOME": home,
         "LANG": os.environ.get("LANG", "C.UTF-8"),
+        "LC_ALL": "C.UTF-8",
         "GIT_TERMINAL_PROMPT": "0",
         "GIT_NO_LAZY_FETCH": "1",
         "GIT_ALLOW_PROTOCOL": "",
@@ -249,12 +250,35 @@ def _short_error(res: proc.ProcResult) -> str:
 
 def _add_error_names_path(res: proc.ProcResult) -> bool:
     raw = (res.stderr + res.stdout).decode("utf-8", "replace")
-    if "no space left on device" in raw.lower():
+    # Environment failures are not repairable by build, even when git names the
+    # path it was indexing; check the text with quoted paths removed.
+    unquoted = re.sub(r"'[^']*'|\"[^\"]*\"", "", raw).lower()
+    if any(marker in unquoted for marker in (
+        "no space left on device", "quota exceeded", "read-only file system",
+        "insufficient permission", "failed to insert into database",
+        "unable to create temporary file",
+    )):
         return False
-    return any(marker in raw for marker in (
+    if any(marker in raw for marker in (
         "invalid path '", "unable to add '", "unable to index file '",
         'open("', "could not open directory '",
-    ))
+    )):
+        return True
+    return bool(re.search(r"error:[^\n]*'[^'\n]+'", raw))
+
+
+def _add_error_paths(res: proc.ProcResult) -> list[str]:
+    raw = (res.stderr + res.stdout).decode("utf-8", "replace")
+    paths: list[str] = []
+    for pattern in (
+        r"invalid path '([^']+)'", r"unable to add '([^']+)'",
+        r"unable to index file '([^']+)'", r'open\("([^"]+)"\)',
+        r"could not open directory '([^']+)'",
+    ):
+        for match in re.findall(pattern, raw):
+            if match not in paths:
+                paths.append(match)
+    return paths
 
 
 def _quote_relpath(value: str) -> str:
@@ -309,6 +333,7 @@ def _remove_tree(path: Path) -> list[str]:
         return errors
     except OSError as exc:
         return [f"could not open {json.dumps(str(path))}: {exc.strerror or exc}"]
+    fd: int | None = root_fd
     try:
         try:
             root_names = [entry.name for entry in os.scandir(root_fd)]
@@ -318,7 +343,6 @@ def _remove_tree(path: Path) -> list[str]:
         # Only the current directory descriptor is open; parents are reopened with ".." on
         # unwind, so very deep trees do not exhaust the descriptor limit.
         stack: list[list[object]] = [["", root_names, 0]]
-        fd: int | None = root_fd
         while stack:
             frame = stack[-1]
             names = frame[1]
@@ -1213,6 +1237,52 @@ class GitWorkspace:
             if fd is not None:
                 os.close(fd)
 
+    def _make_conflicted_files_readable(self, ctx: _Ctx) -> None:
+        """Restore owner read access on unmerged files so abort can save a resolution."""
+        for rel in self._unmerged(ctx):
+            parts = rel.split("/")
+            if not parts or any(part in ("", ".", "..") for part in parts):
+                continue
+            try:
+                root_fd = os.open(
+                    ctx.cwd, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW,
+                )
+            except OSError:
+                continue
+            fd: int | None = root_fd
+            try:
+                for part in parts[:-1]:
+                    try:
+                        child = os.open(
+                            part, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW,
+                            dir_fd=fd,
+                        )
+                    except OSError:
+                        break
+                    finally:
+                        if fd is not None:
+                            os.close(fd)
+                            fd = None
+                    fd = child
+                else:
+                    try:
+                        st = os.stat(parts[-1], dir_fd=fd, follow_symlinks=False)
+                        if (
+                            stat.S_ISREG(st.st_mode)
+                            and st.st_uid == os.geteuid()
+                            and stat.S_IMODE(st.st_mode) & 0o400 == 0
+                        ):
+                            os.chmod(
+                                parts[-1],
+                                stat.S_IMODE(st.st_mode) | 0o400,
+                                dir_fd=fd,
+                            )
+                    except OSError:
+                        pass
+            finally:
+                if fd is not None:
+                    os.close(fd)
+
     def _check_unresolved(self, rec: _Record, ctx: _Ctx) -> None:
         bad = [p for p in self._unmerged(ctx) if self._has_markers(rec.path, p)]
         if bad:
@@ -1381,6 +1451,23 @@ class GitWorkspace:
                 common += 1
             return common, path
 
+        blob_by_path = dict(attr_blobs)
+        uses_filter_cache: dict[str, bool] = {}
+        defining: list[str] = []
+        for path in attributes:
+            prefix = path[:-len(".gitattributes")]
+            if prefix and not filter_path.startswith(prefix):
+                continue
+            blob = blob_by_path.get(path)
+            if blob is None:
+                continue
+            if blob not in uses_filter_cache:
+                blob_res = self._run(ctx, ["cat-file", "blob", blob])
+                uses_filter_cache[blob] = self._attributes_use_filter(blob_res.stdout)
+            if uses_filter_cache[blob]:
+                defining.append(path)
+        if defining:
+            return max(defining, key=closeness)
         return max(attributes, key=closeness)
 
     def _check_filter_attributes(self, ctx: _Ctx, commit: str) -> None:
@@ -1588,13 +1675,16 @@ class GitWorkspace:
         if remaining is not None:
             raise WorkspaceError("Could not clear the partial worktree registration.")
 
-    def _reset_worktree_to_head(self, rec: _Record, ctx: _Ctx, head_tree: str) -> None:
+    def _reset_worktree_to_head(
+        self, rec: _Record, ctx: _Ctx, head_tree: str, *, clean: bool = True,
+    ) -> None:
         self._run(ctx, ["read-tree", "--reset", "HEAD"])
         self._run(
             ctx, ["checkout-index", "--all", "--force"],
             extra_global=(f"--attr-source={head_tree}",),
         )
-        self._run(ctx, ["clean", "-fdq"])
+        if clean:
+            self._run(ctx, ["clean", "-fdq"])
 
     def _next_discard_ref(self, common_ctx: _Ctx, branch: str) -> str:
         prefix = f"refs/factory-graph/discarded/{branch}/"
@@ -1845,20 +1935,20 @@ class GitWorkspace:
     def _add_all(
         self, ctx: _Ctx, *, env_extra: dict[str, str] | None = None,
         ignore_errors: bool = False,
-    ) -> None:
+    ) -> list[str]:
         args = ["add", "-A"]
         if ignore_errors:
             args.append("--ignore-errors")
         res = self._run(ctx, args, env_extra=env_extra, check=False)
         if res.exit_code == 0:
-            return
+            return []
         message = _short_error(res)
         if ignore_errors and res.exit_code == 1:
             print(
                 f"[workspace] left out worktree paths git refused: {message}",
                 file=sys.stderr, flush=True,
             )
-            return
+            return _add_error_paths(res) or [message]
         if _add_error_names_path(res):
             raise WorktreeRepairable(
                 f"Git add failed: {message}. Remove or rename the path it names, "
@@ -1868,6 +1958,7 @@ class GitWorkspace:
 
     def _worktree_tree(
         self, rec: _Record, ctx: _Ctx, *, ignore_add_errors: bool = False,
+        skipped: list[str] | None = None,
     ) -> str:
         temp = self._tmp_dir / f"index-{uuid.uuid4().hex}"
         lock = temp.with_name(temp.name + ".lock")
@@ -1879,7 +1970,9 @@ class GitWorkspace:
                 os.utime(temp, ns=(real_stat.st_atime_ns, real_stat.st_mtime_ns))
             env = {"GIT_INDEX_FILE": str(temp)}
             self._detach_plain_gitlinks(rec, ctx, env)
-            self._add_all(ctx, env_extra=env, ignore_errors=ignore_add_errors)
+            left_out = self._add_all(ctx, env_extra=env, ignore_errors=ignore_add_errors)
+            if skipped is not None:
+                skipped.extend(left_out)
             return self._one(ctx, ["write-tree"], env_extra=env)
         finally:
             for path in (temp, lock):
@@ -2134,29 +2227,34 @@ class GitWorkspace:
         return new_head
 
     @_scoped
-    def abort_merge(self, ws: WorkspaceInfo) -> None:
+    def abort_merge(self, ws: WorkspaceInfo) -> tuple[str, ...] | None:
         rec = self._assert_safe(ws)
         ctx = _Ctx(cwd=rec.path, git_dir=rec.git_dir, work_tree=rec.path)
         if not self._pending_merge(rec):
-            return
+            return None
         common_ctx = _Ctx(cwd=rec.repo, git_dir=rec.common_dir)
         head = self._rev(ctx, "HEAD")
-        tree = self._worktree_tree(rec, ctx, ignore_add_errors=True)
+        self._make_conflicted_files_readable(ctx)
+        skipped: list[str] = []
+        tree = self._worktree_tree(
+            rec, ctx, ignore_add_errors=True, skipped=skipped,
+        )
         if head is not None:
             self._save_discarded(ctx, common_ctx, ws, tree, head)
         res = self._run(ctx, ["merge", "--abort"], check=False)
         if res.exit_code != 0 or self._pending_merge(rec):
             head_tree = self._rev_tree(ctx, "HEAD")
-            self._reset_worktree_to_head(rec, ctx, head_tree)
+            self._reset_worktree_to_head(rec, ctx, head_tree, clean=not skipped)
             for name in ("MERGE_HEAD", "MERGE_MSG", "MERGE_MODE", "AUTO_MERGE"):
                 try:
                     (rec.git_dir / name).unlink()
                 except FileNotFoundError:
                     pass
-        if not self._pending_merge(rec):
+        if not self._pending_merge(rec) and not skipped:
             self._run(ctx, ["clean", "-fdq"])
         if self._pending_merge(rec):
             raise WorkspaceError("Could not abort the merge in the ticket worktree.")
+        return tuple(skipped) if skipped else None
 
     @_scoped
     def merge_integration(self, ws: WorkspaceInfo) -> MergeResult:
