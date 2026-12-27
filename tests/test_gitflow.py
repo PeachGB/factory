@@ -2894,3 +2894,39 @@ def test_abort_merge_keeps_unreadable_new_file(h: Harness) -> None:
     finally:
         report.chmod(0o644)
     assert report.read_text() == "model work\n"
+
+
+def test_abort_merge_keeps_model_edit_on_top_of_diverged_dev_file(
+    h: Harness,
+) -> None:
+    repo = h.init_repo(files={"d/a.txt": "A\n", "changed.txt": "old\n"})
+    h.git(repo, "branch", "dev")
+    gw = GitWorkspace(h.tmp_path / "state", "dev")
+    info = gw.prepare("t-abort-dev-edit", "title", repo)
+    (info.path / "d/a.txt").write_text("mine\n")
+    gw.commit(info, "m", gw.snapshot(info))
+    theirs = h.new_commit(repo, "dev", {
+        "d/a.txt": "theirs\n",
+        "changed.txt": "dev version\n",
+        "added.txt": "from dev\n",
+    })
+    h.move_ref(repo, "refs/heads/dev", theirs, h.rev(repo, "dev"))
+    assert gw.merge_integration(info).status == "conflict"
+    added = info.path / "added.txt"
+    assert added.read_text() == "from dev\n"
+    added.write_text("MODEL WORK\n")
+    added.chmod(0)
+    changed = info.path / "changed.txt"
+    changed.write_text("MODEL CHANGED WORK\n")
+    changed.chmod(0)
+    try:
+        left_out = gw.abort_merge(info)
+    finally:
+        added.chmod(0o644)
+        changed.chmod(0o644)
+    assert left_out is not None
+    assert {"added.txt", "changed.txt"} <= set(left_out)
+    assert added.read_text() == "MODEL WORK\n"
+    ref = "refs/factory-graph/discarded/factory/t-abort-dev-edit/1"
+    assert h.git(repo, "show", f"{ref}:added.txt").stdout.decode() == "MODEL WORK\n"
+    assert h.git(repo, "show", f"{ref}:changed.txt").stdout.decode() == "MODEL CHANGED WORK\n"

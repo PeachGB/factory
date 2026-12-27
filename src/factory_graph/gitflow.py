@@ -1237,9 +1237,11 @@ class GitWorkspace:
             if fd is not None:
                 os.close(fd)
 
-    def _make_conflicted_files_readable(self, ctx: _Ctx) -> None:
-        """Restore owner read access on unmerged files so abort can save a resolution."""
-        for rel in self._unmerged(ctx):
+    def _make_conflicted_files_readable(
+        self, ctx: _Ctx, paths: list[str] | None = None,
+    ) -> None:
+        """Restore owner read access on unmerged or skipped files so abort can save them."""
+        for rel in (self._unmerged(ctx) if paths is None else paths):
             parts = rel.split("/")
             if not parts or any(part in ("", ".", "..") for part in parts):
                 continue
@@ -2239,6 +2241,11 @@ class GitWorkspace:
         tree = self._worktree_tree(
             rec, ctx, ignore_add_errors=True, skipped=skipped,
         )
+        if skipped:
+            self._make_conflicted_files_readable(ctx, skipped)
+            tree = self._worktree_tree(
+                rec, ctx, ignore_add_errors=True,
+            )
         if head is not None:
             self._save_discarded(ctx, common_ctx, ws, tree, head)
         res = self._run(ctx, ["merge", "--abort"], check=False)

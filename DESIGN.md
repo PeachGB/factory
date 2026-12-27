@@ -249,9 +249,10 @@ hostile.
   No pending merge but a snapshot other than HEAD means an interrupted merge (or hand edits): the snapshot is
   saved as a commit under `refs/factory-graph/discarded/`, then the worktree is reset to HEAD.
 - `abort_merge`: the worker calls it when a retry starts a new generation; it saves the state in the same
-  place first. HEAD keeps the reviewed commit. Unreadable conflicted files get owner read access back so
-  their resolution can be saved; paths git still refuses are left in the worktree (no clean), returned to
-  the worker and recorded as an `abort_left_out` event.
+  place first. HEAD keeps the reviewed commit. Unreadable conflicted files get owner read access back;
+  paths git skipped on the first add get owner read access and the tree is built again so their saved
+  edits enter the discard ref. Clean is still skipped when anything was left out, the paths are returned
+  to the worker and recorded as an `abort_left_out` event.
 - `integrate`: requires a clean worktree and no pending merge. In this order: HEAD already in the
   integration branch (the user ran the command, or a crash hid our own update): `integrated`. The
   integration branch not an ancestor of HEAD: `moved`. Checked out in any worktree: `blocked` with the

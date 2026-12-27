@@ -414,10 +414,10 @@ class FakeWorkspace:
         ticket.unresolved = False
         return sha
 
-    def abort_merge(self, ws: WorkspaceInfo) -> None:
+    def abort_merge(self, ws: WorkspaceInfo) -> tuple[str, ...] | None:
         ticket = self._ticket(ws)
         if not ticket.pending_merge:
-            return
+            return None
         self._secure_ticket(ticket)
         self._discard_uncommitted(ticket)
         ticket.pending_merge = False
@@ -425,6 +425,7 @@ class FakeWorkspace:
         ticket.tree = ticket.head_tree
         ticket.known_trees.add(ticket.tree)
         ticket.changes = set(ticket.head_changes)
+        return None
 
     def _apply_merge_script(self, ticket: _Ticket, item: Any) -> MergeResult:
         if isinstance(item, MergeResult):

@@ -279,8 +279,9 @@ class Workspace(Protocol):
         """Like secure, from the stored workspace record without prepare; for a crashed ticket or a
         failed prepare. Returns () when this state directory has no prepared worktree for the ticket."""
         ...
-    def abort_merge(self, ws: WorkspaceInfo) -> None:
-        """Drop a pending merge and return to the ticket branch's last commit. No pending merge: do nothing."""
+    def abort_merge(self, ws: WorkspaceInfo) -> tuple[str, ...] | None:
+        """Drop a pending merge and return to the ticket branch's last commit. No pending merge: do nothing.
+        Returns paths left in the worktree that git refused or could not read, else None."""
         ...
     def merge_integration(self, ws: WorkspaceInfo) -> MergeResult:
         """Merge the integration branch into the ticket branch. On conflict, leave the markers to resolve."""
