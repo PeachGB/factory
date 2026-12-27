@@ -40,24 +40,43 @@ effort = "high"
 access = "read"
 
 [roles.build]
-models = ["opencode-go/deepseek-v4.1-flash"]
+models = ["opencode-go/deepseek-v4.1-flash", "claude-code/sonnet"]
+escalation = ["claude-code/opus"]
 access = "write"
 
 [roles.release]
-models = ["opencode-go/deepseek-v4.1-flash"]
+models = ["opencode-go/deepseek-v4.1-flash", "claude-code/sonnet"]
 access = "read"
 
 [roles.qa]
-models = ["opencode-go/glm-5.3"]
+models = ["opencode-go/glm-5.3", "claude-code/sonnet"]
 access = "verify"
 
 [roles.product]
-models = ["opencode-go/glm-5.3"]
+models = ["opencode-go/glm-5.3", "claude-code/sonnet"]
 access = "read"
 
 [roles.design]
-models = ["opencode-go/qwen3.7-plus", "opencode-go/glm-5.3"]
+models = ["opencode-go/qwen3.7-plus", "claude-code/sonnet"]
 access = "read"
+
+[roles.chat]
+models = ["opencode-go/glm-5.3", "claude-code/sonnet"]
+access = "read"
+
+[roles.intake]
+models = ["opencode-go/glm-5.3", "claude-code/sonnet"]
+access = "read"
+
+[service]
+max_parallel = 2
+event_days = 30
+notify = true
+
+[default_pipelines]
+work = "default"
+research = "research"
+merge = "devops"
 
 [sandbox]
 mode = "required"
