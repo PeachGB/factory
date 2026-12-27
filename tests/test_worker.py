@@ -17,7 +17,7 @@ from typing import Any
 
 import pytest
 
-from factory_graph import graph
+from factory_graph import graph, runlog
 from factory_graph.app import App, AppError
 from factory_graph.config import load
 from factory_graph.contracts import (
@@ -200,6 +200,137 @@ def test_no_false_done_when_is_integrated_is_false(tmp_path: Path) -> None:
     assert after.state == "failed"
     assert after.state != "done"
     assert after.error is not None
+
+
+def test_sigterm_inside_the_recorder_transaction_leaves_the_ticket_claimable(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr("factory_graph.queue._LOCK_TIMEOUT_MS", 1000)
+    monkeypatch.setattr("factory_graph.db._LOCK_TIMEOUT_MS", 1000)
+    config = _config(tmp_path)
+    state = tmp_path / "state"
+    workspace = FakeWorkspace()
+    worker, queue, _fake = _worker(
+        config,
+        state,
+        {("lead", 0): _plan_result, ("build", 0): _touch_build(workspace)},
+        workspace,
+    )
+    ticket = queue.add("sigterm", repo=str(tmp_path / "repo"))
+    real = runlog.Recorder._insert_run_event
+    hits: list[str] = []
+
+    def hit(self: Any, kind: str, *args: Any) -> None:
+        real(self, kind, *args)
+        if not hits and kind == "run_started":
+            hits.append(kind)
+            os.kill(os.getpid(), signal.SIGTERM)
+
+    monkeypatch.setattr(runlog.Recorder, "_insert_run_event", hit)
+    assert worker.run("once") == 1
+    assert hits == ["run_started"]
+    after = queue.get(ticket.id)
+    assert after is not None
+    assert after.state == "queued"
+    assert after.error is None
+    with queue.claim(ticket.id) as claim:
+        assert claim.ticket.id == ticket.id
+        claim.cancelled()
+
+
+def test_change_saved_between_spin_off_and_done_becomes_a_ticket(tmp_path: Path) -> None:
+    config = _config(tmp_path)
+    state = tmp_path / "state"
+    workspace = FakeWorkspace()
+    worker, queue, _fake = _worker(
+        config, state, {("build", 0): _touch_build(workspace)}, workspace,
+    )
+    ticket = queue.add("late wish", repo=str(tmp_path / "repo"))
+    original = worker.app.redact_obj
+    saved: list[str] = []
+
+    def redact_and_save(value: Any) -> Any:
+        if not saved:
+            saved.append("late wish")
+            queue.add_change(ticket.id, "late wish")
+        return original(value)
+
+    worker.app.redact_obj = redact_and_save  # type: ignore[method-assign]
+    assert worker.run("once") == 0
+    after = queue.get(ticket.id)
+    assert after is not None
+    assert after.state == "done"
+    assert queue.pending_changes(ticket.id) == []
+    changes = queue.changes(ticket.id)
+    assert len(changes) == 1
+    assert changes[0].state == "moved" and changes[0].effect == "new_ticket"
+    child = queue.get(changes[0].new_ticket_id)
+    assert child is not None and child.state == "queued"
+    assert child.title == "late wish"
+
+
+def test_worker_refuses_research_done_without_a_report(tmp_path: Path) -> None:
+    config = _config(tmp_path)
+    state = tmp_path / "state"
+    workspace = FakeWorkspace()
+    queue = _queue(config, state)
+    worker = Worker(
+        config, state, harness=FakeHarness(), workspace=workspace, queue=queue,
+    )
+    worker._active_ws = None
+    ticket = queue.add("no report", repo=str(tmp_path), kind="research", template="research")
+    with queue.claim(ticket.id) as claim:
+        worker._record_finished(
+            claim, None, {"reported_tree": "abc", "result": {"status": "reported"}},
+        )
+    after = queue.get(ticket.id)
+    assert after is not None
+    assert after.state == "failed"
+    assert after.error is not None
+    assert "research without a report" in after.error
+
+
+def test_worker_refuses_research_whose_worktree_changed_after_the_report(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from test_engine import compiled
+
+    class ReportHarness:
+        def capabilities(self) -> Capabilities:
+            return Capabilities(
+                enforces_access=True, sandboxed=True, resume=True, usage=True,
+                max_access=Access.WRITE,
+            )
+
+        def run(self, request: RoleRequest) -> RoleResult:
+            return _report_result(request)
+
+    config = _config(tmp_path)
+    state = tmp_path / "state"
+    workspace = FakeWorkspace()
+    queue = _queue(config, state)
+    ticket = queue.add(
+        "changed research", repo=str(tmp_path), kind="research", template="research",
+    )
+    harness = ReportHarness()
+    worker = Worker(config, state, harness=harness, workspace=workspace, queue=queue)
+    worker.pipeline = compiled("research")
+    worker.app.role_harnesses["investigate"] = harness
+    worker.app.primary_models["investigate"] = worker.app.primary_models["architect"]
+    worker.app._prompts["investigate"] = "p"
+    config.roles["investigate"] = config.roles["architect"]
+
+    def touch_after_finish(node: str) -> None:
+        if node == "finish":
+            workspace.touch()
+
+    monkeypatch.setattr(graph, "_after_side_effects", touch_after_finish)
+    assert worker.run("once") == 0
+    after = queue.get(ticket.id)
+    assert after is not None
+    assert after.state == "failed"
+    assert after.error is not None
+    assert "research without a report or with a changed worktree" in after.error
 
 
 def test_question_needs_you_then_answer_resumes_with_guidance(tmp_path: Path) -> None:

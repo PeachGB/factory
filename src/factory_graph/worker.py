@@ -594,6 +594,7 @@ class Worker:
             claim.done(self.app.redact_obj(result))
         except StateError:
             return
+        self._spin_off(claim.ticket.id)
         try:
             self.app.workspace.cleanup(ws, sha)
         except Exception as exc:
@@ -603,11 +604,19 @@ class Worker:
 
     def _record_report(self, claim: Claim, ws: Any, values: Mapping[str, Any]) -> None:
         """Research leaves an answer and no commit."""
+        reports = (values.get("result") or {}).get("reports")
+        if not reports or self.app.workspace.diff(ws, max_chars=1000).files:
+            warning = self._secure_active(claim.ticket.id)
+            claim.failed(self._with_warning(
+                "research without a report or with a changed worktree", warning,
+            ))
+            return
         self._spin_off(claim.ticket.id)
         try:
             claim.done(self.app.redact_obj(values.get("result") or {"status": "reported"}))
         except StateError:
             return
+        self._spin_off(claim.ticket.id)
         try:
             self.app.workspace.drop_unchanged(ws)
         except Exception as exc:

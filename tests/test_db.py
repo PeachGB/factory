@@ -265,6 +265,39 @@ def test_newer_schema_is_refused_with_clear_error(tmp_path: Path) -> None:
     assert isinstance(excinfo.value, db.SchemaVersionError)
 
 
+def test_v0_without_retry_requested_migrates_on_first_open(tmp_path: Path) -> None:
+    from factory_graph.queue import TicketQueue
+
+    state = tmp_path / "state"
+    state.mkdir()
+    path = state / "queue.db"
+    legacy = db._SCHEMA_V0.replace(
+        "    not_before TEXT,\n    retry_requested INTEGER NOT NULL DEFAULT 0\n",
+        "    not_before TEXT\n",
+    )
+    assert legacy != db._SCHEMA_V0
+    with sqlite3.connect(path) as conn:
+        conn.executescript(legacy)
+        conn.execute(
+            "INSERT INTO tickets(id, title, created_at, updated_at) "
+            "VALUES (?, ?, ?, ?)",
+            (
+                "t-old", "old",
+                "2026-01-01T00:00:00.000000+00:00",
+                "2026-01-01T00:00:00.000000+00:00",
+            ),
+        )
+    queue = TicketQueue(state)
+    added = queue.add("new")
+    old = queue.get("t-old")
+    assert old is not None and old.retry_requested is False
+    assert queue.get(added.id).retry_requested is False
+    with sqlite3.connect(path) as conn:
+        columns = [row[1] for row in conn.execute("PRAGMA table_info(tickets)")]
+        assert "retry_requested" in columns
+        assert conn.execute("PRAGMA user_version").fetchone()[0] == 1
+
+
 def test_old_named_column_inserts_still_work(tmp_path: Path) -> None:
     path = tmp_path / "state" / "queue.db"
     db.open(path).close()

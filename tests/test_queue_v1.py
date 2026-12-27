@@ -349,6 +349,9 @@ def test_list_filters_limit_before_and_counts(tmp_path: Path) -> None:
     ]
     assert queue.list(project_id="p1", limit=2) == p1[:2]
     assert queue.list(project_id="p1", before=p1[2].id) == p1[:2]
+    assert queue.list(project_id="p1", limit=2, before=p1[4].id) == p1[2:4]
+    assert queue.list(project_id="p1", limit=2, before=p1[2].id) == p1[:2]
+    assert queue.list(project_id="p1", limit=1, before=p1[3].id) == p1[2:3]
     assert queue.list(project_id="p1", before=p1[0].id) == []
     assert queue.list(before="t-missing") == []
     assert queue.list(limit=0) == []
@@ -630,6 +633,45 @@ def test_events_fill_project_id_and_read_events_filters(tmp_path: Path) -> None:
         conn.execute("DELETE FROM events")
     assert queue.last_seq() == project_seq
     assert queue.read_events(0, 100) == []
+
+
+def test_list_before_returns_the_adjacent_previous_page(tmp_path: Path) -> None:
+    queue = TicketQueue(tmp_path / "state")
+    for index in range(5):
+        queue.add(str(index))
+    order = queue.list()
+    assert len(order) == 5
+    previous = queue.list(limit=2, before=order[4].id)
+    assert [ticket.id for ticket in previous] == [ticket.id for ticket in order[2:4]]
+    earlier = queue.list(limit=2, before=previous[0].id)
+    assert [ticket.id for ticket in earlier] == [ticket.id for ticket in order[:2]]
+    assert queue.list(limit=2, before=earlier[0].id) == []
+
+
+def test_crash_limit_marks_the_failed_ticket_runs_interrupted(tmp_path: Path) -> None:
+    import sqlite3
+
+    from factory_graph import runlog
+
+    queue = TicketQueue(tmp_path / "state", crash_claims=1)
+    ticket = queue.add("crashed")
+    claim = queue.claim()
+    assert claim is not None
+    os.close(claim._lock_fd)
+    recorder = runlog.Recorder(queue.db_path)
+    recorder.run_started(
+        key="t-crashed-run", ticket_id=ticket.id, generation=0, node="plan",
+        agent=None, role=None, round=0, tree=None,
+    )
+    recorder.close()
+    assert queue.claim() is None
+    assert queue.get(ticket.id).state == "failed"
+    with sqlite3.connect(queue.db_path) as conn:
+        rows = conn.execute(
+            "SELECT state, ended_at FROM runs WHERE ticket_id = ?", (ticket.id,),
+        ).fetchall()
+    assert [row[0] for row in rows] == ["interrupted"]
+    assert rows[0][1] is not None
 
 
 def test_merge_row_helpers(tmp_path: Path) -> None:

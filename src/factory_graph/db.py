@@ -333,6 +333,7 @@ def open(path: str | Path) -> sqlite3.Connection:
                 ).fetchone()[0] == 0
                 if not fresh:
                     _backup_v0(conn, state_dir)
+                    _ensure_retry_column(conn)
                 scripts = [_MIGRATION_V1]
                 if fresh:
                     scripts.insert(0, _SCHEMA_V0)

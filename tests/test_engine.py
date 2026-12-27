@@ -383,6 +383,52 @@ def test_guard_reads_facts_not_the_document(tmp_path: Path) -> None:
     run.close()
 
 
+def test_guard_requires_a_planned_optional_group_member(tmp_path: Path) -> None:
+    doc = json.loads(resources.files("factory_graph").joinpath("builtin", "pipelines", "default.json").read_text())
+    for node in doc["nodes"]:
+        if node["id"] == "qa":
+            node["optional"] = True
+    run = Run(tmp_path, doc)
+    builds(run)
+    run.env.harness.script[("lead", 0)] = lambda request: rr(request, plan_output(["qa"]))
+    run.start()
+    flow = graph_mod.Flow(run.pipeline)
+    state = dict(run.values())
+    assert "qa" in state["verdicts"]
+    assert "qa" in flow.must_accept
+    state["verdicts"] = {k: v for k, v in state["verdicts"].items() if k != "qa"}
+    with pytest.raises(RuntimeError, match="qa"):
+        graph_mod._guard_commit(flow, state)
+    run.close()
+
+
+def test_guard_requires_a_drawn_approval_even_in_automatic_mode(tmp_path: Path) -> None:
+    doc = json.loads(resources.files("factory_graph").joinpath("builtin", "pipelines", "default.json").read_text())
+    doc["nodes"].append({"id": "ok", "type": "approval"})
+    for edge in doc["edges"]:
+        if edge["from"] == "verify" and edge["on"] == "accept":
+            edge["to"] = "ok"
+    doc["edges"] += [
+        {"from": "ok", "on": "approved", "to": "integrate"},
+        {"from": "ok", "on": "rejected", "to": "build"},
+    ]
+    run = Run(tmp_path, doc)
+    builds(run)
+    run.start()
+    flow = graph_mod.Flow(run.pipeline)
+    state = dict(run.values())
+    assert flow.must_approve is True
+    assert state["approval"] is None
+    with pytest.raises(RuntimeError, match="approval"):
+        graph_mod._guard_commit(flow, state)
+    with pytest.raises(RuntimeError, match="approval"):
+        graph_mod._commit_node(run.env.deps, state, flow)
+    assert run.env.ws._integration_tip is None
+    run.answer(decision="approve", text="")
+    assert run.result()[0] == "integrated"
+    run.close()
+
+
 # --- changes ----------------------------------------------------------------
 
 def test_a_change_before_the_first_build_plans_again_with_new_sessions(tmp_path: Path) -> None:
@@ -462,6 +508,31 @@ def test_a_crash_before_the_change_is_saved_applies_it_once(tmp_path: Path, monk
     run.close()
 
 
+def test_a_second_change_during_the_entry_node_gets_a_new_session(tmp_path: Path) -> None:
+    run = Run(tmp_path, "research", checks=(), state={"kind": "research"})
+
+    def first(request: Any) -> Any:
+        run.changes_port.add("A")
+        raise KeyboardInterrupt
+
+    def stop(request: Any) -> Any:
+        run.changes_port.add("B")
+        raise KeyboardInterrupt
+
+    run.env.harness.script[("investigate", 0)] = first
+    run.env.harness.script[("investigate", 1)] = stop
+    for step in (run.start, run.invoke_none):
+        with pytest.raises(KeyboardInterrupt):
+            step()
+        run.reopen()
+    run.invoke_none()
+    investigate = requests_for(run.env, "investigate")
+    assert len(investigate) == 3
+    assert investigate[1].session_id != investigate[2].session_id
+    assert "- B" in investigate[2].task
+    run.close()
+
+
 # --- other nodes and kinds ----------------------------------------------------
 
 def drawn_doc() -> dict[str, Any]:
@@ -492,6 +563,51 @@ def drawn_doc() -> dict[str, Any]:
             {"from": "integrate", "on": "conflict", "to": "build"},
         ],
     }
+
+
+def second_writer_doc() -> dict[str, Any]:
+    """plan -> build -> checks; fail -> fix -> docs (report) -> checks; pass -> review."""
+    edges = [
+        ("plan", "ok", "build"),
+        ("build", "ok", "checks"),
+        ("checks", "pass", "review"),
+        ("checks", "fail", "fix"),
+        ("fix", "ok", "docs"),
+        ("docs", "ok", "checks"),
+        ("review", "accept", "integrate"),
+        ("review", "reject", "fix"),
+        ("integrate", "conflict", "fix"),
+    ]
+    return {
+        "schema": 1, "id": "second-writer", "name": "Second writer", "kind": "work",
+        "fixer": "fix",
+        "limits": {"build_rounds": 3, "conflict_rounds": 2}, "layout": {},
+        "nodes": [
+            {"id": "plan", "type": "agent", "agent": "lead", "optional": False},
+            {"id": "build", "type": "agent", "agent": "build", "optional": False},
+            {"id": "checks", "type": "checks"},
+            {"id": "fix", "type": "agent", "agent": "build", "optional": False},
+            {"id": "docs", "type": "agent", "agent": "architect", "optional": False},
+            {"id": "review", "type": "agent", "agent": "review", "optional": False},
+            {"id": "integrate", "type": "integrate"},
+        ],
+        "edges": [
+            {"from": source, "on": outcome, "to": target}
+            for source, outcome, target in edges
+        ],
+    }
+
+
+def test_report_after_a_second_writer_runs_without_a_false_question(tmp_path: Path) -> None:
+    run = Run(tmp_path, second_writer_doc())
+    builds(run)
+    builds(run, key="fix")
+    run.env.harness.script[("review", 0)] = reject
+    run.start()
+    assert run.pending() is None
+    assert run.result()[0] == "integrated"
+    assert len(requests_for(run.env, "docs")) == 1
+    run.close()
 
 
 @pytest.mark.parametrize(("path", "qa_runs"), [("docs/a.md", 0), ("src/a.py", 1)])

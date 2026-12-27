@@ -284,6 +284,34 @@ def _v2(doc: PipelineDoc, agents: Mapping[str, AgentDoc]) -> list[Issue]:
                 )
             )
 
+    if doc.kind != "work":
+        issues += [
+            _issue(
+                "nodes",
+                "V2",
+                "El nodo del lead es solo para pipelines de trabajo.",
+                node_id=node.id,
+            )
+            for node in doc.nodes
+            if _base_role(node, agents) == "lead"
+        ]
+    if doc.kind == "research" and entry is not None:
+        reporters = {
+            node.id
+            for node in doc.nodes
+            if isinstance(node, AgentNode) and not node.optional
+        }
+        if _terminal_id(doc) in reachable(
+            _adjacency(doc), entry.id, without=reporters
+        ):
+            issues.append(
+                _issue(
+                    "nodes",
+                    "V2",
+                    "La investigación no puede terminar sin pasar por un agente obligatorio.",
+                )
+            )
+
     merges = [node for node in doc.nodes if isinstance(node, MergeNode)]
     integrates = [node for node in doc.nodes if isinstance(node, IntegrateNode)]
     reports = [node for node in doc.nodes if isinstance(node, ReportNode)]
@@ -1051,6 +1079,7 @@ class Compiled:
     writers: set[str]
     groups: dict[str, list[str]]
     must_accept: set[str]
+    must_approve: bool
     roles: dict[str, str]              # base role of each agent node
     limits: PipelineLimits
 
@@ -1097,7 +1126,6 @@ def compile(
             if (
                 isinstance(member, AgentNode)
                 and member.group == group_node.id
-                and not member.optional
             ):
                 agent = agents.get(member.agent)
                 if agent is not None and _role_output(agent) == "verdict":
@@ -1112,6 +1140,11 @@ def compile(
         writers=writers,
         groups=groups,
         must_accept=must_accept,
+        must_approve=any(
+            isinstance(n, ApprovalNode)
+            and terminal not in reachable(adjacency, entry.id, without={n.id})
+            for n in parsed.nodes
+        ),
         roles={n.id: agents[n.agent].role for n in parsed.nodes if isinstance(n, AgentNode)},
         limits=parsed.limits,
     )

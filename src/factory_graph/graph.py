@@ -124,6 +124,7 @@ class Flow:
         self.writers = compiled.writers
         self.groups = compiled.groups
         self.must_accept = compiled.must_accept
+        self.must_approve = compiled.must_approve
         self.roles = compiled.roles
         self.kind = compiled.doc.kind
         self.checks = next((n.id for n in compiled.doc.nodes if n.type == "checks"), None)
@@ -133,6 +134,8 @@ class Flow:
             for (source, _on), target in self.edges.items():
                 links.setdefault(source, []).append(target)
             before = reachable({n: links.get(n, []) for n in self.nodes}, self.entry, {self.checks})
+            for writer in self.writers:
+                before |= reachable({n: links.get(n, []) for n in self.nodes}, writer, {self.checks})
         reports = [
             n.id for n in compiled.doc.nodes
             if n.type == "agent" and n.id not in self.writers and self.roles[n.id] != "lead"
@@ -1601,6 +1604,8 @@ def _guard_commit(flow: Flow, state: Mapping[str, Any]) -> str:
     for key, entry in verdicts.items():
         if entry.get("tree") == approved and not _is_accept(entry.get("verdict") or {}):
             raise RuntimeError(f"commit with non-accept {key} verdict")
+    if flow.must_approve and not _approved(state, approved):
+        raise RuntimeError("commit without the approval the document asks for")
     builders = set(state.get("builders") or [])
     if not any(
         flow.role(key) == "review" and flow.agent(key) not in builders and _accepted(state, key, approved)
@@ -1924,7 +1929,7 @@ def _with_changes(flow: Flow, state: Mapping[str, Any], pending: Sequence[Any], 
         "commit_error": None,
         "changes": known + [{"id": int(c.id), "text": str(c.text), "effect": effect} for c in pending],
         # A role that was interrupted must not go on in a session that never saw the change.
-        "attempts": _bumped_attempts(state, *flow.agent_keys),
+        "attempts": _bumped_attempts(state, *(flow.agent_keys * len(pending))),
     }
 
 

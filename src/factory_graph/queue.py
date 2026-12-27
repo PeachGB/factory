@@ -50,6 +50,15 @@ _ORDER_BY = """
              END,
              created_at ASC, rowid ASC
 """
+_ORDER_BY_DESC = """
+    ORDER BY CASE priority
+                 WHEN 'high' THEN 0
+                 WHEN 'normal' THEN 1
+                 WHEN 'low' THEN 2
+                 ELSE 3
+             END DESC,
+             created_at DESC, rowid DESC
+"""
 _RANK_SQL = (
     "CASE priority WHEN 'high' THEN 0 WHEN 'normal' THEN 1 "
     "WHEN 'low' THEN 2 ELSE 3 END"
@@ -470,6 +479,11 @@ class TicketQueue:
                                 self._append_event(
                                     conn, row["id"], "needs_secure",
                                     {"error": "worker crash limit exceeded"},
+                                )
+                                conn.execute(
+                                    "UPDATE runs SET state = 'interrupted', ended_at = ? "
+                                    "WHERE ticket_id = ? AND state = 'running'",
+                                    (_now(), row["id"]),
                                 )
                             except BaseException:
                                 os.close(lock_fd)
@@ -949,11 +963,14 @@ class TicketQueue:
                 where.append(f"state IN ({placeholders})")
                 params.extend(states)
             clause = f"WHERE {' AND '.join(where)}" if where else ""
-            sql = f"SELECT * FROM tickets {clause} {_ORDER_BY}"
+            order = _ORDER_BY_DESC if before is not None else _ORDER_BY
+            sql = f"SELECT * FROM tickets {clause} {order}"
             if limit is not None:
                 sql += " LIMIT ?"
                 params.append(limit)
             rows = conn.execute(sql, params).fetchall()
+            if before is not None:
+                rows.reverse()
             return [self._row_to_ticket(row) for row in rows]
 
     def counts(self, project_id: str | None = None) -> Any:
