@@ -829,7 +829,10 @@ def test_harness_native_filters_claude_code_models(tmp_path: Path) -> None:
 
 
 def test_harness_with_no_models_left_is_a_clear_error(tmp_path: Path) -> None:
-    config = _config(tmp_path)
+    config = _config(
+        tmp_path,
+        '[roles.build]\nmodels = ["opencode-go/deepseek-v4.1-flash"]\n',
+    )
     with pytest.raises(AppError) as excinfo:
         App(
             config,

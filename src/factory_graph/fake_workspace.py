@@ -583,3 +583,22 @@ class FakeWorkspace:
         ticket.cleaned = True
         if self.root is not None and ticket.created_dir:
             shutil.rmtree(ticket.info.path, ignore_errors=True)
+
+    def drop_unchanged(self, ws: WorkspaceInfo) -> None:
+        ticket = self._ticket(ws)
+        if ticket.cleaned:
+            return
+        if ticket.head_sha != ticket.info.base_sha:
+            raise WorkspaceError("Refusing to drop: HEAD moved.")
+        if (
+            ticket.tree != ticket.base_tree
+            or ticket.head_tree != ticket.base_tree
+            or ticket.pending_merge
+            or ticket.unresolved
+            or ticket.changes
+            or ticket.head_changes
+        ):
+            raise WorkspaceError("Refusing to drop: the worktree changed.")
+        ticket.cleaned = True
+        if self.root is not None and ticket.created_dir:
+            shutil.rmtree(ticket.info.path, ignore_errors=True)

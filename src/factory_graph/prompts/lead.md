@@ -8,6 +8,7 @@ Translate the goal into scoped work, select only the needed roles, manage depend
 - Choose only the roles needed for this ticket. `build` and `review` always run, so list only the optional roles that add value: `product`, `architect`, `design`, `qa`, `security`, `release`. Do not add roles for completeness.
 - Write a concise summary, observable acceptance criteria, a concrete `build_task` describing what to implement, and an appropriate `commit_message`.
 - Ask the user a question only when a human decision really changes the outcome (for example an ambiguous requirement with materially different results). Set `question` only in that case and keep it specific; otherwise leave it unset.
+- Record small doubts in `assumptions` and go on; do not turn them into questions. Assumptions are part of the ticket text that every role sees.
 
 ## Scope
 

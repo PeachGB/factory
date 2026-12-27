@@ -10,9 +10,9 @@ from contextlib import AbstractContextManager
 from dataclasses import dataclass, field
 from enum import StrEnum
 from pathlib import Path
-from typing import Any, Callable, Literal, Mapping, Protocol, runtime_checkable
+from typing import Any, Callable, Literal, Mapping, Protocol, Sequence, runtime_checkable
 
-from pydantic import BaseModel, ConfigDict, Field
+from pydantic import BaseModel, ConfigDict, Field, model_serializer
 
 
 # --- harness ---------------------------------------------------------------
@@ -29,6 +29,8 @@ class Output(StrEnum):
     REPORT = "report"
     PLAN = "plan"
     VERDICT = "verdict"
+    REPLY = "reply"
+    PREFLIGHT = "preflight"
 
 
 class Status(StrEnum):
@@ -86,6 +88,14 @@ class RoleResult:
 
 
 @dataclass(frozen=True)
+class Progress:
+    """One advisory progress event from a harness."""
+    session_id: str
+    kind: Literal["tool", "text", "usage"]
+    data: Mapping[str, Any]
+
+
+@dataclass(frozen=True)
 class Capabilities:
     enforces_access: bool    # the harness itself blocks writes for READ/VERIFY
     sandboxed: bool          # commands run in an OS sandbox
@@ -129,6 +139,15 @@ class Plan(_Strict):
     commit_message: str = Field(min_length=1)
     question: str | None = None            # set only when a human decision is needed first
     follow_ups: list[FollowUp] = Field(default_factory=list, max_length=5)
+    assumptions: list[str] = Field(default_factory=list)
+
+    @model_serializer(mode="wrap")
+    def _drop_empty_assumptions(self, handler, info):
+        # Keep old plan payloads stable when the new optional field is empty.
+        data = handler(self)
+        if isinstance(data, dict) and not self.assumptions:
+            data.pop("assumptions", None)
+        return data
 
 
 class Finding(_Strict):
@@ -158,8 +177,40 @@ class Report(_Strict):
     follow_ups: list[FollowUp] = Field(default_factory=list, max_length=5)
 
 
+class PreflightQuestion(_Strict):
+    question: str
+    why: str
+    suggestion: str
+
+
+class Preflight(_Strict):
+    understood: list[str] = Field(max_length=8)
+    assumptions: list[str] = Field(max_length=8)
+    questions: list[PreflightQuestion] = Field(max_length=5)
+
+
+ProposalKind = Literal[
+    "ticket.create", "ticket.change", "ticket.start",
+    "ticket.cancel", "ticket.retry", "ticket.priority",
+]
+
+
+class ReplyProposal(_Strict):
+    kind: ProposalKind
+    params_json: str
+
+
+class Reply(_Strict):
+    text: str = Field(min_length=1)
+    proposals: list[ReplyProposal] = Field(default_factory=list, max_length=5)
+
+
 OUTPUT_MODELS: dict[Output, type[_Strict]] = {
-    Output.PLAN: Plan, Output.VERDICT: Verdict, Output.REPORT: Report,
+    Output.PLAN: Plan,
+    Output.VERDICT: Verdict,
+    Output.REPORT: Report,
+    Output.REPLY: Reply,
+    Output.PREFLIGHT: Preflight,
 }
 
 
@@ -184,6 +235,7 @@ class IntegrationResult:
     status: Literal["integrated", "moved", "blocked"]
     sha: str | None = None
     detail: str = ""
+    base: str | None = None                # integration tip before the update
 
 
 @dataclass(frozen=True)
@@ -242,6 +294,9 @@ class Workspace(Protocol):
     def cleanup(self, ws: WorkspaceInfo, sha: str) -> None:
         """Remove worktree and branch, only when sha is integrated and the branch holds nothing newer."""
         ...
+    def drop_unchanged(self, ws: WorkspaceInfo) -> None:
+        """Remove worktree and branch only when HEAD did not move and nothing changed; else WorkspaceError."""
+        ...
 
 
 # --- checks and follow-ups -----------------------------------------------------
@@ -264,7 +319,63 @@ class FollowUps(Protocol):
         ...
 
 
+class RecorderPort(Protocol):
+    """Run records and events. Errors are logged and swallowed by the implementation."""
+
+    def run_started(
+        self, *, key: str, ticket_id: str, generation: int, node: str,
+        agent: str | None, role: str | None, round: int, tree: str | None,
+    ) -> int: ...
+
+    def run_finished(
+        self, key: str, *, state: str, model: str | None = None,
+        handovers: Sequence[str] = (), output: Mapping[str, Any] | None = None,
+        error: str | None = None, usage: Any = None,
+    ) -> None: ...
+
+    def event(
+        self, kind: str, data: dict[str, Any], *, ticket_id: str | None = None,
+        project_id: str | None = None, run_id: int | None = None,
+    ) -> None: ...
+
+
+class NullRecorder:
+    def run_started(
+        self, *, key: str, ticket_id: str, generation: int, node: str,
+        agent: str | None, role: str | None, round: int, tree: str | None,
+    ) -> int:
+        return 0
+
+    def run_finished(
+        self, key: str, *, state: str, model: str | None = None,
+        handovers: Sequence[str] = (), output: Mapping[str, Any] | None = None,
+        error: str | None = None, usage: Any = None,
+    ) -> None:
+        return None
+
+    def event(
+        self, kind: str, data: dict[str, Any], *, ticket_id: str | None = None,
+        project_id: str | None = None, run_id: int | None = None,
+    ) -> None:
+        return None
+
+
+class ChangesPort(Protocol):
+    def pending(self, ticket_id: str) -> Sequence[Any]:
+        """Changes not yet applied to this ticket, in order. Default returns ()."""
+        ...
+
+
+class NullChanges:
+    def pending(self, ticket_id: str) -> tuple[Any, ...]:
+        return ()
+
+
 # --- what a harness factory receives ----------------------------------------------
+
+def _no_progress(event: Progress) -> None:
+    return None
+
 
 @dataclass(frozen=True)
 class HarnessDeps:
@@ -274,6 +385,7 @@ class HarnessDeps:
     redact: Callable[[str], str]
     diff: Callable[[Path, str | None], DiffResult]   # (worktree, optional path), computed on our side
     checks: Checks                           # the sandboxed command runner
+    progress: Callable[[Progress], None] = _no_progress
 
 
 class HarnessFactory(Protocol):

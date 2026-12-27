@@ -78,8 +78,17 @@ def _is_same_or_ancestor(path: str, target: str) -> bool:
     return path == target or target.startswith(path + "/")
 
 
+def _overlaps(path: str, target: str) -> bool:
+    return _is_same_or_ancestor(path, target) or _is_same_or_ancestor(target, path)
+
+
 def _host_home() -> str:
     return os.path.realpath(os.environ.get("HOME") or os.path.expanduser("~"))
+
+
+def _host_config_dir() -> str:
+    xdg = os.environ.get("XDG_CONFIG_HOME") or os.path.join(_host_home(), ".config")
+    return os.path.realpath(os.path.join(os.path.expanduser(xdg), "factory-graph"))
 
 
 class SandboxRunner:
@@ -113,7 +122,15 @@ class SandboxRunner:
 
     def _validate_extra_paths(self, raw_paths: tuple[str, ...]) -> tuple[str, ...]:
         home = _host_home()
-        restricted = (home, self.state_dir, "/")
+        restricted = [self.state_dir, _host_config_dir()]
+        configured = os.environ.get("FACTORY_GRAPH_CONFIG")
+        if configured:
+            restricted.append(os.path.realpath(os.path.dirname(
+                os.path.abspath(os.path.expanduser(configured)),
+            )))
+        runtime = os.environ.get("XDG_RUNTIME_DIR")
+        if runtime:
+            restricted.append(os.path.realpath(os.path.expanduser(runtime)))
         result: list[str] = []
         for raw in raw_paths:
             if raw == "~" or raw.startswith("~/"):
@@ -124,11 +141,17 @@ class SandboxRunner:
                 raise ValueError(f"extra_ro_paths entry must be absolute: {raw!r}")
             expanded = os.path.normpath(expanded)
             real = os.path.realpath(expanded)
+            if real == "/" or _is_same_or_ancestor(real, home):
+                raise ValueError(
+                    f"extra_ro_paths entry {raw!r} must not equal or contain "
+                    "the home directory, the config directory, the state directory, "
+                    "the runtime directory or /"
+                )
             for target in restricted:
-                if _is_same_or_ancestor(real, target):
+                if _overlaps(real, target):
                     raise ValueError(
-                        f"extra_ro_paths entry {raw!r} must not equal or contain "
-                        "the home directory, the state directory or /"
+                        f"extra_ro_paths entry {raw!r} must not equal, contain or be inside "
+                        "the config directory, the state directory or the runtime directory"
                     )
             result.append(expanded)
         return tuple(result)
@@ -319,6 +342,35 @@ class SandboxRunner:
             return None
         return result.error
 
+    def argv(
+        self,
+        command: str,
+        cwd: str | Path,
+        access: Access,
+    ) -> list[str]:
+        """The exact argv run() uses, so a caller can stream the process itself."""
+        if access is Access.READ:
+            raise ValueError("access 'read' does not allow running commands")
+        if not isinstance(command, str):
+            raise ValueError("command must be a string")
+        if "\x00" in command:
+            raise ValueError("command contains a NUL byte")
+        cwd_path = Path(os.path.realpath(os.fspath(cwd)))
+        if not cwd_path.is_dir():
+            raise ValueError("working directory does not exist")
+        if self.mode == "off":
+            if access is Access.VERIFY:
+                raise ValueError(
+                    "sandbox mode is 'off': cannot discard writes for verify access"
+                )
+            return ["/bin/sh", "-c", command]
+        bwrap_bin = self._bwrap_bin()
+        if not bwrap_bin:
+            raise ValueError(
+                "bubblewrap (bwrap) is not available; sandbox mode is 'required'"
+            )
+        return self._build_argv(bwrap_bin, command, cwd_path, access)
+
     def run(
         self,
         command: str,
@@ -344,24 +396,20 @@ class SandboxRunner:
             return CommandResult(
                 exit_code=None, output="", error=self._finish_error("working directory does not exist")
             )
-        if self.mode == "off":
-            if access is Access.VERIFY:
-                return CommandResult(
-                    exit_code=None, output="",
-                    error="sandbox mode is 'off': cannot discard writes for verify access",
-                )
-            return self._run_process(
-                ["/bin/sh", "-c", command], env=self._child_env(), cwd=cwd_path, timeout_s=timeout,
-            )
-        error = self._ready()
-        if error is not None:
-            return CommandResult(exit_code=None, output="", error=error)
-        bwrap_bin = self._bwrap_bin()
-        if not bwrap_bin:
+        if self.mode == "required":
+            error = self._ready()
+            if error is not None:
+                return CommandResult(exit_code=None, output="", error=error)
+        try:
+            args = self.argv(command, cwd_path, access)
+        except ValueError as exc:
             return CommandResult(
-                exit_code=None, output="",
-                error=self._finish_error(
-                    "bubblewrap (bwrap) is not available; sandbox mode is 'required'"
-                ),
+                exit_code=None, output="", error=self._finish_error(str(exc)),
             )
-        return self._run_sandboxed(bwrap_bin, command, cwd_path, access, timeout)
+        if self.mode == "off":
+            return self._run_process(
+                args, env=self._child_env(), cwd=cwd_path, timeout_s=timeout,
+            )
+        return self._run_process(
+            args, env={"PATH": _HOST_PATH}, cwd=None, timeout_s=timeout,
+        )

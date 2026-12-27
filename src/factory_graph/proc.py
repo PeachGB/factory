@@ -7,7 +7,7 @@ import subprocess
 import sys
 import threading
 import time
-from collections.abc import Mapping, Sequence
+from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -36,20 +36,31 @@ def host_path(path: str | None) -> str:
 
 @dataclass(frozen=True)
 class ProcResult:
-    exit_code: int | None       # None when it was killed on timeout
+    exit_code: int | None       # None when it was killed on timeout or stopped
     stdout: bytes
     stderr: bytes               # empty when merged into stdout
     timed_out: bool
     truncated: bool
+    stop_reason: str | None = None
+
+
+class StopRun(Exception):
+    """Raised by an on_stdout_line callback to kill the process group and stop run()."""
+
+    def __init__(self, reason: str = "") -> None:
+        super().__init__(reason)
+        self.reason = str(reason)
 
 
 class _Capture(threading.Thread):
     """Drain a pipe to the end, keeping only the first and last half of `limit` bytes."""
 
-    def __init__(self, stream, limit: int) -> None:
+    def __init__(self, stream, limit: int, on_line: Callable[[bytes], None] | None = None) -> None:
         super().__init__(daemon=True)
         self._stream, self._half = stream, max(limit // 2, 1)
         self._head, self._tail, self.truncated = bytearray(), bytearray(), False
+        self._on_line = on_line
+        self._linebuf = bytearray()
         self.start()
 
     def run(self) -> None:
@@ -61,8 +72,33 @@ class _Capture(threading.Thread):
                 if len(self._tail) > self._half:
                     del self._tail[:-self._half]
                     self.truncated = True
+                if self._on_line is not None:
+                    self._feed_lines(chunk)
         except (OSError, ValueError):
             pass
+        finally:
+            if self._on_line is not None and self._linebuf:
+                line = bytes(self._linebuf)
+                self._linebuf.clear()
+                self._emit(line)
+
+    def _feed_lines(self, chunk: bytes) -> None:
+        self._linebuf.extend(chunk)
+        start = 0
+        while True:
+            index = self._linebuf.find(b"\n", start)
+            if index < 0:
+                break
+            line = bytes(self._linebuf[start:index])
+            start = index + 1
+            self._emit(line)
+        if start:
+            del self._linebuf[:start]
+
+    def _emit(self, line: bytes) -> None:
+        if line.endswith(b"\r"):
+            line = line[:-1]
+        self._on_line(line)
 
     def value(self) -> bytes:
         gap = b"\n[... output truncated ...]\n" if self.truncated else b""
@@ -72,6 +108,7 @@ class _Capture(threading.Thread):
 def run(
     argv: Sequence[str], *, env: Mapping[str, str], cwd: Path | str | None = None, timeout_s: float,
     max_output: int = 1_000_000, merge_stderr: bool = False, stdin: bytes | None = None,
+    on_stdout_line: Callable[[bytes], None] | None = None,
 ) -> ProcResult:
     """OSError only when our own interpreter cannot start; a missing program is exit code 127."""
     proc = subprocess.Popen(
@@ -80,7 +117,22 @@ def run(
         stdin=subprocess.DEVNULL if stdin is None else subprocess.PIPE,
         stdout=subprocess.PIPE, stderr=subprocess.STDOUT if merge_stderr else subprocess.PIPE,
     )
-    out = _Capture(proc.stdout, max_output)
+    stop_reason: str | None = None
+
+    def handle_line(line: bytes) -> None:
+        nonlocal stop_reason
+        if stop_reason is not None or on_stdout_line is None:
+            return
+        try:
+            on_stdout_line(line)
+        except StopRun as exc:
+            stop_reason = exc.reason or "stopped"
+            try:
+                os.killpg(proc.pid, signal.SIGKILL)
+            except (ProcessLookupError, PermissionError):
+                pass
+
+    out = _Capture(proc.stdout, max_output, handle_line if on_stdout_line is not None else None)
     err = None if merge_stderr else _Capture(proc.stderr, max_output)
     if stdin is not None:
         threading.Thread(target=_feed, args=(proc.stdin, stdin), daemon=True).start()
@@ -98,9 +150,9 @@ def run(
     for capture in filter(None, (out, err)):
         capture.join(5)
     return ProcResult(
-        exit_code=None if timed_out else proc.returncode, stdout=out.value(),
-        stderr=err.value() if err else b"", timed_out=timed_out,
-        truncated=out.truncated or bool(err and err.truncated),
+        exit_code=None if timed_out or stop_reason is not None else proc.returncode,
+        stdout=out.value(), stderr=err.value() if err else b"", timed_out=timed_out,
+        truncated=out.truncated or bool(err and err.truncated), stop_reason=stop_reason,
     )
 
 

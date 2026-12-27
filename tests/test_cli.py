@@ -445,6 +445,12 @@ build_rounds = 4
     payload = json.loads(result.stdout)
     assert payload["limits"]["build_rounds"] == 4
     assert payload["roles"]["lead"]["models"][0] == "claude-code/opus"
+    assert payload["roles"]["build"]["escalation"] == ["claude-code/opus"]
+    assert payload["roles"]["build"]["escalate_after"] == 2
+    assert payload["service"] == {"max_parallel": 2, "event_days": 30, "notify": True}
+    assert payload["default_pipelines"] == {
+        "work": "default", "research": "research", "merge": "devops",
+    }
     assert payload["sandbox"]["mode"] == "required"
     assert "super-secret-config-value" not in result.stdout
     assert "Traceback" not in result.stderr
@@ -463,7 +469,11 @@ def test_cli_errors_have_no_tracebacks(tmp_path: Path) -> None:
     repo = _git_repo(tmp_path)
     added = _run(["add", "unknown harness", "--repo", str(repo), "--state-dir", state], env)
     ticket_id = added.stdout.strip()
-    off = _config(tmp_path, '[sandbox]\nmode = "off"\n')
+    off = _config(
+        tmp_path,
+        '[sandbox]\nmode = "off"\n\n'
+        '[roles.build]\nmodels = ["opencode-go/deepseek-v4.1-flash"]\n',
+    )
     unknown_harness = _run(
         [
             "run", "--once", "--harness", "does-not-exist",

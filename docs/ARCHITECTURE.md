@@ -1,0 +1,1194 @@
+# Architecture: factory-graph as a service and a desktop app
+
+The contract for the implementers. `PLAN.md` wins over `BRIEF.md`, which wins over this file; `DESIGN.md` still
+holds except where section 0.2 amends it. If this file is silent, do the simplest thing that keeps the invariants, and say so
+in your report. Change this file only through the lead.
+
+Notation: `T?` nullable, `T[]` list, `{a, b?}` object with optional `b`. "Service" is the `serve` process, "worker"
+is the process that runs one ticket. Times are UTC ISO-8601 strings with microseconds, as in `queue._now()`.
+
+## 0. Overview
+
+```
+ webview (React) --invoke/Channel--> Tauri Rust bridge --unix socket, JSON-RPC--> service (factory-graph serve)
+                                                                                    | scheduler, API, git for merge/diff/try
+                                                    queue.db (WAL) <--- rows ---+   | spawns, one per ticket
+                                                    checkpoints.db              |   v
+                                                    config dir (documents)      +-- worker (run --ticket ID --supervised)
+                                                                                      | LangGraph, harnesses, keys
+                                                                                      +-- claude / bwrap / git children
+```
+
+### 0.1 Decisions
+
+| # | Decision | Why |
+|---|---|---|
+| A1 | The database is the only channel between worker and service. The service polls `PRAGMA data_version` every 200 ms. | Survives any crash, works for the CLI too, no second IPC. |
+| A2 | A parallel group is **one LangGraph node** that runs its members in daemon threads; no `Send`, no fan-out edges. | Measured: with native branches a SIGTERM only surfaced after the slowest branch ended (4.0 s of 4 s, against 0.5 s). One node also needs no reducers, takes one snapshot before and after, and writes one feedback. Recovery comes from harness rule 3. |
+| A3 | The pipeline compiles onto the existing node functions. The old graph ships as the document `classic`. | Old checkpoints and the existing graph tests keep running on the same names. |
+| A4 | The service never calls a model and never holds a key. Chat and preflight run in job processes. | One less place for keys; a hung model cannot block the API. |
+| A5 | A merge is a ticket of kind `merge` with a `devops` pipeline. | Reuses queue, worker, events, ask, recovery and UI. |
+| A6 | No new ticket state. "Waiting for approval" is `needs_you` with `question.kind = "approval"`. | No table rebuild, CLI keeps working. |
+| A7 | Documents are JSON files; TOML stays hand-written. UI settings go to `settings.json`, never to `config.toml`. | No TOML writer in the stdlib, and rewriting would lose the user's comments. |
+| A8 | The service refuses `[sandbox] mode = "off"`. | An unsandboxed command runs as the user, could open the socket and approve its own work. The CLI still allows it. |
+| A9 | Tokens only, no money. | No price source; the subscription has no per-call price. |
+
+### 0.2 Amendments to DESIGN.md invariants
+
+- **1. No false done.** `done` comes from three outcomes, each with a fresh check by the worker: `integrated` +
+  `is_integrated(ws, sha)` (for kind `merge` the adapter in 6.4 checks the proposal ref); `reported` + a valid stored
+  `Report` + worktree unchanged from its base (kind `research` only).
+- **2. What was reviewed is what lands** also covers the user's approval: it is bound to a tree like a verdict.
+- **8.** Nothing is ever pushed or fetched. The user's branch and files change in exactly one place: `merge.apply`,
+  after the user's click, fast-forward only.
+- **New 10.** No process that an agent controls can reach the API socket, a key or the config directory.
+
+### 0.3 Paths
+
+| Path | Content |
+|---|---|
+| `$XDG_CONFIG_HOME/factory-graph/` (0700) | `config.toml` (user), `settings.json` (UI), `env` (0600, key fallback), `projects/<id>.json`, `agents/<id>.json`, `pipelines/<id>.json`, `skills/<id>/SKILL.md` |
+| `$XDG_STATE_HOME/factory-graph/` (0700) | as today, plus `integration/<project_id>/`, `try/<ticket_id>/`, `backups/`, `logs/worker-<ticket_id>.log` |
+| `$XDG_RUNTIME_DIR/factory-graph/` (0700) | `api.sock` (0600), `mcp-<random>/s` |
+
+`extra_ro_paths` (config and project) must also be rejected when equal to, inside or containing the config dir, the state dir
+or `$XDG_RUNTIME_DIR`: connecting to a socket works through a read-only bind. Today only "equal or containing" home, state and `/`
+is checked (`config.py:_validate_extra_ro_paths`, `sandbox.py:_validate_extra_paths`).
+
+## 1. Service
+
+### 1.1 Process
+
+`factory-graph serve [--socket PATH] [--harness NAME]`, asyncio in the main thread. Start order:
+
+1. Exclusive non-blocking `flock` on `<state>/locks/service.lock`. Busy: print the reason, exit 4. This is the single
+   instance rule. `factory-graph run` without `--supervised` takes the same lock **shared**, so a manual worker and the service exclude each other.
+2. Load config. Refuse `sandbox.mode = "off"` (exit 1). Remove every configured key name from `os.environ`.
+   Prepend `~/.local/bin` to PATH when it exists and is missing.
+3. Migrate `queue.db` (1.5). Mark jobs in state `running` as `failed` with error `interrupted`.
+4. Unlink a stale socket (safe: we hold the lock), bind under umask 0177, listen.
+5. Start scheduler, event pump, retention.
+
+SIGTERM: stop accepting, SIGTERM the workers and jobs, wait 15 s, SIGKILL the rest, unlink the socket, exit 0.
+
+All blocking work (git, files, SQLite over 50 ms) runs in `asyncio.to_thread`. **Children are spawned only from the main
+thread**: PDEATHSIG fires when the creating *thread* ends.
+
+`factory-graph service install|uninstall|status` writes `~/.config/systemd/user/factory-graph.service`:
+
+```ini
+[Unit]
+Description=factory-graph service
+[Service]
+Type=exec
+ExecStart=/absolute/path/to/factory-graph serve
+Restart=on-failure
+RestartSec=5
+KillMode=mixed
+TimeoutStopSec=30
+UMask=0077
+NoNewPrivileges=yes
+[Install]
+WantedBy=default.target
+```
+
+No `EnvironmentFile=`: it would put keys in the environment every child inherits. The Arch package ships the same unit in `/usr/lib/systemd/user`.
+
+### 1.2 Scheduler
+
+A pass runs every second and after each database change. For each project without a live worker, while live workers <
+`service.max_parallel` (default 2), it starts the first row of:
+
+```sql
+SELECT id FROM tickets
+WHERE project_id = :project
+  AND (state = 'running'                      -- its worker died; flock decides in claim()
+       OR (state = 'queued' AND (not_before IS NULL OR not_before <= :now)
+           AND (start = 'now' OR (start = 'auto' AND :mode = 'auto'))))
+ORDER BY state = 'running' DESC,
+         CASE priority WHEN 'high' THEN 0 WHEN 'normal' THEN 1 ELSE 2 END, created_at, rowid
+LIMIT 1;
+```
+
+- A paused project starts nothing; its running ticket goes on. Projects are served round-robin.
+- `tickets.start`: `auto` follows the project mode; `now` = the user started it, and it stays through questions, waits and crashes;
+  `hold` = the user interrupted or paused it. `start`, `retry` and a change with `now` set `now`; `interrupt` sets `hold`; any terminal state resets to `auto`.
+- Tickets without a project (added with the CLI for an unknown repo) are not scheduled. `project.list` reports their repos; adding the
+  project adopts them.
+- **Backoff.** A worker that exits non-zero without having claimed is retried after 5 s, 30 s, 120 s. After the third time the project is paused
+  with `pause_reason` and a notice.
+
+### 1.3 Worker per ticket
+
+`[sys.executable, "-m", "factory_graph.cli", "run", "--ticket", ID, "--supervised"]` (plus `--config`, `--state-dir`,
+`--harness` when given to the service). stdin `/dev/null`; stdout and stderr go to `logs/worker-<id>.log` (truncated at start, 0600).
+Environment: the service's own, already without keys. Started through `proc.supervised_argv(argv, death_signal=SIGTERM)`, so a dead
+service lets workers release their ticket cleanly.
+
+- Takes `flock` on `locks/project-<project_id>.lock` for its whole life, then `queue.claim(ticket_id)`. Either busy: exit 3.
+  The project lock enforces "one ticket at a time per project" even when a worker outlives a service.
+- Exit codes: 0 outcome recorded or released, 1 failed before claiming, 3 nothing to claim.
+- `claim(ticket_id: str | None = None)`: the current behaviour, restricted to that id when given. A `Claim` must be used with `with`: only `__exit__` frees its lock. Without an id it also skips `start = 'hold'`.
+
+**Interrupt.** The service sets `start` (`hold`, or `now` for an immediate change), then sends SIGTERM. The existing `_Terminated` path
+secures the worktree and releases the ticket. After 15 s: SIGKILL; the ticket stays `running` with a free lock and the next claim recovers it,
+counting one crash. **A supervised worker that claims a ticket with `start = 'hold'` only secures the worktree and releases it to `queued`**; otherwise the scheduler would undo the interrupt. The checkpoint is before the interrupted node, and the node's sessions continue under rule 3.
+
+**Crash recovery.** Unchanged: `flock` is the liveness signal, `crashes` is bounded by `crash_claims`, a node re-runs with the same session ids.
+
+### 1.4 Keys
+
+`keys.py`:
+
+```python
+class KeyStore(Protocol):
+    name: str                                  # "keyring" | "env-file"
+    def available(self) -> bool: ...
+    def get(self, key: str) -> str | None: ...
+    def set(self, key: str, value: str) -> None: ...
+    def clear(self, key: str) -> None: ...
+
+def load_keys(names: Iterable[str], stores: Sequence[KeyStore]) -> dict[str, str]: ...
+```
+
+- `SecretToolStore` runs `secret-tool` (libsecret) with attributes `application=factory-graph key=<ENV_NAME>`. `store` gets the value
+  on **stdin**; `lookup` returns it on stdout. 20 s timeout, because a locked keyring may prompt. `available()` checks the binary and that the session bus has or can activate `org.freedesktop.secrets`.
+- `EnvFileStore` reads and writes `<config>/env`: `NAME=value` lines, no shell syntax. Refuses a file that is not 0600, not ours, or a link. Writes are atomic and keep other lines.
+- **The worker or job process loads its own keys**: environment (CLI use only), keyring, env file; first hit wins; into `SecretStore.put(name, value)`.
+  Nothing carries a key from the service to a worker, so nothing can leak it on the way.
+- `key.set` writes to the keyring if available, else to the env file, and says which. The value passes through the service once; it is not kept, logged or put in an error.
+  The name must be the `api_key_env` of a configured provider; the value is 8 to 4096 printable ASCII characters without spaces.
+- Children of a worker (claude, bwrap, git) keep their allowlisted environments. Keys never reach them.
+
+### 1.5 queue.db schema and migration
+
+`db.py` owns opening, `PRAGMA user_version` and migrations. Version 0 is today's schema. Migration: under `state_init_lock`, copy with
+`Connection.backup` to `backups/queue-v0-<timestamp>.db`, then one `BEGIN IMMEDIATE` transaction with the script and `PRAGMA user_version = 1`.
+A higher version than known: refuse with "this state was written by a newer version". No down migration; the backup is the rollback.
+The named-column inserts of the previous version still work on the new tables.
+
+```sql
+-- v1
+ALTER TABLE tickets ADD COLUMN project_id TEXT;
+ALTER TABLE tickets ADD COLUMN kind TEXT NOT NULL DEFAULT 'work' CHECK (kind IN ('work', 'research', 'merge'));
+ALTER TABLE tickets ADD COLUMN template TEXT NOT NULL DEFAULT 'free'
+    CHECK (template IN ('free', 'feature', 'bug', 'refactor', 'research'));
+ALTER TABLE tickets ADD COLUMN fields_json TEXT NOT NULL DEFAULT '{}';
+ALTER TABLE tickets ADD COLUMN assumptions_json TEXT NOT NULL DEFAULT '[]';
+ALTER TABLE tickets ADD COLUMN start TEXT NOT NULL DEFAULT 'auto' CHECK (start IN ('auto', 'now', 'hold'));
+ALTER TABLE tickets ADD COLUMN pipeline_hash TEXT;
+ALTER TABLE tickets ADD COLUMN stage TEXT;
+ALTER TABLE tickets ADD COLUMN client_key TEXT;
+CREATE UNIQUE INDEX idx_tickets_client_key ON tickets(client_key) WHERE client_key IS NOT NULL;
+CREATE INDEX idx_tickets_project ON tickets(project_id, state);
+
+CREATE TABLE events_v1 (
+    seq INTEGER PRIMARY KEY AUTOINCREMENT,
+    at TEXT NOT NULL,
+    project_id TEXT,
+    ticket_id TEXT,
+    run_id INTEGER,
+    kind TEXT NOT NULL,
+    data TEXT NOT NULL
+) STRICT;
+INSERT INTO events_v1(at, ticket_id, kind, data) SELECT at, ticket_id, kind, data FROM events ORDER BY rowid;
+DROP TABLE events;
+ALTER TABLE events_v1 RENAME TO events;
+CREATE INDEX idx_events_ticket ON events(ticket_id, seq);
+CREATE INDEX idx_events_run ON events(run_id, seq) WHERE run_id IS NOT NULL;
+
+CREATE TABLE runs (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    ticket_id TEXT NOT NULL,
+    generation INTEGER NOT NULL,
+    key TEXT NOT NULL UNIQUE,              -- session id of an agent run; <ticket>-g<gen>-<node>-<n> otherwise
+    node TEXT NOT NULL,
+    agent TEXT,                            -- agent id; NULL for engine nodes
+    role TEXT,                             -- base role
+    round INTEGER NOT NULL DEFAULT 0,
+    tree TEXT,
+    state TEXT NOT NULL CHECK (state IN ('running', 'ok', 'failed', 'limit', 'timeout', 'interrupted')),
+    resumes INTEGER NOT NULL DEFAULT 0,
+    started_at TEXT NOT NULL,
+    ended_at TEXT,
+    model TEXT,
+    handovers_json TEXT NOT NULL DEFAULT '[]',
+    output_json TEXT,                      -- validated Plan / Verdict / Report, or the checks result
+    error TEXT
+) STRICT;
+CREATE INDEX idx_runs_ticket ON runs(ticket_id, id);
+
+CREATE TABLE run_usage (
+    run_id INTEGER NOT NULL REFERENCES runs(id),
+    model TEXT NOT NULL,                   -- provider/model
+    calls INTEGER NOT NULL DEFAULT 0,
+    input_tokens INTEGER NOT NULL DEFAULT 0,
+    output_tokens INTEGER NOT NULL DEFAULT 0,
+    cache_read_tokens INTEGER NOT NULL DEFAULT 0,
+    PRIMARY KEY (run_id, model)
+) STRICT;
+
+CREATE TABLE documents (                   -- immutable pipeline bundles, by content hash
+    hash TEXT PRIMARY KEY,
+    body TEXT NOT NULL,
+    created_at TEXT NOT NULL
+) STRICT;
+
+CREATE TABLE changes (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    ticket_id TEXT NOT NULL,
+    text TEXT NOT NULL,
+    state TEXT NOT NULL DEFAULT 'pending' CHECK (state IN ('pending', 'applied', 'moved')),
+    effect TEXT CHECK (effect IN ('added', 'reopened', 'new_ticket')),
+    new_ticket_id TEXT,
+    created_at TEXT NOT NULL,
+    applied_at TEXT
+) STRICT;
+CREATE INDEX idx_changes_ticket ON changes(ticket_id, state);
+
+CREATE TABLE project_state (
+    project_id TEXT PRIMARY KEY,
+    paused INTEGER NOT NULL DEFAULT 0,
+    pause_reason TEXT
+) STRICT;
+
+CREATE TABLE jobs (
+    id TEXT PRIMARY KEY,                   -- j- + 8 hex
+    kind TEXT NOT NULL CHECK (kind IN ('chat', 'preflight')),
+    project_id TEXT NOT NULL,
+    state TEXT NOT NULL DEFAULT 'queued' CHECK (state IN ('queued', 'running', 'done', 'failed', 'cancelled')),
+    input_json TEXT NOT NULL,
+    result_json TEXT,
+    error TEXT,
+    usage_json TEXT,
+    created_at TEXT NOT NULL,
+    ended_at TEXT
+) STRICT;
+
+CREATE TABLE threads (
+    id TEXT PRIMARY KEY,                   -- c- + 8 hex
+    project_id TEXT NOT NULL,
+    title TEXT NOT NULL DEFAULT '',
+    archived INTEGER NOT NULL DEFAULT 0,
+    created_at TEXT NOT NULL
+) STRICT;
+CREATE TABLE messages (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    thread_id TEXT NOT NULL REFERENCES threads(id),
+    author TEXT NOT NULL CHECK (author IN ('user', 'factory')),
+    text TEXT NOT NULL,
+    job_id TEXT,
+    created_at TEXT NOT NULL
+) STRICT;
+CREATE INDEX idx_messages_thread ON messages(thread_id, id);
+CREATE TABLE proposals (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    message_id INTEGER NOT NULL REFERENCES messages(id),
+    kind TEXT NOT NULL,
+    params_json TEXT NOT NULL,
+    state TEXT NOT NULL DEFAULT 'pending' CHECK (state IN ('pending', 'confirmed', 'dismissed')),
+    result_json TEXT
+) STRICT;
+
+CREATE TABLE merges (
+    ticket_id TEXT PRIMARY KEY,            -- the ticket of kind 'merge'
+    project_id TEXT NOT NULL,
+    target_branch TEXT NOT NULL,
+    target_sha TEXT NOT NULL,              -- tips when prepared
+    integration_sha TEXT NOT NULL,
+    merge_sha TEXT,
+    state TEXT NOT NULL DEFAULT 'preparing'
+        CHECK (state IN ('preparing', 'ready', 'merged', 'stale', 'discarded')),
+    updated_at TEXT NOT NULL
+) STRICT;
+PRAGMA user_version = 1;
+```
+
+`Ticket` gains the matching fields with defaults, so existing constructors and tests hold.
+
+## 2. Run records and events
+
+### 2.1 How a harness reports progress
+
+In `contracts.py`:
+
+```python
+@dataclass(frozen=True)
+class Progress:
+    session_id: str
+    kind: Literal["tool", "text", "usage"]
+    data: Mapping[str, Any]
+
+# HarnessDeps, last field, so existing constructors keep working:
+    progress: Callable[[Progress], None] = _no_progress
+```
+
+- `tool` comes from **`_ToolBox.call`** only, once per finished call. Native and Claude share the dispatcher, so every provider reports the same way.
+  Data: `{name, args, ok, note?, result, ms}`. `args` of `write_file` and `edit_file` carry sizes, not contents.
+- `text` `{text}` and `usage` `{model, input_tokens, output_tokens, cache_read_tokens}` come from the harness, per model reply (Claude: `usage` once, from the final result).
+- Harness rule 4, new: *progress is advisory*. The callback never raises or blocks; a harness must behave the same without it. Rules 1 to 3 do not change, and a harness that
+  reports nothing is valid: the engine still writes the run record from `RoleResult`.
+- `FallbackHarness` renames sessions to `<id>.h1`; the recorder maps with `session_id.partition(".h")[0]`. Node and ticket ids contain no dot.
+
+### 2.2 Recorder (`runlog.py`)
+
+```python
+class Recorder:
+    def run_started(self, *, key, ticket_id, generation, node, agent, role, round, tree) -> int   # upsert: resumes += 1
+    def run_finished(self, key, *, state, model, handovers, output, error, usage) -> None
+    def progress(self, event: Progress) -> None            # HarnessDeps.progress
+    def event(self, kind: str, data: dict, *, ticket_id=None, project_id=None, run_id=None) -> None
+    def flush(self) -> None
+    def close(self) -> None
+```
+
+`GraphDeps` gains `recorder: RecorderPort = NullRecorder()`. `_run_role` calls `run_started` and `run_finished`; the node wrapper does the same for engine nodes and emits `stage`.
+A SQLite error in the recorder is logged and swallowed: losing a log line must not fail a ticket. Buffered for at most 250 ms or 50 events, one transaction per flush,
+`PRAGMA synchronous = NORMAL` on this connection. Run records flush immediately. When a worker releases or a claim recovers a ticket, its `running` runs become `interrupted`.
+If the harness sent no `usage`, `run_finished` stores `RoleResult.usage`.
+
+### 2.3 Event kinds
+
+| kind | data | run |
+|---|---|---|
+| existing ticket kinds (`created`, `claimed`, `needs_you`, `answered`, `released`, `done`, `failed`, ...) | unchanged | |
+| `stage` | `{node, round}` | yes |
+| `run_started`, `run_finished` | the `Run` record of section 3 | yes |
+| `tool`, `text`, `usage` | as 2.1 | yes |
+| `checks` | `{passed, exit_code, timed_out, commands, output}` | yes |
+| `change` | `{id, state, effect?, new_ticket_id?}` | |
+| `project`, `document`, `settings` | `{id?, action}`: tells clients to reload | |
+| `job` | `{id, kind, state}` | |
+| `chat` | `{thread_id, message_id}` | |
+| `merge` | `{ticket_id, state}` | |
+| `try` | `{state, exit_code?, output?}` | |
+| `notice` | `{level: "info"\|"attention"\|"error", code, params}`; codes in 3.12 | |
+
+**Caps** (after redaction, before insert): `text` 4 KiB; tool `args` 2 KiB, `result` 4 KiB head and tail; `checks.output` and `try.output` 16 KiB; any `data` 64 KiB, else `{"truncated": true}`.
+Per run 2000 `tool` + `text` events, then one `text` event "[log limit reached]". Session files keep the full history.
+
+**Redaction**: `SecretStore.redact_obj`, then `utf8_safe`, in the recorder, whatever the caller did.
+
+**Retention**: at service start and every 24 h, delete `tool`, `text`, `usage` and `try` events of tickets that have been terminal for `service.event_days` (default 30).
+For `done` tickets of that age also delete session files, handover records and the checkpoint thread. Never delete `runs`, `run_usage` or other events.
+
+### 2.4 Cursor
+
+- The cursor is `events.seq`, exclusive. SQLite has one writer at a time, so sequence order is commit order: a reader that saw N never later finds a new row below N. `AUTOINCREMENT` never reuses a number.
+- Gaps are normal (retention, filters). Clients must not count on contiguity.
+- `cursor: null` or absent means "from now". The answer to `subscribe` returns the starting cursor.
+- UI rule: call `*.get`/`*.list`, which return `cursor`, then subscribe from it. All these reads happen in one read transaction with the cursor.
+- The service keeps no per-client buffer. It reads the next batch (up to 200 events or 1 MiB) from the table only after the previous one has drained to the socket.
+
+## 3. API
+
+### 3.1 Transport
+
+Unix stream socket; UTF-8 JSON-RPC 2.0, one object per line, no batches. Request line up to 1 MiB, else error and close. Response line up to 8 MiB. 16 connections, 32 requests in flight each.
+On accept: `SO_PEERCRED` uid must equal ours, else close without an answer. Requests run concurrently; answers may be out of order.
+First call must be `system.hello`; anything else gets `HELLO_REQUIRED`.
+
+`api/schema.py` is the **single source**: strict pydantic models and
+
+```python
+@dataclass(frozen=True)
+class Method:
+    params: type[BaseModel]; result: type[BaseModel]; errors: tuple[str, ...]; mutates: bool
+METHODS: dict[str, Method]
+```
+
+`python -m factory_graph.api.schema` prints `{methods, events, errors, template_fields, $defs}` as JSON Schema. `make gen` writes `ui/src/api/schema.gen.json`,
+`ui/src/api/types.gen.ts` (with `json-schema-to-typescript`) and `ui/src-tauri/methods.gen.json` (the Rust allowlist). All are committed; a test regenerates the JSON files and compares.
+
+### 3.2 Errors
+
+`{"code": int, "message": str, "data": {"kind": str, ...}}`. `message` is English, for logs. The UI builds its Spanish text from `kind` and the other fields of `data`.
+
+| code | kind | data |
+|---|---|---|
+| -32700, -32600, -32601, -32603 | `PARSE`, `INVALID_REQUEST`, `UNKNOWN_METHOD`, `INTERNAL` | `INTERNAL` carries `{log_id}` only |
+| -32602 | `INVALID_PARAMS` | `{issues: Issue[]}` |
+| -32001 | `HELLO_REQUIRED` | |
+| -32002 | `NOT_FOUND` | `{what, id}` |
+| -32003 | `BAD_STATE` | `{state, allowed}` |
+| -32004 | `CONFLICT` | `{hash}`: the document changed since it was read |
+| -32005 | `INVALID_DOCUMENT` | `{issues: Issue[]}` |
+| -32006 | `IN_USE` | `{by: str[]}` |
+| -32007 | `REPO` | `{reason: "not_git"\|"no_commits"\|"lfs"\|"bare"\|"duplicate"\|"branch"}` |
+| -32008 | `KEYS` | `{reason: "unknown_name"\|"bad_value"\|"store_failed"}` |
+| -32009 | `MERGE` | `{reason, files?, path?, command?}`; reasons in 6.5 |
+| -32010 | `PINNED` | `{paths}`: set in `config.toml` |
+| -32011 | `LIMIT` | `{what}`: too many jobs, tries or connections |
+
+`Issue = {path, code, message, node_id?, severity: "error"|"warning"}`.
+
+### 3.3 Shared types
+
+```
+ProjectDoc   {schema:1, id, name, repo, mode:"manual"|"auto", checks:str[], network:bool?, extra_ro_paths:str[],
+              integration_branch, target_branch:str?, pipeline:id, research_pipeline:id, devops_pipeline:id,
+              try_command:str?, try_network:bool}
+Project      {doc:ProjectDoc, hash, paused, pause_reason?, counts:{queued,running,needs_you,failed}, active_ticket?:id,
+              merge:MergeStatus, issues:Issue[]}
+TicketRow    {id, project_id?, title, kind, template, priority, state, start, stage?, question_kind?, created_at, updated_at,
+              parent_id?, not_before?, error?}
+Ticket       TicketRow + {details, fields, assumptions:str[], plan_assumptions:str[], checks, question?:Question, result?,
+              pipeline?:{hash, id, name}, changes:Change[], generation, attempts}
+Question     {interrupt_id?, kind, question, context}
+Change       {id, text, state, effect?, new_ticket_id?, created_at, applied_at?}
+Run          {id, node, agent?, role?, round, tree?, state, resumes, started_at, ended_at?, model?, handovers:str[], output?, error?,
+              usage:Usage[]}
+Usage        {model, calls, input_tokens, output_tokens, cache_read_tokens}
+Event        {seq, at, project_id?, ticket_id?, run_id?, kind, data}
+DocRow       {id, name, hash, builtin:bool, modified:bool, issues:Issue[]}
+Job          {id, kind, state, result?, error?}
+MergeStatus  {ahead:int, behind:int, tickets:{id,title}[], current?:Merge}
+Merge        {ticket_id, state, target_branch, target_sha, integration_sha, merge_sha?, blocked?:{reason, files?, path?, command?}}
+```
+
+### 3.4 System, settings, doctor
+
+| Method | Params | Result | Errors |
+|---|---|---|---|
+| `system.hello` | `{client, version, notify:bool}` | `{api:1, version, pid, started_at, cursor}` | |
+| `system.status` | `{}` | `{workers:{ticket_id,project_id,pid,started_at}[], jobs:int, socket, db_version, unscheduled_repos:str[]}` | |
+| `system.doctor` | `{}` | `App.doctor_report()` + `{keyring:{available}, notify:{available}, service:{unit}}` | |
+| `system.path` | `{kind:"repo"\|"integration"\|"try", id}` | `{path}`; the bridge calls it, never the webview | `NOT_FOUND` |
+| `settings.get` | `{}` | `{values, defaults, pinned:str[], hash}` | |
+| `settings.set` | `{changes:{path: value\|null}, base_hash}` | as `get` | `CONFLICT`, `INVALID_DOCUMENT`, `PINNED` |
+
+Settable paths: `limits.*`, `harness.*`, `sandbox.{network, extra_ro_paths, command_timeout_s, max_output_chars}`, `service.*`, `default_pipelines.{work, research, merge}`.
+`sandbox.mode` is not settable over the API.
+
+### 3.5 Projects
+
+| Method | Params | Result | Errors |
+|---|---|---|---|
+| `project.probe` | `{path}` | `{repo, branches:str[], current_branch?, dirty:bool, suggested:ProjectDoc}` | `REPO` |
+| `project.list` | `{}` | `{projects:Project[], unregistered:{repo, tickets}[], cursor}` | |
+| `project.add` | `{doc: ProjectDoc without id}` | `Project` | `REPO`, `INVALID_DOCUMENT` |
+| `project.update` | `{doc, base_hash}` | `Project` | `CONFLICT`, `INVALID_DOCUMENT`, `REPO`, `BAD_STATE` |
+| `project.remove` | `{id}` | `{}` | `BAD_STATE` with a running ticket |
+| `project.pause` | `{id, paused:bool}` | `Project` | |
+
+`repo` cannot change after `add`. `integration_branch` can change only while no ticket of the project has a worktree. `target_branch` must differ from `integration_branch`.
+Defaults: `integration_branch = "factory/integration"`, `target_branch` = the repo's default branch, mode `manual`. `remove` deletes the document and the integration worktree; branches and tickets stay.
+
+### 3.6 Tickets
+
+| Method | Params | Result | Errors |
+|---|---|---|---|
+| `ticket.list` | `{project_id?, states?:str[], limit<=200, before?:id}` | `{tickets:TicketRow[], cursor}` | |
+| `ticket.get` | `{id}` | `{ticket:Ticket, runs:Run[], cursor}` | |
+| `ticket.preflight` | `{project_id, template, title, fields}` | `{job_id}` → `Preflight` | `LIMIT`, `INVALID_PARAMS` |
+| `ticket.create` | `{project_id, template, title, fields, priority, assumptions:str[], answers:{question,answer}[], start:bool, client_key?}` | `Ticket` | `INVALID_PARAMS` |
+| `ticket.update` | `{id, title, fields, assumptions}` | `Ticket` | `BAD_STATE` unless `queued` with `attempts = 0` |
+| `ticket.start` | `{id}` | `TicketRow` | `BAD_STATE` unless `queued` |
+| `ticket.interrupt` | `{id}` | `TicketRow` | `BAD_STATE` unless `running` or `queued` |
+| `ticket.change` | `{id, text, now:bool}` | `{change, predicted:"added"\|"reopened"\|"new_ticket", ticket_id}` | `BAD_STATE` |
+| `ticket.answer` | `{id, interrupt_id?, text}` | `TicketRow` | `BAD_STATE`, `CONFLICT` if another question is pending |
+| `ticket.approve` | `{id, interrupt_id, tree}` | `TicketRow` | same; `CONFLICT` if `tree` is not the one waiting |
+| `ticket.reject` | `{id, interrupt_id, tree, feedback}` (feedback required) | `TicketRow` | same |
+| `ticket.cancel`, `ticket.retry` | `{id}` | `TicketRow` | `BAD_STATE` |
+| `ticket.priority` | `{id, priority}` | `TicketRow` | `BAD_STATE` |
+| `ticket.diff` | `{id, path?, offset, limit<=200000}` | `{files:str[], text, total, truncated, live:bool}` | `NOT_FOUND` |
+| `ticket.try` | `{id, run:bool}` | `{path, running:bool}` | `BAD_STATE`, `LIMIT` |
+| `ticket.try_stop` | `{id}` | `{}` | |
+
+Repeating `create` with the same `client_key` returns the first ticket. `cancel` of a running ticket also interrupts it. `diff` uses the worktree while it exists, else `result.diff.{base, head}`:
+`IntegrationResult` gains `base: str | None = None`, the integration tip before the update.
+
+**Templates** (`templates.py`; required fields marked `*`; the title is always required). `render(template, fields, answers) -> str` produces `details` as Markdown with fixed English headings; the user's text is not changed.
+
+| template | fields | kind |
+|---|---|---|
+| `feature` | `description*`, `acceptance[]`, `motivation`, `context` | work |
+| `bug` | `description*`, `actual*`, `expected*`, `steps`, `acceptance[]`, `context` | work |
+| `refactor` | `description*`, `target*`, `motivation*`, `acceptance[]`, `context` | work |
+| `research` | `description*`, `question*`, `hypotheses[]`, `scope`, `motivation`, `context` | research |
+| `free` | `description` | work (CLI and follow-ups) |
+
+**Preflight.** `Preflight = {understood:str[], assumptions:str[], questions:{question, why, suggestion}[]}`, at most 8, 8 and 5 items. It is stored in the job, not in a ticket: nothing exists until `create`.
+For a question the user leaves to the factory, the UI sends its `suggestion` as an assumption. `Plan` gains `assumptions: list[str] = []`: the lead records small doubts there and goes on,
+and sets `question` only for a decision that changes the outcome. Assumptions are part of the ticket text that every role sees.
+
+### 3.7 Runs and events
+
+| Method | Params | Result |
+|---|---|---|
+| `run.get` | `{id}` | `Run` |
+| `event.list` | `{ticket_id?, project_id?, run_id?, kinds?, before?:seq, after?:seq, limit<=500}` | `{events:Event[], cursor}` |
+| `event.subscribe` | `{cursor?:seq, ticket_id?, project_id?, kinds?}` | `{subscription:int, cursor}` |
+| `event.unsubscribe` | `{subscription}` | `{}` |
+
+Server notification: `{"method":"event.batch","params":{subscription, events, cursor}}`. `cursor` advances past filtered events too. At most 8 subscriptions per connection.
+
+### 3.8 Pipelines, agents, skills, import
+
+| Method | Params | Result | Errors |
+|---|---|---|---|
+| `pipeline.list` | `{}` | `{pipelines:(DocRow+{kind})[], defaults:{work, research, merge}}` | |
+| `pipeline.get` | `{id}` or `{hash}` (a ticket's version) | `{doc, hash, builtin, agents:{id:AgentDoc}, issues}` | `NOT_FOUND` |
+| `pipeline.validate` | `{doc}` | `{issues}` | |
+| `pipeline.save` | `{doc, base_hash?}` (null creates) | `{hash, issues}` | `CONFLICT`, `INVALID_DOCUMENT` |
+| `pipeline.delete` | `{id}` | `{}` | `IN_USE` by a project or a default |
+| `pipeline.set_default` | `{kind, id}` | `{}` | `INVALID_DOCUMENT` |
+| `agent.list` / `get` / `save` / `delete` | same shapes, `AgentDoc` | | `delete`: `IN_USE` by a pipeline |
+| `skill.list` | `{}` | `{skills:{id, name, description, hash, origin}[]}` | |
+| `skill.get` | `{id}` | `{id, text, hash, origin}` | |
+| `skill.delete` | `{id}` | `{}` | `IN_USE` |
+| `export.get` | `{kind:"pipeline"\|"agent", id}` | `{name, content}` | |
+| `import.preview` | `{content}` (up to 1 MiB) | `ImportPreview` | `INVALID_DOCUMENT` |
+| `import.apply` | `{content, preview_hash}` | `{saved:{kind,id}[]}` | `CONFLICT` |
+
+Built-in documents have reserved ids and cannot be deleted; saving a built-in *agent* creates an override, and deleting the override restores it. Saving a built-in *pipeline* id is refused: save under a new id.
+`agent.save` re-validates every pipeline that uses the agent and refuses with `INVALID_DOCUMENT` if one would break.
+
+Bundle: `{"factory_graph_bundle": 1, "pipelines": PipelineDoc[], "agents": AgentDoc[], "skills": {id, text}[]}`.
+`ImportPreview = {preview_hash, items:{kind, id, action:"create"|"replace", name}[], access:{agent, from?, to}[], models:{agent, from:str[], to:str[], sends_code_to:str[]}[],
+prompts:{agent, text}[], skills:{id, text}[], commands:[], network:[], issues}`. `commands` and `network` are always empty **because the format cannot carry them**: checks, try command, network, paths and
+providers live in the project and the TOML config. The UI says so. `preview_hash` covers the content and the current versions of everything it replaces, so `apply` fails if either changed.
+A folder with `SKILL.md` is imported by the bridge, which reads that one file and wraps it in a bundle.
+
+### 3.9 Providers and keys
+
+| Method | Params | Result | Errors |
+|---|---|---|---|
+| `provider.list` | `{}` | `{providers:{id, harness, kind?, base_url?, api_key_env?, key:"present"\|"missing"\|"not_needed", key_store?, claude?:{binary_exists, signed_in}, pinned}[]}` | |
+| `provider.save` | `{id, kind:"openai"\|"anthropic", base_url?, api_key_env, session_header?, supports_reasoning_effort?}` | provider | `PINNED`, `INVALID_DOCUMENT` |
+| `provider.remove` | `{id}` | `{}` | `IN_USE`, `PINNED` |
+| `key.set` | `{name, value}` | `{name, store}` | `KEYS` |
+| `key.clear` | `{name}` | `{}` | `KEYS` |
+
+There is no method that returns a key, a part of it or its length. `base_url` must be `https`, or `http` to a loopback host. `harness` and `binary` cannot be set here: they name code to run.
+Changing the `base_url` of a provider that has a key also clears the key, so a stored key is never sent to a new address without the user typing it again.
+
+### 3.10 Chat
+
+| Method | Params | Result | Errors |
+|---|---|---|---|
+| `chat.threads` | `{project_id}` | `{threads:{id,title,created_at,last_at}[]}` | |
+| `chat.create` | `{project_id}` | thread | |
+| `chat.archive` | `{thread_id}` | `{}` | |
+| `chat.messages` | `{thread_id, before?, limit<=100}` | `{messages:{id,author,text,created_at,proposals:Proposal[]}[], pending_job?, cursor}` | |
+| `chat.send` | `{thread_id, text}` (up to 32 KiB) | `{message_id, job_id}` | `BAD_STATE` while a job of the thread runs |
+| `job.get` / `job.cancel` | `{id}` | `Job` | |
+| `proposal.confirm` | `{id, params?}` (edited by the user) | `{proposal, result}` | `BAD_STATE`, and those of the target method |
+| `proposal.dismiss` | `{id}` | `Proposal` | |
+
+`Proposal = {id, kind, params, state, result?}`. `kind` is one of `ticket.create`, `ticket.change`, `ticket.start`, `ticket.cancel`, `ticket.retry`, `ticket.priority`, and `params` are that method's params,
+validated when the reply arrives and again on confirm. Invalid ones are dropped with a line in the message. `confirm` calls the same handler as the API method.
+Answering, approving, merging, keys, settings and documents are **not** proposable: they are decisions, and the user takes them on their own screen.
+
+**Jobs** (`jobs.py`): `factory-graph job --id J --supervised`, at most 2 at a time, 600 s, 40 turns. One role run through the agent's `FallbackHarness`, no LangGraph. cwd is the project's integration worktree, access READ, empty diff.
+Input for `chat`: the last 30 messages (up to 60 000 characters), the project's open tickets and the last 10 finished ones as JSON, all marked as data.
+Outputs: `Output.REPLY` = `{text, proposals:{kind, params_json:str}[0..5]}` with `submit_reply`; `Output.PREFLIGHT` with `submit_preflight`. A failed job is shown with "retry"; there is no automatic resume.
+
+### 3.11 Merges
+
+| Method | Params | Result | Errors |
+|---|---|---|---|
+| `merge.status` | `{project_id}` | `MergeStatus` (recomputed from git) | |
+| `merge.prepare` | `{project_id}` | `Merge` | `MERGE`, `BAD_STATE` if one is being prepared |
+| `merge.apply` | `{ticket_id, merge_sha}` | `Merge` | `MERGE`, `BAD_STATE`, `CONFLICT` if the sha differs |
+| `merge.discard` | `{ticket_id}` | `{}` | `BAD_STATE` |
+
+### 3.12 Notifications
+
+`notice` codes: `ticket_done`, `ticket_needs_you`, `ticket_failed`, `providers_unavailable`, `project_paused`, `merge_ready`; params are ids, the title and the project name.
+The bridge says `notify: true` in `hello` and shows them with `tauri-plugin-notification`. When no such client is connected the service runs `notify-send -a factory-graph -- TITLE BODY` if it exists. Off with `service.notify = false`.
+On desktop the plugin has no actions, so a click does not open the ticket.
+
+## 4. Pipeline as data
+
+### 4.1 Document
+
+```
+PipelineDoc {schema:1, id, name, kind:"work"|"research"|"merge", nodes:Node[], edges:Edge[], fixer:id?,
+             limits:{build_rounds:1..10, conflict_rounds:0..5}, layout:{id:{x,y}}}
+Node  = {id, type:"agent", agent, optional:bool, group:id?}
+      | {id, type:"group", label}
+      | {id, type:"checks"} | {id, type:"question", text} | {id, type:"approval"}
+      | {id, type:"condition", test:{field, op, value}}
+      | {id, type:"merge"} | {id, type:"integrate"} | {id, type:"report"}
+Edge  = {from, on, to}
+```
+
+Ids match `[a-z][a-z0-9-]{0,31}`. At most 40 nodes. The entry is the only node without incoming edges. `layout` is not part of the hash.
+
+| Node | Outcomes (`on`) | Notes |
+|---|---|---|
+| agent, output plan or report | `ok` | |
+| agent, output verdict | `accept`, `reject` | |
+| group | `accept`, `reject` | members carry `group` and have no edges |
+| checks | `pass`, `fail` | runs the **project's** checks; no commands in the document |
+| condition | `yes`, `no` | |
+| question | `answered` | the answer goes to every later role as guidance |
+| approval | `approved`, `rejected` | same gate as manual mode, also in automatic mode |
+| merge (kind `merge` only, entry) | `clean`, `conflict` | |
+| integrate (kinds `work`, `merge`) | `conflict` | id must be `integrate`; stands for commit, sync, integrate |
+| report (kind `research`) | none | terminal |
+
+Condition tests: `template in [..]`, `priority in [..]`, `planned in [role..]`, `round gt n`, and after checks also `changed_files any_glob [..]` (`fnmatchcase`, `*` crosses `/`) and `diff_chars gt n`. One test per node; chain nodes for and/or.
+
+`optional: true`: the node runs only when the plan lists its agent's base role. `fixer` is the write agent that gets everything the drawing does not show: conflict markers and other
+`WorktreeRepairable` errors, an approval rejected at the implicit gate, and changes to a built ticket.
+
+Failures, limits, invalid verdicts, round limits and the `ask` node are engine behaviour and are not drawn.
+
+### 4.2 Validation (`pipeline.py`, pure, no I/O)
+
+`validate(doc, agents) -> list[Issue]` and `compile(doc, agents) -> Compiled`. "W" is the set of agent nodes with write access. Each rule is a graph search and has a negative test.
+
+| Rule | Statement | Gives |
+|---|---|---|
+| V1 | Strict schema; ids unique and not reserved (`prepare`, `commit`, `sync`, `ask`, `finish`, `lead`) | |
+| V2 | One entry. `work`: an agent with base role `lead`, the only one. `merge`: the `merge` node. One terminal, matching the kind | |
+| V3 | Every node has exactly the edges of its outcomes; targets exist; group members have none and are not targets; all nodes reachable; the terminal reachable from every node | no dead end |
+| V4 | `work`, `merge`: exactly one `checks`; `fixer` in W, not optional. `research`: W empty, no `checks`, no cycle. No node in W is optional or in a group | |
+| V5 | Without W the graph has no cycle | every loop spends a build round, and rounds are bounded |
+| V6 | Without `checks`, no verdict, approval or terminal node is reachable from the entry or from W | checks run after every write, before every verdict |
+| V7 | Let R be the non-optional nodes with base role `review`, and groups that contain one. Without R, the terminal is unreachable from `checks` | a review on every path |
+| V8 | From the target of any `reject`, `rejected`, `fail` or `conflict` edge, the terminal is unreachable without W | a "no" always leads to new work |
+| V9 | A group has 2 to 6 members, all agents with read or verify access and output verdict or report, at least one verdict | |
+| V10 | Every agent exists and is valid; access <= base role; no agent is used both in W and for a verdict | no self review |
+| V11 | Limits in range; tests use a field available at that point | |
+
+Warnings (not blocking): an agent with one model (no fallback), no `qa` or `security` node, an unused agent. Validation runs in `pipeline.save`, in `project.*` and again in the worker when the ticket starts. Invalid at start: the ticket is `failed` with the issues, nothing has run.
+
+**Runtime guard.** The proof does not rest on validation. `_commit_node` raises, whatever the document says, unless for `approved_tree`:
+
+1. it equals `checked_tree`, and the checks passed or none are configured;
+2. every verdict node in `Compiled.must_accept` (those the terminal cannot be reached without), minus optional ones not planned, has an accept for exactly that tree;
+3. no recorded verdict for that tree is anything but an accept;
+4. at least one accept is from base role `review`, by an agent id not in `state["builders"]` (agents that ran with write access in this generation);
+5. when approval is required, `state["approval"]["tree"]` is that tree.
+
+`Workspace.commit(expected_tree)` then refuses any other tree. After a clean merge with the integration tip, invariant 2 applies as today.
+
+### 4.3 Compiling to LangGraph
+
+`build_graph(deps, checkpointer, pipeline: Compiled = CLASSIC)`. LangGraph nodes: `prepare`, one per document node that is not a group member, `approval`, `commit`, `sync`, `integrate`, `ask`, `finish`.
+All edges are `add_conditional_edges` with one routing function and the full target map.
+
+| Document | Existing function |
+|---|---|
+| agent `lead` | `_plan_node`; its state key stays `"lead"` |
+| agent, report, not in W | `_report_node` before checks, `_report_via_task` after |
+| agent in W | `_build_node(deps, state, key)` |
+| agent, verdict | `_verdict_node` |
+| checks, integrate | `_checks_node`; `_commit_node`, `_sync_node`, `_integrate_node` |
+| merge | `_merge_node`: calls `_sync_node`, then forces `checks_mode = "review"`; `up_to_date` and `merged` give `clean` |
+| group, condition, question, approval | new: `_group_node`, `_condition_node`, `_question_node`, `_approval_node` |
+
+The state is keyed by **node id** where it was keyed by role (`verdicts`, `reports`, `attempts`, `invalid`, `notes`, session ids). In `classic` they are the same strings. `RoleRequest.role` is the node key; `GraphDeps.roles`, `prompt_for`,
+`harness_for` and `model_for` are looked up by it, and `App.graph_deps` maps key to agent.
+
+Each document node returns `outcome` in its updates. The router:
+
+```python
+def route(state, node):
+    if state.get("ask"): return "ask"
+    if state.get("redirect"): return state["redirect"]              # section 8
+    if state.get("worktree_repair"): return pipeline.fixer
+    if state.get("outcome") == "again": return node                 # invalid verdict, first time
+    return resolve(pipeline.edges[node, state["outcome"]], state)
+
+def resolve(target, state):                                          # terminates: W is never skipped, and V5
+    while (step := skipped_outcome(target, state)) is not None:
+        target = pipeline.edges[target, step]
+    return engine_entry(target, state)                               # "integrate" -> "approval" if required, else "commit"
+```
+
+`skipped_outcome`: an optional agent that is not planned; a verdict node with an accept for `state["tree"]`; a report node after checks that has a report for that tree; a group whose members are all skipped; an approval for that tree.
+This is `_next_pre` and `_next_verifier` in general form. After `checks` in mode `merge` with configured checks the router goes to the engine's `integrate`, as today.
+
+New `GraphState` keys, all read with `.get` so old checkpoints load: `outcome`, `redirect`, `changes`, `change_ids`, `builders`, `rejections`, `approval`, `answers`, `kind`, `template`, `priority`, `assumptions`, `reported_tree`.
+`recursion_limit` becomes 2000 (40 nodes, 10 rounds). It is a safety net, not the bound.
+
+Several nodes in W: each entry adds 1 to `round`; the limit is `build_rounds * len(W)`.
+
+### 4.4 Groups
+
+`_group_node`: `tree = snapshot()`, which must equal `state["tree"]`; start one **daemon thread** per member that is not skipped, with exactly the request a sequential node would build; the main thread waits on a queue, so
+SIGTERM interrupts it at once; when all have ended, take the snapshot again. Then, first match wins:
+
+1. A snapshot differs: `ask` kind `tree_changed`, naming all members that ran.
+2. Any valid reject: outcome `reject`, **one** feedback entry that joins `_format_findings` of every rejecting member in document order; `rejections += 1`. Limits or failures of the others do not matter: they run again on the new tree.
+3. Any LIMIT: raise `ProvidersUnavailable`, reasons joined, `permanent` if any of them is. The state is not saved, but finished members return their stored result when the node re-runs with the same session ids, without a model call.
+4. Any FAILED or TIMEOUT: store the accepts, bump `attempts` of the failed members, `ask` kind `retry` with all of them. After the answer only they run.
+5. An invalid verdict: store the accepts, count in `invalid`; first time outcome `again`, second time `ask`.
+6. Otherwise outcome `accept`; `approved_tree` is set if a review member accepted.
+
+The members share harness objects and the workspace. `GitWorkspace` keeps per-call state (`_scope_depth`, `_driver_cache`), so `_TrackingWorkspace` serialises every method with one `RLock`, held until an `export` closes. `follow_ups` are added by the main thread after the join.
+
+### 4.5 Built-in documents (`src/factory_graph/pipelines/*.json`)
+
+`default` (kind `work`):
+
+```json
+{"schema": 1, "id": "default", "name": "Default", "kind": "work", "fixer": "build",
+ "limits": {"build_rounds": 3, "conflict_rounds": 2}, "layout": {},
+ "nodes": [
+  {"id": "plan", "type": "agent", "agent": "lead", "optional": false},
+  {"id": "product", "type": "agent", "agent": "product", "optional": true},
+  {"id": "architect", "type": "agent", "agent": "architect", "optional": true},
+  {"id": "design", "type": "agent", "agent": "design", "optional": true},
+  {"id": "build", "type": "agent", "agent": "build", "optional": false},
+  {"id": "checks", "type": "checks"},
+  {"id": "release", "type": "agent", "agent": "release", "optional": true},
+  {"id": "verify", "type": "group", "label": "Verify"},
+  {"id": "qa", "type": "agent", "agent": "qa", "optional": false, "group": "verify"},
+  {"id": "security", "type": "agent", "agent": "security", "optional": false, "group": "verify"},
+  {"id": "review", "type": "agent", "agent": "review", "optional": false, "group": "verify"},
+  {"id": "integrate", "type": "integrate"}],
+ "edges": [
+  {"from": "plan", "on": "ok", "to": "product"}, {"from": "product", "on": "ok", "to": "architect"},
+  {"from": "architect", "on": "ok", "to": "design"}, {"from": "design", "on": "ok", "to": "build"},
+  {"from": "build", "on": "ok", "to": "checks"},
+  {"from": "checks", "on": "pass", "to": "release"}, {"from": "checks", "on": "fail", "to": "build"},
+  {"from": "release", "on": "ok", "to": "verify"},
+  {"from": "verify", "on": "accept", "to": "integrate"}, {"from": "verify", "on": "reject", "to": "build"},
+  {"from": "integrate", "on": "conflict", "to": "build"}]}
+```
+
+`release` runs before the group because the reviewer reads its report. QA and security always run here, as the plan asks; set `optional` to let the lead choose.
+
+`classic` is the same without the group: `checks → qa → security → release → review → integrate`, each `reject → build`, `qa` and `security` optional. It is today's graph.
+
+`devops` (kind `merge`):
+
+```json
+{"schema": 1, "id": "devops", "name": "DevOps", "kind": "merge", "fixer": "resolver",
+ "limits": {"build_rounds": 3, "conflict_rounds": 2}, "layout": {},
+ "nodes": [
+  {"id": "merge", "type": "merge"},
+  {"id": "resolver", "type": "agent", "agent": "resolver", "optional": false},
+  {"id": "checks", "type": "checks"},
+  {"id": "verify", "type": "group", "label": "Verify"},
+  {"id": "tester", "type": "agent", "agent": "merge-tester", "optional": false, "group": "verify"},
+  {"id": "reviewer", "type": "agent", "agent": "merge-reviewer", "optional": false, "group": "verify"},
+  {"id": "integrate", "type": "integrate"}],
+ "edges": [
+  {"from": "merge", "on": "clean", "to": "checks"}, {"from": "merge", "on": "conflict", "to": "resolver"},
+  {"from": "resolver", "on": "ok", "to": "checks"},
+  {"from": "checks", "on": "pass", "to": "verify"}, {"from": "checks", "on": "fail", "to": "resolver"},
+  {"from": "verify", "on": "accept", "to": "integrate"}, {"from": "verify", "on": "reject", "to": "resolver"},
+  {"from": "integrate", "on": "conflict", "to": "resolver"}]}
+```
+
+`research`: `investigate` (agent `researcher`) → `report`. Terminal `report` checks that the snapshot equals the base tree and sets `reported_tree`; `outcome()` returns `("reported", tree)`. The worker then removes the worktree with
+`Workspace.drop_unchanged(ws)`, which refuses if HEAD moved or anything changed. Agents have no network, so research covers the repository only.
+
+### 4.6 Versions
+
+- A **bundle** is `{"pipeline": doc without layout, "agents": {id: AgentDoc}, "skills": {id: text}}`, as canonical JSON (`sort_keys`, separators `,` `:`, `ensure_ascii=False`), hash = sha256 hex. Stored in `documents`, never updated.
+- The worker resolves the project's pipeline at the ticket's **first claim**, validates it, stores the bundle and `tickets.pipeline_hash`. Later edits do not touch the ticket.
+- Frozen by the bundle: pipeline, base roles, access, prompts, skills. **Read live** from the agent document: `models`, `escalation`, `escalate_after`, `effort`, `timeout_s`, `max_turns`, so a user can fix "no key" or "unknown model" and go on. If the agent is gone or its role changed, the frozen values are used.
+- `pipeline_hash IS NULL` with an existing checkpoint: a ticket from before this version. It runs on `classic`.
+- A retry that starts a new generation takes the current version.
+
+### 4.7 Escalation and fallback
+
+- Fallback is `FallbackHarness` as today. A LIMIT marks the whole *provider* down, so a fallback only helps with a **different provider**. Defaults change to: `build` and `release` = `opencode-go/deepseek-v4.1-flash`, `claude-code/sonnet`; `qa` and `product` = `opencode-go/glm-5.3`, `claude-code/sonnet`; `design` = `opencode-go/qwen3.7-plus`, `claude-code/sonnet`.
+- `state["rejections"]` counts rejections in a row by verifiers or by the user; failed checks do not count. An accept does not reset it, so two rejections by the user count too; a new generation starts at 0. At `escalate_after` (default 2) the write agent runs with the chain `escalation + models`.
+  `GraphDeps` gains `escalated_harness_for: Callable[[str], Harness | None] = lambda key: None`. Default for `build`: `["claude-code/opus"]`.
+- Each round is a fresh session, so changing the model needs no handover.
+
+### 4.8 Existing tests
+
+`tests/test_graph.py` and `test_graph_crash.py` run unchanged, because `build_graph` defaults to `classic`. In the same work package, tests that do not check the verifier order are parametrised over `[classic, default]`.
+These differ on `default`, by design: `test_every_optional_role_runs_in_fixed_order`, `test_happy_path_only_roles_the_plan_picks` (QA and security always run), and the count of verifier runs in
+`test_verifier_reject_sends_findings_to_fresh_build_and_reruns_all_verifiers`. They stay on `classic`, and `test_pipeline_default.py` covers the new order.
+
+## 5. Agents as documents
+
+`Look = {head:"round"|"square"|"long", hair:"none"|"short"|"parted"|"curly"|"long"|"bun"|"mohawk",
+gear:"none"|"helmet"|"visor"|"loupe"|"beret"|"headset"|"cap"|"goggles"|"pencil"|"glasses",
+shirt:"plain"|"stripes"|"band"|"sash"|"halves"|"hoops", face:"calm"|"smile"|"stern"|"moustache"|"beard",
+skin:0..5, hairColor:0..5, colorA:0..11, colorB:0..11}`: a painted table-football figure drawn by `ui/src/crew/Figure.tsx`.
+
+```
+AgentDoc {schema:1, id, name, look:Look, personality:str (0..120), role:<base role>, prompt:str?,
+          models:"provider/model"[1..5], escalation:str[0..3], escalate_after:1..5, effort:"low"|"medium"|"high"|"xhigh"|"max"|null,
+          access:"read"|"verify"|"write", timeout_s:60..14400, max_turns:1..500, skills:id[0..4]}
+```
+
+- **Base role** fixes the output type and the highest access (`ROLE_OUTPUT`, `ROLE_DEFAULT_ACCESS`). `access` may only lower it; W agents must have `write`. New base roles: `chat` (read, `REPLY`) and `intake` (read, `PREFLIGHT`); they cannot be used in a pipeline.
+- **Identity** (name, look, personality) is only shown. It never enters the prompt, so a joke in a card cannot change the work. Figures are drawn from `look`; no image files.
+- **Instructions** sent = `contract.md` (always, not editable) + (`prompt` or the built-in `prompts/<role>.md`) + skills. `prompt` is Markdown up to 32 KiB, no variables: the task text is built by the engine.
+- **Built-in agents** are in `agents/builtin.json`: the nine roles, `researcher` (base `architect`), `resolver` (`build`), `merge-tester` (`qa`), `merge-reviewer` (`review`), `chat`, `intake`. Their models, effort, access and limits come from `[roles.<base role>]`. A file `agents/<id>.json` replaces the built-in one completely.
+
+**Skills.** `skills/<id>/SKILL.md`: YAML front matter with `name` and `description` (only `key: value` lines are parsed; other keys are ignored), then Markdown, up to 64 KiB. Only this file is imported; scripts and references of the skill are not copied, and the preview says so.
+The full text is appended to the instructions under a fixed heading that says it is guidance and cannot change access, scope or verdict rules. Total per agent up to 96 KiB. An imported skill is untrusted: the user sees its whole text before accepting. Access is enforced by code either way.
+
+**What lives where**
+
+| Place | Content |
+|---|---|
+| `config.toml` (+ `defaults.toml`) | providers, harnesses, `[harness]`, `[roles.*]` (defaults of built-in agents; gains `escalation`, `escalate_after`), `[sandbox]`, `[limits]`, `[git]`, `[repos.*]` (CLI use, only for repos without a project), new `[service]` (`max_parallel = 2`, `event_days = 30`, `notify = true`) and `[default_pipelines]` (`work`, `research`, `merge`) |
+| `settings.json` | the same structure, only the paths of 3.4 and `providers.*` |
+| documents | projects, agents, pipelines, skills |
+| `queue.db` | everything that changes by itself: tickets, runs, paused flags, chat, merges |
+
+Merge order: `defaults.toml` < `settings.json` < `config.toml`. A path present in `config.toml` is reported as `pinned` and is read-only in the UI. The merged result goes through `config._build_config`, so there is one validator.
+`docstore.py` reads documents with `O_NOFOLLOW`, regular files only, up to 1 MiB, file name = id; writes them atomically with 0600; compares `base_hash` under a lock file. A broken file is listed with its issues and does not stop the service.
+
+## 6. Integration, approval, try, merge
+
+### 6.1 Branches and worktrees
+
+- Tickets land on `integration_branch` with the existing compare-and-swap. `_Record` gains `integration_branch`, set at `prepare` and used by all methods, so one `GitWorkspace` serves several projects and an edit does not move a running ticket. `GitWorkspace(state_dir, integration_branch, branch_for: Callable[[Path], str] | None = None)`.
+- The integration worktree `<state>/integration/<project_id>` is **detached** at the integration tip. Detached because `integrate` rightly refuses a branch that is checked out anywhere. It is what the user opens to see finished work and what chat and preflight read. It has no ignored files, so no local secrets.
+- `integration.py: refresh(project)` runs after `claim.done`, after `merge.apply` and on `project.add`: save local edits under `refs/factory-graph/discarded/` (existing mechanism), then check out the new tip. Ignored files stay. An error becomes an event and never undoes `done`.
+- `integration.py: follow_target(project)` runs before a new work ticket gets its worktree: if the integration tip is an ancestor of the target tip, fast-forward the integration branch to it. Otherwise agents would work on a base without the user's own commits. If the two diverged, do nothing; the next merge joins them.
+
+### 6.2 Approval gate
+
+Required when the project's mode is `manual` when the gate is reached (`GraphDeps.approval_required: Callable[[], bool] = lambda: False`), or when the document has an `approval` node. `_approval_node`: if `state["approval"]["tree"] == approved_tree == snapshot()`, outcome `approved`; else `ask` with
+`{"kind": "approval", "context": {"tree", "files", "node"}}`. `ask` stays the only node with `interrupt()`.
+
+The answer row becomes `{interrupt_id, text, decision?: "approve"|"reject"}`, and the worker resumes with `{"decision", "text"}` when `decision` is there. From the CLI, for this kind, `approve` approves, `abandon` abandons, and any other text rejects with that feedback.
+
+- Approve: `approval = {"tree": <tree of the question>}`, back to `approval`, which checks the snapshot again. Changed: `checks`.
+- Reject: feedback `The user rejected the result: ...`, verdicts and approval cleared, `rejections += 1`, `round_limit = max(round_limit, round + 1)` so the user's own request never dies at the limit; go to the `rejected` edge or the `fixer`.
+
+### 6.3 Try the result (`trial.py`)
+
+`ticket.try` while the approval question is open exports `context.tree` with `Workspace.export` into `<state>/try/<ticket_id>/` (replaced each time, deleted with the ticket's worktree or after 7 days). It has no `.git`, so git there starts nothing.
+With `run: true` the project's `try_command` runs in that copy under `SandboxRunner` with write access, network only if `try_network`, for at most 30 minutes; output goes to `try` events. One try per project. A server is reachable on localhost only with `try_network`. Programs with a window do not work in the sandbox:
+the user opens the folder and runs them, and the UI says that this runs unreviewed-by-you code with their permissions.
+`SandboxRunner` gains `argv(command, cwd, access) -> list[str]`, so the service can stream the process.
+
+### 6.4 Merge tickets
+
+`merge.prepare`: integration tip `I`, target tip `T`. `I` an ancestor of `T`: error `nothing`. Otherwise insert a ticket (`kind = 'merge'`, priority high, `start = 'now'`) and a `merges` row. It takes its turn in the project like any ticket, so the integration branch cannot move meanwhile.
+
+`mergeflow.MergeWorkspace` implements `Workspace` over `GitWorkspace`, so `graph.py` and `worker.py` need no merge code:
+
+| Method | Meaning for a merge ticket |
+|---|---|
+| `prepare` | worktree and branch `factory/<ticket_id>` from `I`; the record's `integration_branch` is the **target** |
+| `merge_integration`, `diff`, `commit` | inherited: merge `T` in, diff against `T`, conclude the merge |
+| `integrate` | `T'` = current target tip. Not an ancestor of HEAD: `moved` (the engine syncs again, bounded). Else CAS `refs/factory-graph/merge/<ticket_id>` to HEAD and return `integrated`. **Does not touch the target.** |
+| `is_integrated` | the proposal ref is that sha and it descends from `I` and `T'` |
+| `cleanup` | removes worktree and branch; the ref keeps the commit |
+
+State for this kind starts with a synthetic plan (summary, `commit_message = "Merge <target> into <integration>"`, no roles). The large-diff question is skipped: the parts were reviewed one by one.
+`GitWorkspace.merge_integration` already commits a clean merge, and `commit` returns HEAD when the tree is HEAD's and no merge is pending, so a clean merge needs no special case; `commit_message` is used only after a conflict or a fix. After `claim.done` the worker sets `merges.state = 'ready'`, `merge_sha`, and emits `merge_ready`.
+
+### 6.5 The user's click
+
+`merge.apply`, serialised per project, all git through the safe helper (hooks, filters and drivers off):
+
+1. `T` = target tip now. `merge_sha` is an ancestor of `T`: already merged, success. `T` is not an ancestor of `merge_sha`: state `stale`, reason `target_moved`; the UI offers `merge.prepare` again.
+2. Target not checked out in any worktree: `update-ref refs/heads/<target> <merge_sha> <T>` (compare-and-swap). Lost race: go to 1, at most 3 times.
+3. Target checked out at `P`: refuse with `in_progress` if `P` has a merge, rebase, cherry-pick or bisect in progress or an `index.lock`; refuse with `dirty` and the files if tracked files differ from HEAD or the index. Else
+   `git merge --ff-only <merge_sha>` in `P`. Git itself refuses to overwrite untracked files; that becomes `untracked` with the files.
+4. Read the ref again; only if it is `merge_sha`, state `merged`. Then fast-forward the integration branch to `merge_sha` if its tip is an ancestor, and `refresh`.
+
+| `reason` | Extra data | Recovery |
+|---|---|---|
+| `nothing`, `no_target` | | |
+| `target_moved` | | prepare again |
+| `dirty`, `untracked`, `in_progress` | `files`, `path`, `command` = `git -C <P> merge --ff-only <merge_sha>` | the user cleans up and clicks again, or runs the command; `merge.status` then sees it and sets `merged` |
+| `failed` | git's message, redacted | |
+
+The checkout is never stashed, reset or forced. `blocked` in `MergeStatus` runs the checks of steps 1 and 3 without changing anything, so the UI can warn before the click.
+
+## 7. Claude Code harness for all roles
+
+### 7.1 Parts
+
+- `harness/mcp_relay.py`: standard library only, started as `python -I -S mcp_relay.py SOCKET`. Connects, copies stdin to the socket and the socket to stdout, exits when either ends. No logic.
+- `harness/mcp_server.py`: `ToolServer(toolbox, specs, ready: threading.Event)`, in our process, over the socket.
+- `harness/claude_code.py`: process, stream parsing, sessions, status mapping.
+
+Per run: private directory `$XDG_RUNTIME_DIR/factory-graph/mcp-<random>/` (0700; fallback `tempfile.mkdtemp`) with the socket `s`, `mcp.json`, the system prompt file and an **empty subdirectory `cwd`**. Not in the state dir: a Unix socket path is limited to 108 bytes.
+The server checks `SO_PEERCRED`, accepts **one** connection and closes the listener. Everything is removed at the end.
+
+```json
+{"mcpServers": {"factory": {"type": "stdio", "command": "<sys.executable>", "args": ["-I", "-S", "<relay>", "<socket>"],
+ "env": {}, "alwaysLoad": true, "timeout": 3600000}}}
+```
+
+`timeout` = `request.timeout_s * 1000`. It also raises Claude Code's idle limit for stdio servers (30 minutes by default). `alwaysLoad` because MCP tools are otherwise deferred behind tool search.
+
+argv: `claude -p --output-format stream-json --verbose --model M [--effort E] --restricted --strict-mcp-config --mcp-config F --tools "" --allowedTools mcp__factory__* --permission-mode dontAsk --permission-prompts none --disable-slash-commands
+--no-chrome --no-session-persistence --max-turns N --append-system-prompt-file F --json-schema S`; prompt on stdin.
+Environment: the existing allowlist, plus `ENABLE_TOOL_SEARCH=false`, `MAX_MCP_OUTPUT_TOKENS=60000` and `CLAUDE_CODE_MCP_AUTO_BACKGROUND_MS=0`, set by us.
+
+The model finishes with `StructuredOutput` as today; `submit_*` tools are not offered here, and pydantic validates the result again. `git_diff` is a tool now, so the diff is no longer pasted into the prompt. `_ENVIRONMENT_NOTE` changes accordingly.
+`capabilities()`: `max_access=WRITE`, `sandboxed=True`. `config.py` drops its "claude-code requires read access" rule.
+
+### 7.2 Protocol subset
+
+Newline-delimited JSON-RPC. Recorded from 2.1.358:
+
+| From Claude | We answer |
+|---|---|
+| `server/discover` (id is a string) | error -32601; it then falls back to `initialize` |
+| `initialize` `{protocolVersion: "2025-11-25", ...}` | `{protocolVersion: <same if known, else "2025-11-25">, capabilities: {tools: {}}, serverInfo: {name: "factory", version}}` |
+| notifications (no `id`) | nothing |
+| `ping` | `{}` |
+| `tools/list` | `ToolBox.specs()` without the finishing one: `{name, description, inputSchema}`; no cursor |
+| `tools/call` `{name, arguments, _meta}` | wait for `ready` (10 s), `ToolBox.call`; `{content: [{type: "text", text}], isError}` |
+| anything else | error -32601 |
+
+Calls run one at a time, in order. A line over 4 MiB or invalid JSON closes the connection. Tool results are capped at 30 000 characters, under Claude Code's 50 000 limit for saving a result to a file.
+
+### 7.3 Stream checks
+
+`proc.stream(argv, *, env, cwd, timeout_s, stdin, on_line: Callable[[bytes], bool], max_line=10 MiB, max_output=64 MiB) -> ProcResult`: like `run`, but calls `on_line` for each stdout line; `False` kills the group.
+
+On `system/init`, before `ready` is set, **all** must hold: `set(tools) == {"mcp__factory__" + spec.name ...} | {"StructuredOutput"}`; `mcp_servers` is exactly one entry, `factory`, `connected`; no `mcp_server_errors`; `permissionMode == "dontAsk"`.
+Otherwise kill, FAILED, "claude started with unexpected tools" and the names. No tool call has run, because `ready` was not set. A missing server is FAILED too: a role without tools would only guess. `plugins` and `agents` list built-in entries and are not checked: without tools they do nothing.
+Later, a `tool_use` with a name outside that set: kill, FAILED.
+
+`assistant` text blocks become `text` progress. `thinking` blocks are dropped. Managed (administrator) settings still apply by design of Claude Code; `doctor` warns when `/etc/claude-code/` exists.
+
+### 7.4 Sessions, crash and resume of a write role
+
+`sessions/<id>.json` becomes `{"state": "running"|"finished", "notes": [...], "result": {...}|null}`; a file without `state` is an old finished one.
+
+1. Write `running` before starting `claude`.
+2. Before a tool call with an effect (`write_file`, `edit_file`, `delete_file`, `run_command` with write access) append the note `about to: ...`; after it, replace it with `ToolOutcome.note`. Atomic, fsync, before the answer goes out.
+3. Finished: store the result, as today (not for LIMIT or TIMEOUT).
+4. Same id again: `finished` returns the result. `running` means our process died, and `claude` died with it (PDEATHSIG). Start a new `claude` with the task plus the same handoff the native harness writes: recorded work, an unfinished `about to` marked "outcome unknown", "check git_diff first; do not redo finished work".
+
+That is rule 3 as the native harness keeps it across segments: effects are not repeated blindly, and there is never a second process on the worktree. Claude's own session files are not used: they would put the transcript in the user's home.
+
+### 7.5 Failure mapping
+
+| Seen | Status |
+|---|---|
+| binary missing, exit 125/127, unknown option | LIMIT, permanent |
+| not a claude.ai login | LIMIT, permanent |
+| `result.is_error` with `api_error_status` 401, 403, 404 | LIMIT, permanent |
+| same with 402, 429, >= 500, or the known limit text | LIMIT |
+| process ended without `result`; last `system/api_retry` error was `rate_limit`, `overloaded`, `server_error` or `billing_error` | LIMIT; `authentication_failed`: permanent |
+| init check failed, unexpected tool, relay never connected | FAILED |
+| `result.subtype` other than `success` (for example max turns), no valid `structured_output`, no `result` | FAILED |
+| wall clock | TIMEOUT, group killed |
+
+Usage from `result.usage`: input = `input_tokens + cache_creation_input_tokens`.
+
+## 8. Changes to a running ticket
+
+`ticket.change` writes a `changes` row. **The engine applies it at the start of the next node**, in one place, the node wrapper. "At the end of the stage" is that; "now" is the same after an interrupt.
+
+```python
+pending = deps.changes.pending(ticket_id)          # not in state["change_ids"]; default port returns ()
+if pending and node not in ("ask", "finish"):
+    if node in ("commit", "sync", "integrate") or (node == "checks" and state["checks_mode"] == "merge"):
+        spin_off(pending)                          # new tickets; then run the node normally
+    elif node in ("prepare", entry):  state = with_changes(state, pending)                   # run the node with them
+    elif not state["round"]:          return redirect(state, pending, entry)                 # "added": plan again
+    else:                             return redirect(state, pending, pipeline.fixer)        # "reopened"
+```
+
+- `redirect` does not run the node. It adds the texts to `state["changes"]` and `change_ids`, clears `verdicts`, `approval`, `approved_tree`, sets `checks_mode = "review"`, bumps `attempts` of the target (a new session: the old one never saw the change), and for `fixer` adds a feedback entry and `round_limit = max(round_limit, round + 1)`. Every path to `integrate` then goes through checks and verdicts again (V5 to V8).
+- `_ticket_text` ends with `Changes requested by the user:`, so plan, build and every verifier judge against them.
+- Rows are marked `applied` after the checkpoint exists: the worker compares `change_ids` with the table after each step and at start. A crash in between repeats only the marking.
+- `spin_off` calls `queue.add_change_ticket(ticket_id, change_id, text)`: same project and priority, `parent_id` set, dedupe key `change:<id>`, not counted in `followups_per_ticket`, `start = 'now'` if the parent has it. The row becomes `moved`.
+
+| Ticket when the user sends it | What happens |
+|---|---|
+| `queued`, never claimed | applied to the ticket at once, effect `added` |
+| `queued`, `running`, or `failed`/`cancelled` and later retried | pending, applied as above; `predicted` comes from `stage` |
+| `needs_you` | pending until the question is answered; at an approval the UI offers "reject with this text" instead |
+| `done`, or `running` at commit or later | new ticket |
+
+`now: true` on a running ticket also sets `start = 'now'` and interrupts. A new generation starts with all earlier changes in its initial state. When a graph finishes with pending rows, the worker spins them off before closing the claim.
+
+## 9. Threat model of the new surfaces
+
+Same user, other programs: out of scope, as in the README (they can read our memory). What matters is content written by a model, a repository or a stranger.
+
+| Surface | Threat | Required mitigation |
+|---|---|---|
+| Socket | other users | 0700 directory, 0600 socket, `SO_PEERCRED` |
+| | a command of an agent connects and approves its own work | `/run` is not in the sandbox; paths rule of 0.3; service refuses `mode = "off"`; test: from a sandboxed command with network on, the socket cannot be reached |
+| | huge or slow messages | caps of 3.1, 30 s write timeout |
+| | a web page talks to it | no TCP port |
+| Keys | read back, logged, sent elsewhere | 1.4; params of `key.set` are never logged; key cleared when `base_url` changes; test: a canary key set over the API appears in no file, log, event, argv or child environment |
+| Import | more access, new commands, other providers | the format cannot carry commands, network, paths or providers; access capped by role; full text of prompts and skills in the preview; `preview_hash` |
+| | hostile file | strict models, 1 MiB, JSON only, ids by pattern (no paths), built-in ids refused |
+| Model text in the webview | script, remote image, look-alike UI | React text or `react-markdown` without raw HTML, `img` removed; lint rule against `dangerouslySetInnerHTML`; CSP below; bidi and control characters shown as escapes in diffs, commands and file names |
+| | links | only `http`/`https`, no credentials in the URL; the UI shows the full address before `open_link` |
+| | a question that asks for a key or password | text of a model is always framed as from the agent; keys are only typed in Settings |
+| Webview taken over | calls the API as the user | CSP, no remote content, fixed command and method allowlists, no shell, file or HTTP plugin, paths resolved by the service from ids. Remaining risk: it could press the user's buttons |
+| Chat | a repository tells the chat to propose something | proposals do nothing until confirmed, the card shows the full params, decisions are not proposable |
+| Try command | new code runs before the user approves | sandbox, no network by default, time limit, copy without `.git`; clear warning for running by hand |
+| Merge click | git in the user's checkout runs code of the merge | safe helper, `filter=` refused in the merged tree, no hooks; never forces, stashes or resets |
+| Notifications | markup or option injection | `--` before the text; control characters removed, `& < >` escaped, 120 characters |
+| Claude Code | gets a tool we did not give | exact match of the tool list, `ready` gate, empty cwd |
+| Relay socket | another process takes the place of the relay | 0700 directory, uid check, one connection |
+| Skills, prompts | talk a role out of its rules | contract first; access, verdict parsing and the commit guard are code |
+
+**Tauri** (2.x; the 3.0 alphas are not used). `tauri.conf.json`:
+
+```json
+{"app": {"withGlobalTauri": false, "security": {"capabilities": ["main"], "freezePrototype": true,
+ "csp": {"default-src": "'none'", "script-src": "'self'", "style-src": "'self'", "img-src": "'self'", "font-src": "'self'",
+         "connect-src": "ipc: http://ipc.localhost", "base-uri": "'none'", "form-action": "'none'", "frame-ancestors": "'none'"}}}}
+```
+
+- In the built app Tauri adds nonces to `style-src`, so `<style>` elements added at run time are blocked. Use CSS files or CSS modules, no CSS-in-JS. Test the *built* app for this; the dev server does not show it.
+- `build.rs` lists the commands with `AppManifest::commands`, because by default every registered command is open to every window. `capabilities/main.json` grants window `main` only the `allow-*` permissions of those commands.
+- Commands: `rpc(method, params)` (method in `methods.gen.json`, minus `system.path` and `system.hello`), `subscribe(params, channel)` (`tauri::ipc::Channel`), `unsubscribe`, `open_folder(kind, id)`, `open_link(url)`, `pick_repo()`, `pick_import()`, `save_export(kind, id)`, `start_service()` (fixed argv `systemctl --user start factory-graph.service`).
+- Plugins, used from Rust only: `single-instance` (registered first; focuses the window), `notification`, `opener`, `dialog`.
+- The bridge holds one connection, reconnects with backoff (0.5 s to 10 s) and resumes subscriptions from the last cursor.
+
+**UI**: React 19, Vite, `@xyflow/react` 13. Version 13 is not 12: `onNodesChange` gets a changeset (`changes.applyTo(nodes)`), `applyNodeChanges` is gone, unitless `fitView` padding is pixels, `elevateEdgesOnSelect` defaults to true. Groups are parent nodes (`parentId`, `extent: 'parent'`).
+The editor converts `PipelineDoc` to and from flow nodes in one pure, tested module; `PipelineDoc` is the state, React Flow is the view.
+
+**UI tests without WebKit driver**: `transport.ts` has two implementations, Tauri and a dev one. The dev one talks to a Vite plugin (`ui/dev/bridge.ts`, `apply: "serve"`, so never in a build) that forwards to a socket. It binds 127.0.0.1, requires a random token header, needs `FACTORY_GRAPH_DEV_SOCKET`, and refuses the default socket path. This is not an API port of the product.
+Chromium drives the real UI against a real service with `--harness demo`.
+
+## 10. Modules, owners and work packages
+
+### 10.1 Files (one owner each; "ext" = existing file, extended)
+
+| File | Owner WP | Content |
+|---|---|---|
+| `contracts.py` ext | WP1 | all contract changes of this document, in one go |
+| `config.py`, `defaults.toml` ext | WP1 | write for claude-code, fallbacks, escalation, `[service]`, `[default_pipelines]`, `chat`/`intake` roles, `settings.json` layer, path rule |
+| `proc.py` ext | WP2 | `stream`, `supervised_argv` |
+| `harness/claude_code.py` ext, `mcp_server.py`, `mcp_relay.py` | WP2 | section 7 |
+| `sandbox.py` ext | WP3 | path rule, `argv()` |
+| `db.py` new, `queue.py` ext | WP4 | schema, migration, `claim(id)`, `start`, answers with a decision, changes, change tickets |
+| `runlog.py` new; `harness/tools.py`, `native.py` ext | WP5 | section 2 |
+| `harness/demo.py` new | WP5 | scripted harness that really edits files, with delays; `[reject]`, `[question]`, `[limit]`, `[slow]` in the title choose the path |
+| `api/schema.py`, `api/server.py` new | WP6 | 3.1 to 3.3, all models, transport, subscriptions |
+| `keys.py` new, `secrets.py` ext | WP7 | 1.4 |
+| `service.py`, `scheduler.py`, `notify.py`, `unit.py` new | WP8 | 1.1 to 1.3, 3.12, retention |
+| `worker.py`, `app.py`, `cli.py` ext | WP9 | supervised worker, recorder wiring, bundle loading, `RLock`, job entry; later stages through this owner |
+| `docstore.py`, `projects.py`, `api/h_projects.py`, `api/h_tickets.py`, `api/h_system.py` new | WP10 | handlers for 3.4 to 3.7 |
+| `graph.py` ext | WP11, 16, 19 | **one engineer, in sequence** |
+| `gitflow.py`, `fake_workspace.py` ext, `integration.py`, `trial.py` new | WP12 | 6.1, 6.3 |
+| `ui/src-tauri/**` | WP13 | bridge |
+| `ui/src/{api,store,components}/**`, `ui/dev/**`, build setup | WP14 | foundation from UX.md 1 to 4 |
+| `ui/src/screens/{shell,project,ticket,settings}/**` | WP15 | |
+| `templates.py`, `jobs.py`, `chat.py`, `api/h_chat.py`, `prompts/{chat,intake}.md` | WP17 | |
+| `ui/src/screens/{new-ticket,chat}/**` | WP18 | |
+| `pipeline.py`, `pipelines/*.json` | WP19 | 4.1, 4.2, 4.5 |
+| `mergeflow.py`, `api/h_merge.py`, `prompts/{resolver,merge-tester,merge-reviewer}.md` | WP20 | 6.4, 6.5 |
+| `ui/src/screens/{pipeline,merge}/**` | WP21 | |
+| `agents.py`, `agents/builtin.json`, `skills.py`, `bundle.py`, `api/h_docs.py`, `api/h_providers.py` | WP22 | section 5, 3.8, 3.9 |
+| `ui/src/screens/agents/**`, import dialogs, provider screen | WP23 | |
+| `packaging/arch/**` | WP24 | |
+
+Handlers register with `@handler("ticket.create")` in their own module; `server.py` imports the list. So no two packages edit one dispatch table. A change to a file of another owner is a request to that owner, not an edit.
+
+### 10.2 Packages
+
+`->` is "needs". Each package brings its tests; `make test` stays green and offline.
+
+**Stage 1: a real ticket, write path, fallback**
+
+| WP | Needs | Accepted when |
+|---|---|---|
+| WP1 contracts and config | | old config files load; build on `claude-code/*` is accepted; build and every other role has two providers; `settings.json` < `config.toml`; each forbidden path is refused |
+| WP2 Claude harness | WP1 | with a stand-in `claude`: write, verify and read roles; extra tool, extra server or wrong mode in init is killed **before any tool call has an effect**; kill -9 of the worker in a write role, then resume with notes; each row of 7.5; a hostile `.claude/`, `.mcp.json`, `CLAUDE.md` in the repo change nothing. One small real run per access level with Haiku |
+| WP3 sandbox | WP1 | path rule; `argv()` equals what `run()` uses |
+| QA-1 | WP2, WP3 | one real ticket end to end (OpenCode Go builds, Claude reviews), and one with Claude as builder; security review of `secure`/quarantine and of the write path |
+
+**Stage 2: records, events, service, API**
+
+| WP | Needs | Accepted when |
+|---|---|---|
+| WP4 database and queue | WP1 | a real v0 file migrates with every row kept, twice is harmless, a newer version is refused; `test_queue.py` unchanged; claim by id; two processes cannot claim two tickets of one project |
+| WP5 progress and runs | WP1, WP4 | the same scripted work on native and Claude gives the same `tool` events; caps; canary key absent; a broken recorder does not fail a ticket; a resumed run is one row with `resumes = 1` |
+| WP6 API core | WP1 | every method has params, result and errors; generated files match; oversize, wrong uid, malformed and out-of-order cases; a slow reader does not grow service memory; reconnecting from a cursor misses and repeats nothing |
+| WP7 keys | WP1 | fake `secret-tool`: value only on stdin; env file rules; canary test of section 9 |
+| WP8 service | WP4, WP6, WP7 | second instance exits 4; 2 projects in parallel, 1 ticket each; pause, hold, manual mode; kill -9 of a worker and of the service lose nothing; crash loop pauses the project |
+| WP9 worker and CLI | WP4, WP5 | supervised mode, exit codes, SIGTERM releases within 2 s in a role; `test_worker.py`, `test_cli.py` and `test_e2e.py` unchanged |
+| WP10 handlers | WP5, WP6, WP8, WP9 | a script drives add project, create, start, watch, answer, diff over the socket with `--harness demo` |
+
+**Stage 3: app**
+
+| WP | Needs | Accepted when |
+|---|---|---|
+| WP11 graph: approval, escalation, recorder | WP5, WP9 | manual mode never commits without an approval of exactly that tree; editing the worktree after approval goes back to checks; reject reaches build; third build after two rejects uses the escalation chain; existing graph tests unchanged |
+| WP12 integration and try | WP4, WP3 | detached worktree follows the tip; local edits are saved, not lost; `follow_target` in the three cases (behind, diverged, equal); try runs in the sandbox and stops |
+| WP13 bridge | WP6 | unlisted method refused; reconnect resumes; second start focuses the first; no path accepted from the webview |
+| WP14 UI foundation | WP6 | tokens, components, both themes; dev bridge refuses the default socket |
+| WP15 main screens | WP13, WP14, WP10 | in Chromium against `--harness demo`: add a project, run a ticket live, answer, approve, reject; screenshots at 1100 and 1440 px; hostile text (HTML, links, bidi) is inert; the built Tauri app starts with no CSP error |
+
+**Stage 4: templates, chat, preflight, changes**
+
+| WP | Needs | Accepted when |
+|---|---|---|
+| WP16 graph: changes | WP11 | every row of section 8, plus: a crash between checkpoint and marking applies a change once; the interrupted build gets a new session with the change; a change after review invalidates the review |
+| WP17 jobs, chat, preflight | WP9, WP10, WP12 | nothing is created without `confirm`; invalid proposals dropped; edited params validated again; limits and failures visible |
+| WP18 screens | WP15, WP17 | write a ticket from the form with a gap and an assumption; the same from chat; change a running ticket both ways |
+
+**Stage 5: pipeline as data, merge, editor**
+
+| WP | Needs | Accepted when |
+|---|---|---|
+| WP19 pipeline and engine | WP16 | one negative test per rule V1 to V11; a property test: random valid documents with a random scripted harness never integrate without the guard's five conditions, and always end; existing graph tests pass on `classic`; a checkpoint made before the change resumes; section 4.4 case by case, with a kill in the middle of a group |
+| WP20 merge | WP12, WP19 | every row of 6.5 on real repositories, target checked out and not; a conflict resolved, checked and reviewed; the target ref does not move before `apply`; grep: no push, fetch, pull, stash or `reset` on the user's checkout |
+| WP21 screens | WP18, WP19, WP20 | draw a pipeline, see an issue on its node, save, use it in a ticket; an old ticket shows its own version; document to flow and back is the identity |
+
+**Stage 6: agents, skills, packaging, review**
+
+| WP | Needs | Accepted when |
+|---|---|---|
+| WP22 agents, skills, bundles, providers | WP19, WP7 | access above the role refused on save, on import and at start; preview shows every change; `CONFLICT` when something changed after the preview; live and frozen fields of 4.6 |
+| WP23 screens | WP21, WP22 | edit, duplicate, import with preview; set a key and never see it again |
+| WP24 package | WP13, WP8 | `makepkg` in a clean directory; the venv is built from `uv.lock` for the packaged Python minor version, with a matching `depends`; optional: `libsecret`, `libnotify` |
+| SEC | all | review of section 9 against the code: socket, import, keys, model text, write path, merge |
+
+**In parallel**: after WP1: WP2, WP3, WP4, WP6, WP7. Then WP5 with WP8, then WP9, then WP10. In stage 3: WP11, WP12, WP13, WP14 together, then WP15. In stage 4: WP16 with WP17. In stage 5: WP20 and WP21 after WP19. In stage 6: WP22 with WP24, then WP23.
+
+### 10.3 Order of landing and rollback
+
+Every stage leaves the CLI working. The only one-way step is the migration in WP4, which makes a backup. The switch of the default from `classic` to `default` is one line in `[default_pipelines]`, so it can be reverted without code.
+
+## 11. Differences from UX.md
+
+UX.md was written at the same time. Where they differ, this file wins; the screens need these changes:
+
+1. **Merge (screen 8)** is per project, from the factory's branch into the *user's* branch, and carries all finished tickets. "Mergear a dev" and "tu checkout no se toca" are wrong: if the target is checked out and clean, its files are updated. "Rebase y mergear" is "Preparar de nuevo".
+2. No money anywhere (A9): tokens and calls.
+3. Checks inspector: no commands, timeout or network in a pipeline; show the project's, read-only. Approval has no timeout.
+4. Condition fields are those of 4.1, not free text.
+5. Approval opens the *try copy*, not the ticket's worktree.
+6. Sandbox mode is shown, not edited (A8). No "Eliminar" for tickets and no drag to reorder: cancel and priority.
+7. Settings pinned in `config.toml` are read-only with that explanation.
+8. Import never adds check commands or raises access above the role; the examples should not show it.
+9. Service screen: state, unit, socket and running workers. Stop and restart are not in the API: a stopped service could not start itself.
+
+## 12. Evidence
+
+Checked on this machine on 2026-12-26 (Python 3.12.13, LangGraph 1.3.6, checkpoint-sqlite 3.2.0, SQLite 3.53.1, Claude Code 2.1.358, bwrap 0.13.1):
+
+- LangGraph parallel branches: when one raises, the others finish and keep their writes, and only the failed one re-runs. But a signal is only handled after all branches end (A2). A single node runs in the main thread.
+- `PRAGMA data_version` changes when another connection commits.
+- The migration script of 1.5 ran on a database made by today's `TicketQueue`; the unchanged `queue.py` then answered, added, claimed and finished tickets on it. The query of 1.2 runs on the result.
+- `default` and `devops` as printed in 4.5 satisfy V2, V3 and V5 to V8 in a throwaway checker. `classic` and `research` are only described, not checked.
+- A process in `bwrap --unshare-all` connected to a Unix socket through a read-only bind of its directory, and could not without the bind (0.3).
+- One Haiku run with a two-tool stdio server and the flags of 7.1: `tools` = `StructuredOutput` and our two, `mcp_servers` = `factory`/`connected`; the messages of 7.2; `structured_output` in the `result` event of `stream-json`.
+- `org.freedesktop.secrets` was not listed on this session's bus (only an activatable KDE compatibility name), so the env file fallback matters here.
+- Test baseline: the full suite gave 1 failure, a 90 s timeout in `test_doctor_and_run_require_git_2_44`; `tests/test_cli.py` alone passed.
+
+Documentation read: Tauri 2 [capabilities](https://v2.tauri.app/security/capabilities/), [CSP](https://v2.tauri.app/security/csp/), [single instance](https://v2.tauri.app/plugin/single-instance/),
+[notification](https://v2.tauri.app/plugin/notification/); React Flow [migration to 13](https://reactflow.dev/learn/troubleshooting/migrate-to-v13), [sub flows](https://reactflow.dev/learn/layouting/sub-flows);
+LangGraph [graph API](https://docs.langchain.com/oss/python/langgraph/graph-api), [interrupts](https://docs.langchain.com/oss/python/langgraph/interrupts); Claude Code [MCP](https://code.claude.com/docs/en/mcp), [headless](https://code.claude.com/docs/en/headless), [environment variables](https://code.claude.com/docs/en/env-vars).
+
+## 13. Decisions taken by the lead
+
+| # | Question | Decision |
+|---|---|---|
+| Q1 | The target has nothing new, so the merge is a pure fast-forward of trees already checked and reviewed | Skip devops: `merge.prepare` makes the `merges` row `ready` at once with `merge_sha` = integration tip and no ticket (`merges.ticket_id` is then `m-` + 8 hex). `merge.apply` is the same |
+| Q2 | QA and security on every ticket | Yes, as the plan says; a pipeline may set `optional` |
+| Q3 | Fallback of build to `claude-code/sonnet` and escalation to `claude-code/opus` | Yes |
+| Q4 | Do failed checks count towards "two rejections"? | No |
+| Q5 | The service refuses `sandbox.mode = "off"` | Yes |
+
+A WebKitWebDriver and an Xvfb unpacked in `~/dev/worktrees/factory-graph/.tools` drive the **built Tauri app** headless
+(`TAURI_AUTOMATION=true`); `ui/e2e/` holds the script. Chromium covers the screens against the dev server.
+
+The security review of `gitflow.py` adds `Workspace.secure_ticket(ticket_id)` and `proc.host_path()`; see DESIGN.md.
