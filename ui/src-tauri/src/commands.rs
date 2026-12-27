@@ -5,6 +5,7 @@ use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::sync::atomic::{AtomicU32, Ordering};
+use std::time::Duration;
 use std::sync::{LazyLock, Mutex};
 
 use serde_json::{Value, json};
@@ -154,7 +155,10 @@ pub async fn save_export(app: AppHandle, link: State<'_, Link>, kind: String, id
 
 const UNIT_NAME: &str = "factory-graph.service";
 const PACKAGED_UNIT: &str = "/usr/lib/systemd/user/factory-graph.service";
+const SYSTEMCTL_START_TIMEOUT: Duration = Duration::from_secs(10);
+const SYSTEMCTL_PROBE_TIMEOUT: Duration = Duration::from_secs(5);
 const START_FAILED_MESSAGE: &str = "El servicio no pudo arrancar. Para ver por qué, corré journalctl --user -u factory-graph.service. Antes de intentar de nuevo, corré systemctl --user reset-failed factory-graph.service.";
+const START_MASKED_MESSAGE: &str = "El servicio está enmascarado y no pudo arrancar. Para ver por qué, corré journalctl --user -u factory-graph.service. Para habilitarlo de nuevo, corré systemctl --user unmask factory-graph.service.";
 
 fn is_executable(path: &Path) -> bool {
     use std::os::unix::fs::PermissionsExt;
@@ -210,30 +214,67 @@ fn spawn_detached(program: &OsStr) -> Result<(), Value> {
         .map_err(|_| error("NO_SERVICE", "factory-graph is not installed or not on PATH"))
 }
 
+async fn run_systemctl(program: &Path, args: &[&str], timeout: Duration) -> Option<std::process::Output> {
+    let mut command = tokio::process::Command::new(program);
+    command.args(args)
+        .env("LC_ALL", "C")
+        .stdin(Stdio::null())
+        .kill_on_drop(true);
+    match tokio::time::timeout(timeout, command.output()).await {
+        Ok(Ok(output)) => Some(output),
+        _ => None,
+    }
+}
+
+async fn manager_answers(program: &Path, timeout: Duration) -> bool {
+    run_systemctl(program, &["--user", "show", "--property=Version"], timeout)
+        .await
+        .is_some_and(|output| output.status.success())
+}
+
+fn mentions_masked(output: Option<&std::process::Output>) -> bool {
+    let Some(output) = output else { return false; };
+    let mut text = String::from_utf8_lossy(&output.stdout).into_owned();
+    text.push_str(&String::from_utf8_lossy(&output.stderr));
+    text.to_ascii_lowercase().contains("masked")
+}
+
 async fn start_service_action(
     systemctl: Option<&Path>,
     unit_present: bool,
     fallback: &OsStr,
+    start_timeout: Duration,
+    probe_timeout: Duration,
 ) -> Result<(), Value> {
-    if let Some(program) = systemctl {
-        let status = tokio::process::Command::new(program)
-            .args(["--user", "start", UNIT_NAME])
-            .stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null()).status().await;
-        match status {
-            Ok(result) if result.success() => return Ok(()),
-            _ if unit_present => return Err(error("SERVICE_START", START_FAILED_MESSAGE)),
-            _ => {}
-        }
+    let Some(program) = systemctl else {
+        return spawn_detached(fallback);
+    };
+    let start = run_systemctl(program, &["--user", "start", UNIT_NAME], start_timeout).await;
+    if start.as_ref().is_some_and(|output| output.status.success()) {
+        return Ok(());
     }
-    spawn_detached(fallback)
+    if !manager_answers(program, probe_timeout).await {
+        return spawn_detached(fallback);
+    }
+    if unit_present {
+        let message = if mentions_masked(start.as_ref()) { START_MASKED_MESSAGE } else { START_FAILED_MESSAGE };
+        return Err(error("SERVICE_START", message));
+    }
+    Err(error("SERVICE_START", START_FAILED_MESSAGE))
 }
 
-/// Starts the installed unit; without one or a user systemd, the service itself, detached so that it outlives the window.
+/// Starts the installed unit; without one or a user manager, the service itself, detached so that it outlives the window.
 #[tauri::command]
 pub async fn start_service(link: State<'_, Link>) -> Result<(), Value> {
     let systemctl = systemctl_program();
     let fallback = OsString::from("factory-graph");
-    start_service_action(systemctl.as_deref(), unit_exists(), &fallback).await?;
+    start_service_action(
+        systemctl.as_deref(),
+        unit_exists(),
+        &fallback,
+        SYSTEMCTL_START_TIMEOUT,
+        SYSTEMCTL_PROBE_TIMEOUT,
+    ).await?;
     bridge::settle().await;
     link.push(Command::Retry)
 }
@@ -269,6 +310,7 @@ mod tests {
 
     // Forking while another test holds a just-written script open for writing makes exec return ETXTBSY.
     static TEST_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+    const FAST: Duration = Duration::from_millis(100);
 
     fn script(dir: &Path, name: &str, body: &str) -> PathBuf {
         let path = dir.join(name);
@@ -285,9 +327,13 @@ mod tests {
             if path.exists() {
                 return true;
             }
-            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+            tokio::time::sleep(Duration::from_millis(20)).await;
         }
         path.exists()
+    }
+
+    fn fallback_script(dir: &Path, marker: &Path) -> PathBuf {
+        script(dir, "factory-graph", &format!("printf '%s' \"$*\" > '{}'", marker.display()))
     }
 
     #[tokio::test]
@@ -327,9 +373,9 @@ mod tests {
         let log = dir.path().join("systemctl.log");
         script(dir.path(), "systemctl", &format!("printf '%s\\n' \"$*\" >> '{}'\nexit 0", log.display()));
         let marker = dir.path().join("detached");
-        let fallback = script(dir.path(), "factory-graph", &format!("printf '%s' \"$*\" > '{}'", marker.display()));
+        let fallback = fallback_script(dir.path(), &marker);
         let found = find_program_in("systemctl", Some(dir.path().as_os_str())).unwrap();
-        assert!(start_service_action(Some(&found), true, fallback.as_os_str()).await.is_ok());
+        assert!(start_service_action(Some(&found), true, fallback.as_os_str(), FAST, FAST).await.is_ok());
         assert_eq!(std::fs::read_to_string(&log).unwrap().trim(), "--user start factory-graph.service");
         assert!(!marker.exists());
     }
@@ -339,29 +385,53 @@ mod tests {
         let _guard = TEST_LOCK.lock().await;
         let dir = tempfile::tempdir().unwrap();
         let log = dir.path().join("systemctl.log");
-        script(dir.path(), "systemctl", &format!("printf '%s\\n' \"$*\" >> '{}'\nexit 1", log.display()));
+        let body = format!(
+            r#"printf '%s\n' "$*" >> '{}'
+case "$*" in
+  "--user start factory-graph.service") echo 'Failed to start factory-graph.service' >&2; exit 1;;
+  "--user show --property=Version") echo 'Version=257'; exit 0;;
+esac
+exit 1"#,
+            log.display()
+        );
+        script(dir.path(), "systemctl", &body);
         let marker = dir.path().join("detached");
-        let fallback = script(dir.path(), "factory-graph", &format!("printf '%s' \"$*\" > '{}'", marker.display()));
+        let fallback = fallback_script(dir.path(), &marker);
         let found = find_program_in("systemctl", Some(dir.path().as_os_str())).unwrap();
-        let failed = start_service_action(Some(&found), true, fallback.as_os_str()).await.unwrap_err();
+        let failed = start_service_action(Some(&found), true, fallback.as_os_str(), FAST, FAST).await.unwrap_err();
         assert_eq!(failed["data"]["kind"], "SERVICE_START");
         assert!(failed["message"].as_str().unwrap().contains("journalctl --user -u factory-graph.service"));
         assert!(failed["message"].as_str().unwrap().contains("systemctl --user reset-failed factory-graph.service"));
-        assert_eq!(std::fs::read_to_string(&log).unwrap().trim(), "--user start factory-graph.service");
+        let calls = std::fs::read_to_string(&log).unwrap();
+        assert!(calls.contains("--user start factory-graph.service"));
+        assert!(calls.contains("--user show --property=Version"));
         assert!(!marker.exists());
     }
 
     #[tokio::test]
-    async fn falls_back_to_detached_when_no_unit_exists() {
+    async fn falls_back_to_detached_when_manager_does_not_answer() {
         let _guard = TEST_LOCK.lock().await;
         let dir = tempfile::tempdir().unwrap();
         script(dir.path(), "systemctl", "exit 1");
         let marker = dir.path().join("detached");
-        let fallback = script(dir.path(), "factory-graph", &format!("printf '%s' \"$*\" > '{}'", marker.display()));
+        let fallback = fallback_script(dir.path(), &marker);
         let found = find_program_in("systemctl", Some(dir.path().as_os_str())).unwrap();
-        assert!(start_service_action(Some(&found), false, fallback.as_os_str()).await.is_ok());
+        assert!(start_service_action(Some(&found), true, fallback.as_os_str(), FAST, FAST).await.is_ok());
         assert!(wait_exists(&marker).await);
         assert_eq!(std::fs::read_to_string(&marker).unwrap(), "serve");
+    }
+
+    #[tokio::test]
+    async fn refuses_detached_when_manager_answers_without_a_unit() {
+        let _guard = TEST_LOCK.lock().await;
+        let dir = tempfile::tempdir().unwrap();
+        script(dir.path(), "systemctl", "case \"$*\" in \"--user show --property=Version\") exit 0;; esac; exit 1");
+        let marker = dir.path().join("detached");
+        let fallback = fallback_script(dir.path(), &marker);
+        let found = find_program_in("systemctl", Some(dir.path().as_os_str())).unwrap();
+        let failed = start_service_action(Some(&found), false, fallback.as_os_str(), FAST, FAST).await.unwrap_err();
+        assert_eq!(failed["data"]["kind"], "SERVICE_START");
+        assert!(!marker.exists());
     }
 
     #[tokio::test]
@@ -369,9 +439,56 @@ mod tests {
         let _guard = TEST_LOCK.lock().await;
         let dir = tempfile::tempdir().unwrap();
         let marker = dir.path().join("detached");
-        let fallback = script(dir.path(), "factory-graph", &format!("printf '%s' \"$*\" > '{}'", marker.display()));
-        assert!(start_service_action(None, true, fallback.as_os_str()).await.is_ok());
+        let fallback = fallback_script(dir.path(), &marker);
+        assert!(start_service_action(None, true, fallback.as_os_str(), FAST, FAST).await.is_ok());
         assert!(wait_exists(&marker).await);
         assert_eq!(std::fs::read_to_string(&marker).unwrap(), "serve");
+    }
+
+    #[tokio::test]
+    async fn suggests_unmask_when_the_unit_is_masked() {
+        let _guard = TEST_LOCK.lock().await;
+        let dir = tempfile::tempdir().unwrap();
+        let body = "case \"$*\" in\n  \"--user start factory-graph.service\") echo 'Failed to start factory-graph.service: Unit factory-graph.service is masked.' >&2; exit 1;;\n  \"--user show --property=Version\") echo 'Version=257'; exit 0;;\nesac\nexit 1";
+        script(dir.path(), "systemctl", body);
+        let marker = dir.path().join("detached");
+        let fallback = fallback_script(dir.path(), &marker);
+        let found = find_program_in("systemctl", Some(dir.path().as_os_str())).unwrap();
+        let failed = start_service_action(Some(&found), true, fallback.as_os_str(), FAST, FAST).await.unwrap_err();
+        let message = failed["message"].as_str().unwrap();
+        assert!(message.contains("systemctl --user unmask factory-graph.service"));
+        assert!(!message.contains("reset-failed"));
+        assert!(!marker.exists());
+    }
+
+    #[tokio::test]
+    async fn bounds_a_hung_start_call() {
+        let _guard = TEST_LOCK.lock().await;
+        let dir = tempfile::tempdir().unwrap();
+        let body = "case \"$*\" in\n  \"--user start factory-graph.service\") exec sleep 5;;\n  \"--user show --property=Version\") echo 'Version=257'; exit 0;;\nesac\nexit 1";
+        script(dir.path(), "systemctl", body);
+        let marker = dir.path().join("detached");
+        let fallback = fallback_script(dir.path(), &marker);
+        let found = find_program_in("systemctl", Some(dir.path().as_os_str())).unwrap();
+        let began = std::time::Instant::now();
+        let failed = start_service_action(Some(&found), true, fallback.as_os_str(), FAST, FAST).await.unwrap_err();
+        assert_eq!(failed["data"]["kind"], "SERVICE_START");
+        assert!(began.elapsed() < Duration::from_secs(2));
+        assert!(!marker.exists());
+    }
+
+    #[tokio::test]
+    async fn bounds_a_hung_manager_probe() {
+        let _guard = TEST_LOCK.lock().await;
+        let dir = tempfile::tempdir().unwrap();
+        let body = "case \"$*\" in\n  \"--user start factory-graph.service\") exit 1;;\n  \"--user show --property=Version\") exec sleep 5;;\nesac\nexit 1";
+        script(dir.path(), "systemctl", body);
+        let marker = dir.path().join("detached");
+        let fallback = fallback_script(dir.path(), &marker);
+        let found = find_program_in("systemctl", Some(dir.path().as_os_str())).unwrap();
+        let began = std::time::Instant::now();
+        assert!(start_service_action(Some(&found), true, fallback.as_os_str(), FAST, FAST).await.is_ok());
+        assert!(began.elapsed() < Duration::from_secs(2));
+        assert!(wait_exists(&marker).await);
     }
 }

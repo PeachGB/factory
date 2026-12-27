@@ -12,6 +12,7 @@ from factory_graph import unit
 
 def _fake_systemctl(
     tmp_path: Path, *, fragment: str = "", show_rc: int = 0,
+    enabled: str = "enabled", enabled_rc: int = 0,
 ) -> tuple[Path, Path]:
     bindir = tmp_path / "bin"
     bindir.mkdir(exist_ok=True)
@@ -23,7 +24,7 @@ def _fake_systemctl(
         'case "$2" in\n'
         f'  show) printf "%s\\n" {shlex.quote(fragment)}; exit {show_rc};;\n'
         '  is-active) echo active; exit 0;;\n'
-        '  is-enabled) echo enabled; exit 0;;\n'
+        f'  is-enabled) printf "%s\\n" {shlex.quote(enabled)}; exit {enabled_rc};;\n'
         'esac\n'
         "exit 0\n",
         encoding="utf-8",
@@ -212,3 +213,113 @@ def test_cli_service_status_and_uninstall_use_packaged_or_empty_state(
     assert "no factory-graph user unit" in captured.err
     calls = log.read_text(encoding="utf-8") if log.exists() else ""
     assert "disable" not in calls and "stop" not in calls
+
+
+@pytest.mark.parametrize(
+    ("enabled", "rc"),
+    [("disabled", 1), ("masked", 1), ("linked", 0), ("", 0)],
+)
+def test_status_requires_enabled_not_just_success(
+    tmp_path: Path, enabled: str, rc: int,
+) -> None:
+    bindir, _ = _fake_systemctl(tmp_path, enabled=enabled, enabled_rc=rc)
+    env = _fake_env(tmp_path, bindir)
+    user = unit.unit_path(env)
+    user.parent.mkdir(parents=True)
+    user.write_text(unit.unit_text("/usr/bin/factory-graph"), encoding="utf-8")
+
+    result = unit.status(env)
+    assert result["installed"] is True
+    assert result["enabled"] is False
+
+
+def test_status_without_systemd_does_not_report_enabled(tmp_path: Path) -> None:
+    env = {
+        "HOME": str(tmp_path / "home"),
+        "XDG_CONFIG_HOME": str(tmp_path / "config"),
+        "PATH": str(tmp_path / "empty"),
+    }
+    user = unit.unit_path(env)
+    user.parent.mkdir(parents=True)
+    user.write_text(unit.unit_text("/usr/bin/factory-graph"), encoding="utf-8")
+
+    result = unit.status(env)
+    assert result["installed"] is True
+    assert result["enabled"] is False
+
+
+def test_uninstall_removes_user_unit_when_manager_still_reports_packaged(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    packaged = tmp_path / "usr/lib/systemd/user/factory-graph.service"
+    packaged.parent.mkdir(parents=True)
+    packaged.write_text(unit.unit_text("/usr/bin/factory-graph"), encoding="utf-8")
+    monkeypatch.setattr(unit, "PACKAGED_UNIT_PATH", packaged)
+    bindir, log = _fake_systemctl(tmp_path, fragment=str(packaged))
+    env = _fake_env(tmp_path, bindir)
+    user = unit.unit_path(env)
+    user.parent.mkdir(parents=True)
+    user.write_text(unit.unit_text("/usr/bin/factory-graph"), encoding="utf-8")
+
+    assert unit.uninstall(env) is None
+    assert not user.exists()
+    assert packaged.is_file()
+    calls = log.read_text(encoding="utf-8").splitlines()
+    assert "--user disable --now factory-graph.service" in calls
+    assert "--user daemon-reload" in calls
+
+
+def test_uninstall_succeeds_when_disable_removes_linked_unit(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    packaged = tmp_path / "usr/lib/systemd/user/factory-graph.service"
+    monkeypatch.setattr(unit, "PACKAGED_UNIT_PATH", packaged)
+    bindir = tmp_path / "bin"
+    bindir.mkdir()
+    log = tmp_path / "systemctl.log"
+    env = _fake_env(tmp_path, bindir)
+    user = unit.unit_path(env)
+    user.parent.mkdir(parents=True)
+    user.write_text(unit.unit_text("/usr/bin/factory-graph"), encoding="utf-8")
+    script = bindir / "systemctl"
+    script.write_text(
+        "#!/bin/sh\n"
+        f'printf "%s\\n" "$*" >> {shlex.quote(str(log))}\n'
+        'case "$2" in\n'
+        '  show) exit 0;;\n'
+        f'  disable) rm -f {shlex.quote(str(user))}; exit 0;;\n'
+        'esac\n'
+        "exit 0\n",
+        encoding="utf-8",
+    )
+    script.chmod(0o755)
+
+    assert unit.uninstall(env) is None
+    assert not user.exists()
+    calls = log.read_text(encoding="utf-8").splitlines()
+    assert "--user disable --now factory-graph.service" in calls
+    assert "--user daemon-reload" in calls
+
+
+def test_cli_uninstall_points_at_packaged_unit_when_user_unit_is_removed(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str],
+) -> None:
+    from factory_graph import cli
+
+    packaged = tmp_path / "usr/lib/systemd/user/factory-graph.service"
+    packaged.parent.mkdir(parents=True)
+    packaged.write_text(unit.unit_text("/usr/bin/factory-graph"), encoding="utf-8")
+    monkeypatch.setattr(unit, "PACKAGED_UNIT_PATH", packaged)
+    bindir, _ = _fake_systemctl(tmp_path)
+    env = _fake_env(tmp_path, bindir)
+    for key, value in env.items():
+        monkeypatch.setenv(key, value)
+    user = unit.unit_path(env)
+    user.parent.mkdir(parents=True)
+    user.write_text(unit.unit_text("/usr/bin/factory-graph"), encoding="utf-8")
+
+    assert cli.main(["service", "uninstall"]) == 0
+    out = capsys.readouterr().out
+    assert "service uninstalled" in out
+    assert "systemctl --user enable factory-graph.service" in out
+    assert not user.exists()

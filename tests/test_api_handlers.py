@@ -1451,3 +1451,33 @@ def test_doctor_reports_packaged_unit_for_settings(
     api = api_factory()
     report = api.call("system.doctor")
     assert report["service"]["unit"] == str(packaged)
+
+
+def test_doctor_hides_packaged_unit_when_disabled(
+    api_factory, tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from factory_graph import unit
+
+    packaged = tmp_path / "usr/lib/systemd/user/factory-graph.service"
+    packaged.parent.mkdir(parents=True)
+    packaged.write_text(unit.unit_text("/usr/bin/factory-graph"), encoding="utf-8")
+    monkeypatch.setattr(unit, "PACKAGED_UNIT_PATH", packaged)
+    bindir = tmp_path / "bin"
+    bindir.mkdir()
+    systemctl = bindir / "systemctl"
+    systemctl.write_text(
+        "#!/bin/sh\n"
+        'case "$2" in\n'
+        '  show) exit 0;;\n'
+        '  is-active) echo inactive; exit 3;;\n'
+        '  is-enabled) echo disabled; exit 1;;\n'
+        'esac\n'
+        "exit 0\n",
+        encoding="utf-8",
+    )
+    systemctl.chmod(0o755)
+    monkeypatch.setenv("PATH", f"{bindir}:{os.environ.get('PATH', '')}")
+
+    api = api_factory()
+    report = api.call("system.doctor")
+    assert report["service"] == {"unit": None}

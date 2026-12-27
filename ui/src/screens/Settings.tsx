@@ -124,7 +124,7 @@ function Service() {
         {ok((d.git as { ok?: boolean }).ok !== false, "Git sirve", "Git falta o es muy viejo")}
         {ok((d.sandbox as { ok?: boolean; available?: boolean }).ok ?? (d.sandbox as { available?: boolean }).available, "Los comandos corren aislados", "La caja de arena no anda, así que no se puede trabajar")}
         {ok(d.keyring.available, "Hay llavero del sistema", "No hay llavero del sistema: las keys van a un archivo privado")}
-        {ok(d.service.unit, "El servicio arranca con tu sesión", "El servicio no está instalado para arrancar solo")}
+        {ok(d.service.unit, "El servicio arranca con tu sesión", "El servicio no arranca con tu sesión: no está instalado o no está habilitado. Si está instalado, corré systemctl --user enable factory-graph.service; si está enmascarado, corré systemctl --user unmask factory-graph.service.")}
       </ul>}</Loaded>
       {!bridge.connected && <div><Button busy={start.starting} disabled={start.starting} onClick={() => void start.start()}>{start.starting ? "Arrancando el servicio…" : "Arrancar el servicio"}</Button></div>}
       <ErrorNote error={start.error} />

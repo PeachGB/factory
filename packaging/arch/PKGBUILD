@@ -155,7 +155,7 @@ package() {
   fi
 
   install -Dm0755 ui/src-tauri/target/release/factory-graph-app "$pkgdir/usr/bin/factory-graph-app"
-  install -Dm0644 "$startdir/factory-graph.service" "$pkgdir/usr/lib/systemd/user/factory-graph.service"
-  install -Dm0644 "$startdir/factory-graph.desktop" "$pkgdir/usr/share/applications/factory-graph.desktop"
+  install -Dm0644 "$srcdir/source/packaging/arch/factory-graph.service" "$pkgdir/usr/lib/systemd/user/factory-graph.service"
+  install -Dm0644 "$srcdir/source/packaging/arch/factory-graph.desktop" "$pkgdir/usr/share/applications/factory-graph.desktop"
   install -Dm0644 ui/src-tauri/icons/icon.png "$pkgdir/usr/share/icons/hicolor/512x512/apps/factory-graph.png"
 }

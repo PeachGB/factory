@@ -211,6 +211,12 @@ def install(env: Mapping[str, str] | None = None) -> None:
 def uninstall(env: Mapping[str, str] | None = None) -> None:
     child_env = _env(env)
     path = _installed_unit(env)
+    if path is not None and _same_path(path, PACKAGED_UNIT_PATH):
+        # The manager may still report the packaged unit after a user unit was
+        # written without daemon-reload; the user file shadows it once reloaded.
+        user_file = unit_path(env)
+        if user_file.is_file() and not _same_path(user_file, PACKAGED_UNIT_PATH):
+            path = user_file
     if path is None:
         raise UnitError("no factory-graph user unit is installed")
     if _same_path(path, PACKAGED_UNIT_PATH):
@@ -226,12 +232,14 @@ def uninstall(env: Mapping[str, str] | None = None) -> None:
     result = _systemctl(child_env, "disable", "--now", UNIT_NAME)
     if result.exit_code not in (0, 1):
         _check(result, "disable --now")
-    try:
-        path.unlink()
-    except FileNotFoundError as exc:
-        raise UnitError(f"unit file was not removed: {path} was already gone") from exc
-    except OSError as exc:
-        raise UnitError(f"cannot remove unit file {path}: {exc}") from exc
+    if path.exists() or path.is_symlink():
+        try:
+            path.unlink()
+        except FileNotFoundError:
+            # disable --now can remove a linked unit itself; it was still removed.
+            pass
+        except OSError as exc:
+            raise UnitError(f"cannot remove unit file {path}: {exc}") from exc
     _check(_systemctl(child_env, "daemon-reload"), "daemon-reload")
     return None
 
@@ -248,7 +256,17 @@ def status(env: Mapping[str, str] | None = None) -> dict[str, object]:
             active_result = _systemctl(child_env, "is-active", UNIT_NAME)
             active = active_result.exit_code == 0 and not active_result.timed_out
             enabled_result = _systemctl(child_env, "is-enabled", UNIT_NAME)
-            enabled = enabled_result.exit_code == 0 and not enabled_result.timed_out
+            lines = [
+                line.strip().lower()
+                for line in enabled_result.stdout.decode("utf-8", "replace").splitlines()
+                if line.strip()
+            ]
+            state = lines[0] if lines else ""
+            enabled = (
+                enabled_result.exit_code == 0
+                and not enabled_result.timed_out
+                and state in ("enabled", "enabled-runtime")
+            )
         except UnitError:
             active = False
             enabled = False

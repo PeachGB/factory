@@ -51,7 +51,11 @@ depends on Python 3.14, bubblewrap, git 2.44+ and the GTK/WebKit runtime; `libse
 
 If the service does not start (including after reaching its start limit), see why with
 `journalctl --user -u factory-graph.service`; before trying again, run
-`systemctl --user reset-failed factory-graph.service`.
+`systemctl --user reset-failed factory-graph.service`. If the unit is masked, run
+`systemctl --user unmask factory-graph.service`.
+
+Files under `/usr/lib/factory-graph` belong to the package. A hand edit to a Python file there is ignored
+until that file is recompiled or the package is reinstalled.
 
 Upgrade: stop before replacing files, build, install, reload, then start:
 
