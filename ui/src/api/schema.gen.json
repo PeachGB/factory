@@ -651,8 +651,16 @@
       "additionalProperties": false,
       "properties": {
         "message_id": {
-          "title": "Message Id",
-          "type": "integer"
+          "anyOf": [
+            {
+              "type": "integer"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Message Id"
         },
         "thread_id": {
           "pattern": "^[a-z][a-z0-9-]{0,31}$",
@@ -661,8 +669,7 @@
         }
       },
       "required": [
-        "thread_id",
-        "message_id"
+        "thread_id"
       ],
       "title": "ChatEventData",
       "type": "object"
@@ -1002,14 +1009,19 @@
       "additionalProperties": false,
       "properties": {
         "hash": {
-          "pattern": "^[0-9a-f]{64}$",
-          "title": "Hash",
-          "type": "string"
+          "anyOf": [
+            {
+              "pattern": "^[0-9a-f]{64}$",
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Hash"
         }
       },
-      "required": [
-        "hash"
-      ],
       "title": "ConflictErrorData",
       "type": "object"
     },

@@ -120,7 +120,7 @@ export interface ChatCreateResult {
 }
 
 export interface ChatEventData {
-  message_id: number;
+  message_id?: number | null;
   thread_id: string;
 }
 
@@ -193,7 +193,7 @@ export interface ConditionTest {
 }
 
 export interface ConflictErrorData {
-  hash: string;
+  hash?: string | null;
 }
 
 export interface DocRow {
