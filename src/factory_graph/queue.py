@@ -7,13 +7,13 @@ import os
 import secrets
 import sqlite3
 from collections.abc import Iterable, Sequence
-from contextlib import contextmanager
+from contextlib import AbstractContextManager, contextmanager
 from dataclasses import dataclass, field
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any, Iterator
 
-from .db import connect as _db_connect, open as _db_open, state_init_lock
+from .db import connect as _db_connect, now as _now, open as _db_open, state_init_lock
 
 PRIORITIES = ("high", "normal", "low")
 STATES = ("queued", "running", "needs_you", "failed", "done", "cancelled")
@@ -143,10 +143,6 @@ class Merge:
     merge_sha: str | None
     state: str
     updated_at: str
-
-
-def _now() -> str:
-    return datetime.now(timezone.utc).isoformat(timespec="microseconds")
 
 
 def _dumps(value: Any) -> str:
@@ -350,6 +346,17 @@ class TicketQueue:
             ),
         )
         return int(cursor.lastrowid)
+
+    def transaction(self, *, immediate: bool = True) -> AbstractContextManager[sqlite3.Connection]:
+        """One connection to queue.db for the modules that keep other tables in it."""
+        return self._connect(immediate=immediate)
+
+    def append_event(
+        self, conn: sqlite3.Connection, ticket_id: str | None, kind: str, data: Any = None, *,
+        project_id: str | None = None,
+    ) -> int:
+        """An event in the caller's transaction."""
+        return self._append_event(conn, ticket_id, kind, data, project_id=project_id)
 
     def _get_on(self, conn: sqlite3.Connection, ticket_id: str) -> Ticket | None:
         row = conn.execute("SELECT * FROM tickets WHERE id = ?", (ticket_id,)).fetchone()

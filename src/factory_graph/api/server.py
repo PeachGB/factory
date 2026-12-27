@@ -146,6 +146,13 @@ def handler(name: str) -> Callable[[Handler], Handler]:
     return register
 
 
+def translate(exc: Exception) -> RpcError | None:
+    """An error of the core as one for the client; imported late because errors.py needs RpcError."""
+    from .errors import translate as known
+
+    return known(exc)
+
+
 def load_handlers() -> None:
     """Import the handler modules that live in this package, when present."""
     import importlib
@@ -488,6 +495,11 @@ class RpcServer:
             except asyncio.CancelledError:
                 raise
             except Exception as exc:
+                known = translate(exc)
+                if known is not None:
+                    if has_id:
+                        await self._send_error(conn, req_id, known.kind, known.message, known.data)
+                    return
                 log_id = secrets.token_hex(8)
                 self._log_failure(method, log_id, exc)
                 if has_id:

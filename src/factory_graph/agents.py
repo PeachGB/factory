@@ -39,6 +39,12 @@ def _model_refs(value: tuple[Any, ...] | list[Any]) -> list[str]:
     return [str(model) for model in value or ()]
 
 
+def _own_prompt(agent_id: str, role: str) -> str | None:
+    """prompts/<agent id>.md, for the built-in agents that do something else than their base role."""
+    path = resources.files("factory_graph").joinpath("prompts", f"{agent_id}.md")
+    return path.read_text(encoding="utf-8") if agent_id != role and path.is_file() else None
+
+
 def builtin_agents(config: Any) -> dict[str, AgentDoc]:
     """Build the built-in agents from the JSON cards and the role config."""
     cards = json.loads(
@@ -59,7 +65,7 @@ def builtin_agents(config: Any) -> dict[str, AgentDoc]:
             look=card["look"],
             personality=card["personality"],
             role=role,
-            prompt=None,
+            prompt=_own_prompt(card["id"], role),
             models=_model_refs(role_config.models),
             escalation=_model_refs(escalation),
             escalate_after=int(getattr(role_config, "escalate_after", 2)),

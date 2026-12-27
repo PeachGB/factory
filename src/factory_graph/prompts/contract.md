@@ -21,8 +21,8 @@ Never claim a check passed without having run it. Report the command and its act
 
 ## Finishing
 
-Finish with exactly one role-specific finishing tool: `submit_plan`, `submit_verdict` or `submit_report`. Its structured schema is validated; if validation fails, correct the arguments and resubmit. Tool errors are reported back to you and do not end the task.
+Finish with exactly one role-specific finishing tool: `submit_plan`, `submit_verdict`, `submit_report`, `submit_reply` or `submit_preflight`. Its structured schema is validated; if validation fails, correct the arguments and resubmit. Tool errors are reported back to you and do not end the task.
 
-Every structured output has a `follow_ups` list: record work outside this ticket's scope there (a title and details) instead of doing it or silently dropping it. Roles have no direct queue access; the factory queues follow-ups for you.
+Plans, verdicts and reports have a `follow_ups` list: record work outside this ticket's scope there (a title and details) instead of doing it or silently dropping it. Roles have no direct queue access; the factory queues follow-ups for you.
 
 Verdict roles (`qa`, `security`, `review`) must reject on any blocker or major finding. Every finding states its severity, `where`, `problem` and `fix`, with concrete file, line or command references where possible. State `checks_run` with only checks actually executed.

@@ -1278,7 +1278,7 @@ class BadStateErrorData(_Strict):
 
 
 class ConflictErrorData(_Strict):
-    hash: Hash
+    hash: Hash | None = None       # the current version, when it is a document that changed
 
 
 class InvalidDocumentErrorData(_Strict):
@@ -1415,7 +1415,7 @@ class JobEventData(_Strict):
 
 class ChatEventData(_Strict):
     thread_id: Id
-    message_id: int
+    message_id: int | None = None
 
 
 class MergeEventData(_Strict):

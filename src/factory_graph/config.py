@@ -888,6 +888,21 @@ def load(path: str | Path | None = None, env: Mapping[str, str] | None = None) -
     return config
 
 
+def check_settings(
+    candidate: Mapping[str, Any], path: str | Path | None = None, env: Mapping[str, str] | None = None,
+) -> Config:
+    """The configuration there would be with `candidate` as settings.json. Raises ConfigError."""
+    env_map = _env_map(env)
+    _validate_settings_shape(candidate)
+    layers = _load_layers(path, env_map)
+    return _build_config(_deep_merge(_deep_merge(layers.defaults, candidate), layers.user), env_map)
+
+
+def read_settings_file(path: str | Path | None = None, env: Mapping[str, str] | None = None) -> dict[str, Any]:
+    """settings.json as it is, validated."""
+    return copy.deepcopy(_load_settings_file(resolve_settings_path(path, _env_map(env))))
+
+
 def _settings_subset(data: Mapping[str, Any]) -> dict[str, Any]:
     return {
         key: copy.deepcopy(data[key])

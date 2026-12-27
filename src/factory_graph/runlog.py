@@ -7,11 +7,11 @@ import sqlite3
 import threading
 import time
 from collections.abc import Mapping, Sequence
-from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
 
 from .contracts import Progress
+from .db import now as _now
 from .harness.errors import utf8_safe
 from .secrets import SecretStore
 
@@ -33,10 +33,6 @@ _INSERT_EVENT = (
     "INSERT INTO events(at, project_id, ticket_id, run_id, kind, data) "
     "VALUES (?, COALESCE(?, (SELECT project_id FROM tickets WHERE id = ?)), ?, ?, ?, ?)"
 )
-
-
-def _now() -> str:
-    return datetime.now(timezone.utc).isoformat(timespec="microseconds")
 
 
 def _json(value: Any) -> str:

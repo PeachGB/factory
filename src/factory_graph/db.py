@@ -226,6 +226,11 @@ def state_init_lock(state_dir: str | Path) -> Iterator[None]:
         os.close(fd)
 
 
+def now() -> str:
+    """The timestamp of every row: UTC, comparable as text."""
+    return datetime.now(timezone.utc).isoformat(timespec="microseconds")
+
+
 def connect(path: str | Path) -> sqlite3.Connection:
     """Open one connection with the pragmas and row factory every caller expects."""
     conn = sqlite3.connect(path, timeout=_LOCK_TIMEOUT_MS / 1000, isolation_level=None)

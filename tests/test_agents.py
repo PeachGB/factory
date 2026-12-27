@@ -131,7 +131,8 @@ def test_builtin_agents_take_role_config_fields(cfg, builtin) -> None:
         assert agent.access == role_config.access.value
         assert agent.timeout_s == role_config.timeout_s
         assert agent.max_turns == role_config.max_turns
-        assert agent.prompt is None
+        own = agent.id in ("researcher", "resolver", "merge-tester", "merge-reviewer")
+        assert (agent.prompt is not None) == own
         assert agent.skills == []
 
 
