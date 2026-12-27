@@ -1,6 +1,6 @@
 import { describe, expect, it } from "vitest";
 import type { ChatMessage } from "../api/types.gen";
-import { mergeChatMessages, rememberMessages, updateProposalInMessages, updateRememberedProposal } from "./chatHistory";
+import { applyDecidedProposals, mergeChatMessages, rememberMessages } from "./chatHistory";
 
 const msg = (id: number): ChatMessage => ({ id, author: "user", text: `message ${id}`, created_at: "2026-12-27T00:00:00Z", proposals: [] });
 const range = (from: number, to: number) => Array.from({ length: to - from + 1 }, (_, i) => msg(from + i));
@@ -24,12 +24,12 @@ describe("chat history", () => {
     expect(rememberMessages(new Map([[1, msg(1)]]), [msg(1)])).toBeInstanceOf(Map);
   });
 
-  it("updates a decided proposal in the remembered messages", () => {
+  it("overlays decided proposals on messages outside the newest page", () => {
     const proposal = { id: 7, kind: "ticket.create" as const, params: {}, state: "pending" as const };
     const message = { ...msg(1), proposals: [proposal] };
     const decided = { ...proposal, state: "dismissed" as const };
-    const seen = updateRememberedProposal(new Map([[1, message]]), decided);
-    expect(seen.get(1)?.proposals[0]?.state).toBe("dismissed");
-    expect(updateProposalInMessages([message], decided)[0]?.proposals[0]?.state).toBe("dismissed");
+    const shown = applyDecidedProposals([message], new Map([[7, decided]]));
+    expect(shown[0]?.proposals[0]?.state).toBe("dismissed");
+    expect(message.proposals[0]?.state).toBe("pending");
   });
 });

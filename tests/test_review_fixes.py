@@ -754,6 +754,35 @@ def test_a_tracked_symlink_replaced_by_a_folder_with_existing_names_can_be_appli
     assert (repo / "real" / "same.txt").read_text(encoding="utf-8") == "old\n"
 
 
+def test_a_tracked_symlink_with_a_nested_symlink_can_be_replaced_by_a_folder(
+    e: Env,
+) -> None:
+    repo = _new_repo(e.tmp / "web")
+    (repo / "other").mkdir()
+    (repo / "other" / "f.txt").write_text("other\n", encoding="utf-8")
+    (repo / "real").mkdir()
+    (repo / "real" / "inner").symlink_to("../other")
+    (repo / "real" / "k").write_text("k\n", encoding="utf-8")
+    (repo / "lnk").symlink_to("real")
+    _git(repo, "add", "-A")
+    _git(repo, "commit", "-qm", "nested symlink")
+    pid = e.add(repo)["doc"]["id"]
+
+    def change(wt: Path) -> None:
+        (wt / "lnk").unlink()
+        (wt / "lnk").mkdir()
+        (wt / "lnk" / "inner").mkdir()
+        (wt / "lnk" / "inner" / "f.txt").write_text("new\n", encoding="utf-8")
+
+    e.land(repo, change)
+    merge = e("merge.prepare", project_id=pid)
+    assert merge["blocked"] is None
+    applied = e("merge.apply", ticket_id=merge["ticket_id"], merge_sha=merge["merge_sha"])
+    assert applied["state"] == "merged"
+    assert (repo / "lnk" / "inner" / "f.txt").read_text(encoding="utf-8") == "new\n"
+    assert (repo / "other" / "f.txt").read_text(encoding="utf-8") == "other\n"
+
+
 def test_pipeline_get_returns_the_frozen_pipeline_of_a_claimed_ticket(e: Env) -> None:
     repo = _new_repo(e.tmp / "web")
     pid = e.add(repo)["doc"]["id"]

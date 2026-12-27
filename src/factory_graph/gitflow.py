@@ -1429,43 +1429,67 @@ class GitWorkspace:
         if not re.fullmatch(r"[a-z0-9]+", fmt):
             fmt = "sha1"
         target = self._meta_dir / f"attr-check-{fmt}.git"
-        if self._attr_check_git_dir_ok(target):
-            return target, common / "objects"
-        if os.path.lexists(target):
-            _remove_tree(target)
-        temp = self._tmp_dir / f"attr-check-{uuid.uuid4().hex}.git"
+        lock_path = self._meta_dir / f"attr-check-{fmt}.lock"
+        lock_fd = os.open(lock_path, os.O_CREAT | os.O_RDWR | os.O_CLOEXEC, 0o600)
+        trash: Path | None = None
         try:
-            argv = [self._git_bin()]
-            for conf in _GLOBAL_FLAGS:
-                argv.extend(["-c", conf])
-            argv.extend([
-                "init", "-q", "--bare", "--template=",
-                f"--object-format={fmt}", str(temp),
-            ])
-            res = proc.run(
-                argv, env=_env(), cwd=self._meta_dir, timeout_s=self._timeout_s,
-                max_output=_LIST_CAP,
-            )
-            if res.timed_out:
-                raise WorkspaceError("Git init timed out.")
-            if res.exit_code != 0:
-                raise WorkspaceError(
-                    "Could not prepare the attribute check repository: "
-                    f"{_short_error(res)}."
-                )
+            fcntl.flock(lock_fd, fcntl.LOCK_EX)
+            if self._attr_check_git_dir_state(target) is not False:
+                return target, common / "objects"
+            if os.path.lexists(target):
+                trash = self._tmp_dir / f"attr-check-old-{uuid.uuid4().hex}.git"
+                try:
+                    os.rename(target, trash)
+                except OSError as exc:
+                    raise WorkspaceError(
+                        "Could not move the damaged attribute check repository: "
+                        f"{exc.strerror or exc}."
+                    ) from exc
+            temp = self._tmp_dir / f"attr-check-{uuid.uuid4().hex}.git"
             try:
-                os.rename(temp, target)
-            except OSError:
-                if not self._attr_check_git_dir_ok(target):
-                    raise
+                argv = [self._git_bin()]
+                for conf in _GLOBAL_FLAGS:
+                    argv.extend(["-c", conf])
+                argv.extend([
+                    "init", "-q", "--bare", "--template=",
+                    f"--object-format={fmt}", str(temp),
+                ])
+                res = proc.run(
+                    argv, env=_env(), cwd=self._meta_dir, timeout_s=self._timeout_s,
+                    max_output=_LIST_CAP,
+                )
+                if res.timed_out:
+                    raise WorkspaceError("Git init timed out.")
+                if res.exit_code != 0:
+                    raise WorkspaceError(
+                        "Could not prepare the attribute check repository: "
+                        f"{_short_error(res)}."
+                    )
+                try:
+                    os.rename(temp, target)
+                except OSError:
+                    if self._attr_check_git_dir_state(target) is not True:
+                        raise
+            finally:
+                if temp.exists():
+                    _remove_tree(temp)
+            return target, common / "objects"
         finally:
-            if temp.exists():
-                _remove_tree(temp)
-        return target, common / "objects"
+            try:
+                fcntl.flock(lock_fd, fcntl.LOCK_UN)
+            except OSError:
+                pass
+            os.close(lock_fd)
+            if trash is not None and (trash.exists() or trash.is_symlink()):
+                _remove_tree(trash)
 
-    def _attr_check_git_dir_ok(self, target: Path) -> bool:
-        if not (target / "HEAD").is_file() or not (target / "config").is_file():
-            return False
+    def _attr_check_git_dir_state(self, target: Path) -> bool | None:
+        """True when healthy, False when damaged, None when the check itself failed."""
+        try:
+            if not (target / "HEAD").is_file() or not (target / "config").is_file():
+                return False
+        except OSError:
+            return None
         argv = [self._git_bin()]
         for conf in _GLOBAL_FLAGS:
             argv.extend(["-c", conf])
@@ -1476,8 +1500,10 @@ class GitWorkspace:
                 max_output=_LIST_CAP,
             )
         except OSError:
-            return False
-        return not res.timed_out and res.exit_code == 0
+            return None
+        if res.timed_out:
+            return None
+        return res.exit_code == 0
 
     def _find_filter_attribute(self, ctx: _Ctx, commit: str) -> str | None:
         res = self._run(

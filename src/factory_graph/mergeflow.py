@@ -390,14 +390,10 @@ class MergeDesk:
 def _in_the_way(root: Path, name: str, tracked: set[str]) -> bool:
     """A file of the user's that git does not track, where a new one goes."""
     path = root / name
-    for parent in path.parents:
-        if parent == root:
-            break
-        if parent.is_symlink():
-            rel = parent.relative_to(root).as_posix()
-            if rel in tracked:
-                return False
-            return True
+    # Outermost first: below a symlink, `is_symlink` answers for the other side.
+    for parent in reversed(path.relative_to(root).parents[:-1]):
+        if (root / parent).is_symlink():
+            return parent.as_posix() not in tracked
     if os.path.lexists(path):
         if path.is_dir() and not path.is_symlink():
             prefix = name + "/"
@@ -420,9 +416,6 @@ def _in_the_way(root: Path, name: str, tracked: set[str]) -> bool:
     for parent in path.parents:
         if parent == root:
             break
-        if parent.is_symlink():
-            rel = parent.relative_to(root).as_posix()
-            return rel not in tracked
         if parent.is_file():
             rel = parent.relative_to(root).as_posix()
             return rel not in tracked

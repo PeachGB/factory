@@ -7,7 +7,7 @@ import { Figure } from "../crew/Figure";
 import { CAPTAIN } from "../crew/look";
 import { PRIORITY, TEMPLATE, backendText, visible } from "../text/es";
 import { Icon } from "../ui/Icon";
-import { mergeChatMessages, rememberMessages, updateProposalInMessages, updateRememberedProposal } from "./chatHistory";
+import { applyDecidedProposals, mergeChatMessages, rememberMessages } from "./chatHistory";
 import { Button, Tag, TextField } from "../ui/kit";
 import { ErrorNote, Loaded, Skeleton } from "../ui/kit-extra";
 import { ModelText } from "../ui/ModelText";
@@ -79,14 +79,9 @@ function Thread({ project, thread, text, setText, submit, sendBusy, sent }: {
     setSeen((old) => rememberMessages(old, page));
   }, [query.data, page]);
   const merged = useMemo(() => mergeChatMessages([...seen.values()], older, page), [seen, older, page]);
-  const messages = useMemo(() => merged.map((m) => {
-    if (!m.proposals.some((p) => decided.has(p.id))) return m;
-    return { ...m, proposals: m.proposals.map((p) => decided.get(p.id) ?? p) };
-  }), [merged, decided]);
+  const messages = useMemo(() => applyDecidedProposals(merged, decided), [merged, decided]);
   const rememberDecided = (proposal: Proposal) => {
     setDecided((old) => new Map(old).set(proposal.id, proposal));
-    setSeen((old) => updateRememberedProposal(old, proposal));
-    setOlder((old) => updateProposalInMessages(old, proposal));
   };
   const job = query.data?.pending_job;
   const thinking = job?.state === "queued" || job?.state === "running";

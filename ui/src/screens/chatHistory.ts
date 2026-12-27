@@ -1,33 +1,18 @@
 import type { ChatMessage, Proposal } from "../api/types.gen";
 
-function replaceProposal(message: ChatMessage, proposal: Proposal): ChatMessage {
-  if (!message.proposals.some((item) => item.id === proposal.id)) return message;
-  return {
-    ...message,
-    proposals: message.proposals.map((item) => (item.id === proposal.id ? proposal : item)),
-  };
-}
-
-/** Updates one decided proposal wherever the remembered messages still hold it. */
-export function updateRememberedProposal(
-  seen: ReadonlyMap<number, ChatMessage>,
-  proposal: Proposal,
-): ReadonlyMap<number, ChatMessage> {
-  let next: Map<number, ChatMessage> | null = null;
-  for (const [id, message] of seen) {
-    const revised = replaceProposal(message, proposal);
-    if (revised === message) continue;
-    next ??= new Map(seen);
-    next.set(id, revised);
-  }
-  return next ?? seen;
-}
-
-export function updateProposalInMessages(
+/** Shows decided proposals in place, even when their message is no longer in the newest page. */
+export function applyDecidedProposals(
   messages: readonly ChatMessage[],
-  proposal: Proposal,
+  decided: ReadonlyMap<number, Proposal>,
 ): ChatMessage[] {
-  return messages.map((message) => replaceProposal(message, proposal));
+  if (!decided.size) return [...messages];
+  return messages.map((message) => {
+    if (!message.proposals.some((item) => decided.has(item.id))) return message;
+    return {
+      ...message,
+      proposals: message.proposals.map((item) => decided.get(item.id) ?? item),
+    };
+  });
 }
 
 /** Remembers every message already read, so a moving newest page never drops one from the middle. */

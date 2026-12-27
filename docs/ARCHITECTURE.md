@@ -128,7 +128,7 @@ service lets workers release their ticket cleanly.
 - Takes `flock` on `locks/project-<project_id>.lock` for its whole life, then `queue.claim(ticket_id)`. Either busy: exit 3.
   The project lock enforces "one ticket at a time per project" even when a worker outlives a service.
 - Exit codes: 0 outcome recorded or released, 1 failed before claiming, 3 nothing to claim.
-- `claim(ticket_id: str | None = None)`: the current behaviour, restricted to that id when given. A `Claim` must be used with `with`: only `__exit__` frees its lock. Without an id it also skips `start = 'hold'`.
+- `claim(ticket_id: str | None = None)`: the current behaviour, restricted to that id when given. A `Claim` must be used with `with`: only `__exit__` frees its lock. Without an id it also skips `start = 'hold'`. With `stop_on_crash=True`, hitting `crash_claims` records the failure and returns `CRASH_STOP` instead of claiming another ticket; the worker secures that worktree and calls `claim` again.
 
 **Interrupt.** The service sets `start` (`hold`, or `now` for an immediate change), then sends SIGTERM. The existing `_Terminated` path
 secures the worktree and releases the ticket. After 15 s: SIGKILL; the ticket stays `running` with a free lock and the next claim recovers it,
@@ -166,6 +166,7 @@ def load_keys(names: Iterable[str], stores: Sequence[KeyStore]) -> dict[str, str
 `Connection.backup` to `backups/queue-v0-<timestamp>.db`, then one `BEGIN IMMEDIATE` transaction with the script and `PRAGMA user_version = 1`.
 A higher version than known: refuse with "this state was written by a newer version". No down migration; the backup is the rollback.
 The named-column inserts of the previous version still work on the new tables.
+`idx_events_crash` (partial on `events(seq, kind, ticket_id)` for `needs_secure` and `crash_secured`) is not in that migration script: `_ensure_crash_index` creates it on every open, including fresh and already migrated files. Failure to create it is ignored because it only adds speed; the next open tries again.
 
 ```sql
 -- v1
@@ -411,7 +412,7 @@ METHODS: dict[str, Method]
 | -32001 | `HELLO_REQUIRED` | |
 | -32002 | `NOT_FOUND` | `{what, id}` |
 | -32003 | `BAD_STATE` | `{state, allowed}` |
-| -32004 | `CONFLICT` | `{hash}`: the document changed since it was read, or the ready merge sha from `merge.apply` |
+| -32004 | `CONFLICT` | `{hash}`: the document changed since it was read, or the merge's recorded sha from `merge.apply` (ready, stale, merged or discarded) |
 | -32005 | `INVALID_DOCUMENT` | `{issues: Issue[]}` |
 | -32006 | `IN_USE` | `{by: str[]}` |
 | -32007 | `REPO` | `{reason: "not_git"\|"no_commits"\|"lfs"\|"bare"\|"duplicate"\|"branch"}` |
@@ -546,7 +547,10 @@ Built-in documents have reserved ids and cannot be deleted; saving a built-in *a
 
 Bundle: `{"factory_graph_bundle": 1, "pipelines": PipelineDoc[], "agents": AgentDoc[], "skills": {id, text}[]}`.
 `ImportPreview = {preview_hash, items:{kind, id, action:"create"|"replace", name}[], access:{agent, from?, to}[], models:{agent, from:str[], to:str[], sends_code_to:str[]}[],
-prompts:{agent, text}[], skills:{id, text}[], commands:[], network:[], issues}`. `commands` and `network` are always empty **because the format cannot carry them**: checks, try command, network, paths and
+approvals, optionals, lost_controls:{pipeline, node, control:"approval"|"review"|"qa"|"security"}[],
+condition_changes:{pipeline, node, kind:"condition"|"question", action:"added"|"removed"|"changed"|"bypassed", from?, to?}[],
+prompt_changes, escalations, providers, affected_agents, prompts:{agent, text}[], skills:{id, text}[], commands:[], network:[], issues}`.
+`lost_controls` are controls that every path from checks to the terminal crossed (alone or only as a set; optional controls included) in the old version and no longer do, including controls of existing pipelines whose agent changed role. `condition_changes` lists changed, added and removed condition tests, and question nodes removed, reworded or now bypassed. `commands` and `network` are always empty **because the format cannot carry them**: checks, try command, network, paths and
 providers live in the project and the TOML config. The UI says so. `preview_hash` covers the content and the current versions of everything it replaces, so `apply` fails if either changed.
 A folder with `SKILL.md` is imported by the bridge, which reads that one file and wraps it in a bundle.
 

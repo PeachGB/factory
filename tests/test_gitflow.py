@@ -2968,6 +2968,65 @@ def test_damaged_attribute_check_repository_is_recreated(h: Harness) -> None:
     assert (attr_dir / "HEAD").read_text().startswith("ref:")
 
 
+def test_attribute_check_repository_check_failures_do_not_delete_healthy_repo(
+    h: Harness, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    repo = h.repo_with_dev()
+    state = h.tmp_path / "state"
+    gw = GitWorkspace(state, "dev")
+    info = gw.prepare("t-attr-transient", "title", repo)
+    tree = gw.snapshot(info)
+    attr_dir = state / "gitflow" / "attr-check-sha1.git"
+    inode = attr_dir.stat().st_ino
+    real = proc.run
+    for failure in ("oserror", "timeout"):
+        triggered: list[str] = []
+
+        def run(argv, **kwargs):
+            if (
+                list(argv[-2:]) == ["rev-parse", "--git-dir"]
+                and str(attr_dir) in argv
+                and not triggered
+            ):
+                triggered.append(failure)
+                if failure == "oserror":
+                    raise OSError(11, "try again")
+                return proc.ProcResult(
+                    exit_code=0, stdout=b"", stderr=b"", timed_out=True,
+                    truncated=False,
+                )
+            return real(argv, **kwargs)
+
+        monkeypatch.setattr(gitflow.proc, "run", run)
+        assert gw.snapshot(info) == tree
+        assert triggered == [failure]
+        assert attr_dir.stat().st_ino == inode
+
+
+def test_attribute_check_repository_repair_moves_damaged_copy_aside(
+    h: Harness, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    repo = h.repo_with_dev()
+    state = h.tmp_path / "state"
+    gw = GitWorkspace(state, "dev")
+    info = gw.prepare("t-attr-move", "title", repo)
+    tree = gw.snapshot(info)
+    attr_dir = state / "gitflow" / "attr-check-sha1.git"
+    (attr_dir / "HEAD").unlink()
+    real_remove = gitflow._remove_tree
+    removed_targets: list[Path] = []
+
+    def remove(path: Path) -> list[str]:
+        if path == attr_dir:
+            removed_targets.append(path)
+        return real_remove(path)
+
+    monkeypatch.setattr(gitflow, "_remove_tree", remove)
+    assert gw.snapshot(info) == tree
+    assert removed_targets == []
+    assert (attr_dir / "HEAD").is_file()
+
+
 def test_remove_tree_stops_when_parent_moves_during_removal(
     h: Harness, monkeypatch: pytest.MonkeyPatch,
 ) -> None:

@@ -310,10 +310,14 @@ def _ensure_retry_column(conn: sqlite3.Connection) -> None:
 
 
 def _ensure_crash_index(conn: sqlite3.Connection) -> None:
-    conn.execute(
-        "CREATE INDEX IF NOT EXISTS idx_events_crash ON events(seq, kind, ticket_id) "
-        "WHERE kind IN ('needs_secure', 'crash_secured')"
-    )
+    try:
+        conn.execute(
+            "CREATE INDEX IF NOT EXISTS idx_events_crash ON events(seq, kind, ticket_id) "
+            "WHERE kind IN ('needs_secure', 'crash_secured')"
+        )
+    except sqlite3.OperationalError:
+        # The index only adds speed; a full disk must not stop the app opening.
+        pass
 
 
 def open(path: str | Path) -> sqlite3.Connection:

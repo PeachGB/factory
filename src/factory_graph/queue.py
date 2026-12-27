@@ -10,6 +10,7 @@ from collections.abc import Iterable, Sequence
 from contextlib import AbstractContextManager, contextmanager
 from dataclasses import dataclass, field
 from datetime import datetime, timedelta, timezone
+from enum import Enum
 from pathlib import Path
 from typing import Any, Iterator
 
@@ -24,7 +25,13 @@ CHANGE_EFFECTS = ("added", "reopened", "new_ticket")
 MERGE_STATES = ("preparing", "ready", "merged", "stale", "discarded")
 _PRIORITY_RANK = {"high": 0, "normal": 1, "low": 2}
 _LOCK_TIMEOUT_MS = 30000
-CRASH_STOP = object()                  # claim(stop_on_crash=True) hit the crash limit
+
+
+class CrashStop(Enum):
+    STOP = "crash-stop"
+
+
+CRASH_STOP = CrashStop.STOP          # claim(stop_on_crash=True) hit the crash limit
 
 _FIELD_COLUMNS = {
     "title", "details", "repo", "project_id", "priority", "checks_json",
@@ -428,7 +435,7 @@ class TicketQueue:
 
     def claim(
         self, ticket_id: str | None = None, *, stop_on_crash: bool = False,
-    ) -> Claim | None | object:
+    ) -> Claim | CrashStop | None:
         """Return a Claim for the first claimable ticket (or that id), or None.
 
         With stop_on_crash, a ticket that just hit the crash limit ends the scan and

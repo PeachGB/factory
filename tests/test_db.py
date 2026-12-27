@@ -256,6 +256,44 @@ def test_crash_event_index_exists_and_is_used(tmp_path: Path) -> None:
     assert any("idx_events_crash" in str(row) for row in plan), plan
 
 
+def test_crash_event_index_failure_does_not_block_open(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    path = tmp_path / "state" / "queue.db"
+    db.open(path).close()
+    with sqlite3.connect(path) as conn:
+        conn.execute("DROP INDEX idx_events_crash")
+    real = db.connect
+
+    class FailingIndex:
+        def __init__(self, inner: sqlite3.Connection) -> None:
+            self._inner = inner
+
+        def execute(self, sql: str, *args: object) -> object:
+            if "idx_events_crash" in sql:
+                raise sqlite3.OperationalError("disk I/O error")
+            return self._inner.execute(sql, *args)
+
+        def close(self) -> None:
+            self._inner.close()
+
+    monkeypatch.setattr(db, "connect", lambda target: FailingIndex(real(target)))
+    conn = db.open(path)
+    conn.close()
+    with sqlite3.connect(path) as check:
+        assert check.execute(
+            "SELECT COUNT(*) FROM sqlite_master "
+            "WHERE type = 'index' AND name = 'idx_events_crash'"
+        ).fetchone()[0] == 0
+
+    broken = tmp_path / "broken" / "queue.db"
+    broken.parent.mkdir()
+    with sqlite3.connect(broken) as old:
+        old.executescript(db._SCHEMA_V0)
+    monkeypatch.setattr(db, "connect", real)
+    monkeypatch.setattr(db, "_MIGRATION_V1", "NOT VALID SQL;")
+    with pytest.raises(sqlite3.OperationalError):
+        db.open(broken)
+
+
 def test_migration_twice_is_harmless(tmp_path: Path) -> None:
     state = tmp_path / "state"
     path = state / "queue.db"

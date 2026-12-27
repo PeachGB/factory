@@ -142,7 +142,7 @@ States: `queued running needs_you failed done cancelled`. All changes go through
 `_transition(id, from_states, to_state, **fields)` that is a guarded `UPDATE ... WHERE state IN (...)`
 and raises `StateError` when no row matched.
 
-- **Claim.** `claim()` returns a `Claim` context (ticket + held lock) or None. In one
+- **Claim.** `claim()` returns a `Claim` context (ticket + held lock) or None; with `stop_on_crash=True` it returns the `CRASH_STOP` sentinel after recording the crash-limit failure instead of scanning on. In one
   `BEGIN IMMEDIATE`: take candidates by priority (high, normal, low) then creation order, and for each
   try a non-blocking `flock` on `locks/<id>.lock`; the first that locks becomes `running`. Candidates
   are `queued` tickets whose `not_before` has passed and `running` ones whose lock is free (their worker
@@ -189,8 +189,9 @@ hostile.
   tree's paths (with `core.attributesFile` disabled, system attributes ignored and the check run
   against an empty private git dir sharing only the repository's objects, so `.git/info/attributes`
   cannot block a ticket) and keeping the clear error message naming the `.gitattributes` file that
-  holds the rule. Git children force `LC_ALL=C.UTF-8` so error classification does not depend on the
-  user's locale.
+  holds the rule. That private dir is checked and repaired under a per-format lock; a damaged copy is
+  moved aside before rebuilding, and a failed check does not delete a healthy copy. Git children
+  force `LC_ALL=C.UTF-8` so error classification does not depend on the user's locale.
 - Every git child starts by exec with PDEATHSIG=KILL, so none outlives a killed worker. `prepare` removes
   a leftover `index.lock` in this ticket's own git dir (the caller holds the ticket lock).
 - Before any such call, `_assert_safe(ws)`: the worktree's root `.git` is a regular file with the exact

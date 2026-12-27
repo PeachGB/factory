@@ -410,8 +410,10 @@ def test_worker_refuses_research_whose_worktree_changed_after_the_report(
 
 
 def test_failed_research_keeps_its_report_and_warns_if_securing_fails(
-    tmp_path: Path,
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
 ) -> None:
+    secret = "research-report-secret-12345"
+    monkeypatch.setenv("OPENCODE_API_KEY", secret)
     config = _config(tmp_path)
     state = tmp_path / "state"
     workspace = FakeWorkspace()
@@ -426,7 +428,7 @@ def test_failed_research_keeps_its_report_and_warns_if_securing_fails(
     ws = workspace.prepare(ticket.id, ticket.title, tmp_path)
     workspace.touch(ws)
     report = {
-        "summary": "the answer", "files_changed": [], "checks_run": [],
+        "summary": f"the answer {secret}", "files_changed": [], "checks_run": [],
         "risks": [], "follow_ups": [],
     }
     values = {
@@ -438,7 +440,10 @@ def test_failed_research_keeps_its_report_and_warns_if_securing_fails(
     after = queue.get(ticket.id)
     assert after is not None and after.state == "failed"
     assert after.result is not None
-    assert after.result["reports"]["investigate"]["summary"] == "the answer"
+    assert after.result["reports"]["investigate"]["summary"] == (
+        "the answer [REDACTED:OPENCODE_API_KEY]"
+    )
+    assert secret not in json.dumps(after.result)
     assert "research without a report or with a changed worktree" in (after.error or "")
 
     warning_ws = _SecureFakeWorkspace(fail=True)
