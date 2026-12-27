@@ -534,6 +534,99 @@ def test_apply_is_all_or_nothing_on_io_error(env: Env) -> None:
     assert got.prompt == "Prompt nuevo."
 
 
+def test_preview_reports_controls_bypassed_by_condition_or_group(env: Env) -> None:
+    store = env.store
+
+    def save(raw: dict[str, Any]) -> None:
+        try:
+            base = store.get_pipeline(raw["id"])[1]
+        except NotFound:
+            base = None
+        store.save_pipeline(PipelineDoc.model_validate(raw), base_hash=base)
+
+    def lost(raw: dict[str, Any]) -> set[tuple[str, str]]:
+        preview = env.bundles.preview(_content(pipelines=[raw]))
+        assert _errors(preview.issues) == []
+        return {(item.node, item.control) for item in preview.lost_controls}
+
+    # An unchanged pipeline reports no lost control.
+    same = _mine(store)
+    store.save_pipeline(same)
+    preview = env.bundles.preview(_content(pipelines=[same.model_dump(mode="json", by_alias=True)]))
+    assert preview.lost_controls == []
+    assert preview.approvals == [] and preview.optionals == []
+
+    # Approval bypassed by an always-true condition that goes straight to integrate.
+    approval_old = _pipeline_with_approval(store)
+    save(approval_old)
+    approval_new = copy.deepcopy(approval_old)
+    approval_new["nodes"].append({
+        "id": "skip", "type": "condition",
+        "test": {"field": "round", "op": "gt", "value": -1},
+    })
+    for edge in approval_new["edges"]:
+        if edge["from"] == "release" and edge["on"] == "ok":
+            edge["to"] = "skip"
+    approval_new["edges"].extend([
+        {"from": "skip", "on": "yes", "to": "review"},
+        {"from": "skip", "on": "no", "to": "approve"},
+    ])
+    assert ("approve", "approval") in lost(approval_new)
+
+    # Security bypassed by an always-true condition, keeping the node in the graph.
+    classic = store.get_pipeline("classic")[0].model_dump(mode="json", by_alias=True)
+    classic["id"] = "mine"
+    classic["name"] = "Mine"
+    for node in classic["nodes"]:
+        if node["id"] in ("qa", "security"):
+            node["optional"] = False
+    save(classic)
+    security_new = copy.deepcopy(classic)
+    security_new["nodes"].append({
+        "id": "skip", "type": "condition",
+        "test": {"field": "round", "op": "gt", "value": -1},
+    })
+    for edge in security_new["edges"]:
+        if edge["from"] == "qa" and edge["on"] == "accept":
+            edge["to"] = "skip"
+    security_new["edges"].extend([
+        {"from": "skip", "on": "yes", "to": "release"},
+        {"from": "skip", "on": "no", "to": "security"},
+    ])
+    assert lost(security_new) == {("security", "security")}
+
+    # A control inside a group is lost when a condition routes around the group.
+    grouped = copy.deepcopy(classic)
+    for node in grouped["nodes"]:
+        if node["id"] in ("qa", "security"):
+            node["group"] = "verify"
+    grouped["nodes"].append({"id": "verify", "type": "group", "label": "Verify"})
+    grouped["edges"] = [
+        edge for edge in grouped["edges"]
+        if edge["from"] not in ("qa", "security") and edge["to"] not in ("qa", "security")
+    ]
+    grouped["edges"].extend([
+        {"from": "checks", "on": "pass", "to": "verify"},
+        {"from": "verify", "on": "accept", "to": "release"},
+        {"from": "verify", "on": "reject", "to": "build"},
+    ])
+    save(grouped)
+    grouped_new = copy.deepcopy(grouped)
+    grouped_new["nodes"].append({
+        "id": "skip", "type": "condition",
+        "test": {"field": "round", "op": "gt", "value": -1},
+    })
+    for edge in grouped_new["edges"]:
+        if edge["from"] == "checks" and edge["on"] == "pass":
+            edge["to"] = "skip"
+    grouped_new["edges"].extend([
+        {"from": "skip", "on": "yes", "to": "release"},
+        {"from": "skip", "on": "no", "to": "verify"},
+    ])
+    assert lost(grouped_new) == {("qa", "qa"), ("security", "security")}
+    assert lost(grouped) == set()
+
+
 def test_preview_reports_removed_renamed_or_reassigned_required_review_nodes(env: Env) -> None:
     store = env.store
     old = store.get_pipeline("classic")[0].model_dump(mode="json", by_alias=True)

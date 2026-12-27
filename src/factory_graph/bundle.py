@@ -14,9 +14,13 @@ from . import agents as agents_module
 from . import pipeline as pipeline_module
 from .api.schema import (
     AgentDoc,
+    AgentNode,
+    ApprovalNode,
     Bundle,
+    ChecksNode,
     ImportAccess,
     ImportApprovalChange,
+    ImportControlLoss,
     ImportEscalationChange,
     ImportItem,
     ImportModel,
@@ -49,6 +53,36 @@ from .skills import parse_front_matter, validate_skill
 
 def _issue(path: str, code: str, message: str, *, severity: str = "error") -> Issue:
     return Issue(path=path, code=code, message=message, severity=severity)
+
+
+_CONTROL_ROLES = ("review", "qa", "security")
+
+
+def _required_controls(doc: PipelineDoc, agents: dict[str, AgentDoc]) -> dict[str, str]:
+    """Non-optional controls that every path from checks to the terminal has to cross."""
+    checks = [node.id for node in doc.nodes if isinstance(node, ChecksNode)]
+    terminal = pipeline_module._terminal_id(doc)
+    if not checks or terminal is None:
+        return {}
+    adjacency = pipeline_module._adjacency(doc)
+    result: dict[str, str] = {}
+    for node in doc.nodes:
+        if isinstance(node, ApprovalNode):
+            control = "approval"
+        elif isinstance(node, AgentNode) and not node.optional:
+            agent = agents.get(node.agent)
+            control = agent.role if agent is not None and agent.role in _CONTROL_ROLES else None
+        else:
+            control = None
+        if control is None:
+            continue
+        blocked = {node.group} if isinstance(node, AgentNode) and node.group is not None else {node.id}
+        if all(
+            terminal not in pipeline_module.reachable(adjacency, check, without=blocked)
+            for check in checks
+        ):
+            result[node.id] = control
+    return result
 
 
 def _destination(provider: str, config: Any) -> str:
@@ -405,6 +439,7 @@ class BundleStore:
         protected_roles = ("review", "qa", "security")
         approvals: list[ImportApprovalChange] = []
         optionals: list[ImportOptionalChange] = []
+        lost_controls: list[ImportControlLoss] = []
         for doc in bundle.pipelines:
             stored = store.read_json("pipelines", doc.id, PipelineDoc)
             previous_doc = (
@@ -429,6 +464,15 @@ class BundleStore:
                 )
             if previous_doc is None:
                 continue
+            old_controls = _required_controls(previous_doc, old_agents)
+            new_controls = _required_controls(doc, candidate_agents)
+            for node_id in sorted(old_controls):
+                if new_controls.get(node_id) != old_controls[node_id]:
+                    lost_controls.append(
+                        ImportControlLoss(
+                            pipeline=doc.id, node=node_id, control=old_controls[node_id],
+                        )
+                    )
             new_nodes = {node.id: node for node in doc.nodes}
             for old in previous_doc.nodes:
                 if getattr(old, "type", None) != "agent":
@@ -567,6 +611,7 @@ class BundleStore:
             access=access,
             approvals=approvals,
             optionals=optionals,
+            lost_controls=lost_controls,
             prompt_changes=prompt_changes,
             models=models,
             escalations=escalations,

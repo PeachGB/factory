@@ -1012,6 +1012,12 @@ class ImportApprovalChange(_Strict):
     action: Literal["added", "removed"]
 
 
+class ImportControlLoss(_Strict):
+    pipeline: Id
+    node: Id
+    control: Literal["approval", "review", "qa", "security"]
+
+
 class ImportOptionalChange(_Strict):
     pipeline: Id
     node: Id
@@ -1066,6 +1072,7 @@ class ImportPreview(_Strict):
     access: list[ImportAccess]
     approvals: list[ImportApprovalChange]
     optionals: list[ImportOptionalChange]
+    lost_controls: list[ImportControlLoss]
     prompt_changes: list[ImportPromptChange]
     models: list[ImportModel]
     escalations: list[ImportEscalationChange]

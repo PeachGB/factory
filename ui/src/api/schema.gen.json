@@ -1638,6 +1638,38 @@
       "title": "ImportApprovalChange",
       "type": "object"
     },
+    "ImportControlLoss": {
+      "additionalProperties": false,
+      "properties": {
+        "control": {
+          "enum": [
+            "approval",
+            "review",
+            "qa",
+            "security"
+          ],
+          "title": "Control",
+          "type": "string"
+        },
+        "node": {
+          "pattern": "^[a-z][a-z0-9-]{0,31}$",
+          "title": "Node",
+          "type": "string"
+        },
+        "pipeline": {
+          "pattern": "^[a-z][a-z0-9-]{0,31}$",
+          "title": "Pipeline",
+          "type": "string"
+        }
+      },
+      "required": [
+        "pipeline",
+        "node",
+        "control"
+      ],
+      "title": "ImportControlLoss",
+      "type": "object"
+    },
     "ImportEscalationChange": {
       "additionalProperties": false,
       "properties": {
@@ -1907,6 +1939,13 @@
           "title": "Items",
           "type": "array"
         },
+        "lost_controls": {
+          "items": {
+            "$ref": "#/$defs/ImportControlLoss"
+          },
+          "title": "Lost Controls",
+          "type": "array"
+        },
         "models": {
           "items": {
             "$ref": "#/$defs/ImportModel"
@@ -1966,6 +2005,7 @@
         "access",
         "approvals",
         "optionals",
+        "lost_controls",
         "prompt_changes",
         "models",
         "escalations",
@@ -2046,6 +2086,13 @@
           "title": "Items",
           "type": "array"
         },
+        "lost_controls": {
+          "items": {
+            "$ref": "#/$defs/ImportControlLoss"
+          },
+          "title": "Lost Controls",
+          "type": "array"
+        },
         "models": {
           "items": {
             "$ref": "#/$defs/ImportModel"
@@ -2105,6 +2152,7 @@
         "access",
         "approvals",
         "optionals",
+        "lost_controls",
         "prompt_changes",
         "models",
         "escalations",

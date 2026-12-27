@@ -300,6 +300,12 @@ export interface ImportApprovalChange {
   pipeline: string;
 }
 
+export interface ImportControlLoss {
+  control: "approval" | "review" | "qa" | "security";
+  node: string;
+  pipeline: string;
+}
+
 export interface ImportEscalationChange {
   agent: string;
   from: string[];
@@ -340,6 +346,7 @@ export interface ImportPreview {
   escalations: ImportEscalationChange[];
   issues: Issue[];
   items: ImportItem[];
+  lost_controls: ImportControlLoss[];
   models: ImportModel[];
   network: unknown[];
   optionals: ImportOptionalChange[];
@@ -362,6 +369,7 @@ export interface ImportPreviewResult {
   escalations: ImportEscalationChange[];
   issues: Issue[];
   items: ImportItem[];
+  lost_controls: ImportControlLoss[];
   models: ImportModel[];
   network: unknown[];
   optionals: ImportOptionalChange[];

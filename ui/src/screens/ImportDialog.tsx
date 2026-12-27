@@ -9,6 +9,7 @@ import { ErrorNote } from "../ui/kit-extra";
 
 const KIND = { pipeline: "Pipeline", agent: "Agente", skill: "Skill" };
 const PROMPT_ACTION = { added: "agrega instrucciones", removed: "quita instrucciones", changed: "cambia instrucciones" };
+const CONTROL = { approval: "aprobación", review: "revisión", qa: "QA", security: "seguridad" };
 
 /** Shows everything an imported file would change before anything is saved. */
 export function ImportDialog({ onClose }: { onClose: () => void }) {
@@ -34,6 +35,7 @@ export function ImportDialog({ onClose }: { onClose: () => void }) {
         {p.access.length > 0 && <section><h3>Permisos</h3><ul className="bullets">{p.access.map((a) => <li key={a.agent}><strong>{a.agent}</strong> {a.from ? <>pasa de «{ACCESS[a.from as keyof typeof ACCESS] ?? a.from}» a </> : null}«{ACCESS[a.to as keyof typeof ACCESS] ?? a.to}»</li>)}</ul></section>}
         {p.approvals.length > 0 && <section><h3>Control de aprobación</h3><ul className="bullets">{p.approvals.map((a) => <li key={a.pipeline + a.node}><strong>{a.pipeline}</strong>: nodo de aprobación <code>{a.node}</code> {a.action === "added" ? "agregado" : "quitado"}</li>)}</ul></section>}
         {p.optionals.length > 0 && <section><h3>Revisiones opcionales</h3><ul className="bullets">{p.optionals.map((o) => <li key={o.pipeline + o.node}><strong>{o.pipeline}</strong>: <code>{o.node}</code> ({o.role}) {o.action === "removed" ? "se quita de la pipeline" : <>pasa de {o.from ? "opcional" : "obligatorio"} a {o.to ? "opcional" : "obligatorio"}{o.new_role ? <> y el nodo pasa a {o.new_agent ? `${o.new_agent} ` : ""}({o.new_role})</> : null}</>}</li>)}</ul></section>}
+        {p.lost_controls.length > 0 && <section><h3>Controles que dejan de exigirse</h3><ul className="bullets">{p.lost_controls.map((c) => <li key={c.pipeline + c.node + c.control}><strong>{c.pipeline}</strong>: ya no obliga a pasar por <code>{c.node}</code> ({CONTROL[c.control]})</li>)}</ul></section>}
         {p.prompt_changes.length > 0 && <section><h3>Instrucciones personalizadas</h3><ul className="bullets">{p.prompt_changes.map((c) => <li key={c.agent}><strong>{c.agent}</strong>: {PROMPT_ACTION[c.action]}{c.from && <details><summary>texto anterior</summary><pre className="well output">{visible(c.from)}</pre></details>}{c.to && <details><summary>texto nuevo</summary><pre className="well output">{visible(c.to)}</pre></details>}</li>)}</ul></section>}
         {elsewhere.length > 0 && <div className="notice notice-call"><Icon name="warn" /><div className="grow"><strong>Tu código se manda a otros proveedores</strong><ul className="bullets">{elsewhere.map((e) => <li key={e} className="wrap-anywhere">{visible(e)}</li>)}</ul></div></div>}
         {p.models.length > 0 && <section><h3>Modelos</h3><ul className="bullets">{p.models.map((m) => <li key={m.agent}><strong>{m.agent}</strong>: <span className="mono">{visible(m.to.join(", "))}</span></li>)}</ul></section>}
