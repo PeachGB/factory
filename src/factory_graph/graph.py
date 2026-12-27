@@ -965,7 +965,6 @@ def _plan_node(deps: GraphDeps, flow: Flow, state: GraphState) -> dict[str, Any]
         _ticket_text(state)
         + "\n\n"
         + guidance_block
-        + _feedback_text(state, "Feedback on the work done so far")
         + _join_notes(state, "lead", "Notes")
         + "Produce a plan. Ask a question only when a human decision is required first."
     )
