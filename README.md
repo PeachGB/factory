@@ -334,14 +334,16 @@ Tried with a real model: the Claude Code harness, on a subscription login, with 
 Code 2.1.358, Haiku). It returned a valid rejection for a planted bug, could not read outside the worktree,
 and a hostile repository's hooks and settings did not run. One whole ticket also went from plan to
 integration with Haiku as lead and reviewer and a scripted builder: three justified rejections, a question,
-an answer, an accept.
+an answer, an accept. On an early version of the engine, one ticket in a tiny repository was planned and
+reviewed by Haiku and built by `opencode-go/deepseek-v4.1-flash`, and the native harness made one small call
+each to that model, `glm-5.3`, `qwen3.7-plus` and `step-5`.
 
 **Not tried with a real model:**
 
-- a ticket built by a model;
+- a whole ticket on the current engine, service and desktop app;
 - the default `opus` model;
-- the native harness, with OpenCode Go or with the Anthropic API;
-- `opencode-go/qwen3.7-plus` in particular: the provider lists it only for its Messages API, and the default
-  configuration calls it through chat completions;
+- the native harness with the Anthropic API;
+- `opencode-go/qwen3.7-plus` beyond that one call: the provider lists it only for its Messages API, and the
+  default configuration calls it through chat completions;
 - how either provider, or Claude Code, words a reached limit. An unrecognised message ends that role as
   failed and asks you, instead of moving to the fallback model.

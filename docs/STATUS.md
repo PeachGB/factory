@@ -16,31 +16,41 @@ Every part below ended with an independent ACCEPT. Most were rejected at least o
 | Claude Code harness for all roles, including build | `sec-claude.md` | Security review, one real Haiku builder run |
 | Git workspace: secure, quarantine, abort, merges | `rev-gitws-2.md`, `sec-prerelease.md` | Fault injection, 51 awkward abort cases |
 | Service, socket API, chat, jobs, queue, merges, import | `rev-wp17.md`, `sec-wp17.md`, `rev-handlers.md` | General and security reviews, handler tests |
-| Desktop app | `rev-ui.md`, `rev-prerelease.md` | Chromium and the native window, with the demo harness |
+| Desktop app | `rev-ui.md`, `rev-prerelease.md`; QA verdict YES at c21b9ec | Reviews in Chromium; QA drove every main flow in the native debug window, demo harness |
 | Import preview | `sec-prerelease.md` | 1,600 random files: no change of route went unreported |
 | Arch package and service start | `rev-arch.md` | Clean `makepkg`; run at its real `/usr` paths in a sandbox |
 
-One real ticket ran from plan to integrated with real models from the command line (stage 1, before the app).
+QA clicked these for real in the native window: add project, "Probar", merge apply, import apply, save an agent, and more than 20
+desktop notifications (dunst). Its report is `~/.cache/factory-graph-qa/report.md`. Screens changed after c21b9ec (chat proposals,
+import preview, service start) were checked in Chromium; of those, only the start button was also clicked in the packaged app.
+
+With real models, on an early version of the engine and from the command line: one ticket from plan to integrated (lead and review
+on Haiku, build on deepseek-v4.1-flash), and one small call each to deepseek-v4.1-flash, glm-5.3, qwen3.7-plus and step-5 through
+OpenCode Go. Claude Code as builder was one single role call, not a ticket.
 
 ## Never tested
 
-- The app with real models: every run of the app used the demo harness. Start with a small ticket in a throwaway repository.
+- A ticket with real models on the current engine, service and app: they all ran with the demo harness. Start with a small ticket
+  in a throwaway repository.
+- The release build of the app beyond the welcome screen, connecting and the start button.
 - `pacman` install, upgrade, removal and rollback.
 - The unit under a live systemd user manager: enable, start with the session, the restart limit, a masked unit.
 - A real Secret Service keyring.
 - How a provider words a reached usage limit.
+- Heavy load, a dependency audit, git versions other than 2.56.1, and other file systems.
 
 ## Known limits, deferred on purpose
 
 Import preview:
 - A change of effort, turns, time limit or escalation of an agent shows only "reemplaza". Add a line per agent.
 - The route entry does not say which edges changed, and reads as noise when only a limit changed. List the edges.
-- `preview_hash` does not cover pipelines outside the file, so one that starts using the agent between preview and import is missed.
+- `preview_hash` does not cover pipelines or agents outside the file, so a change to them between preview and import is missed.
 - A new pipeline can be drawn with an approval that no ticket reaches; the dialog lists the approval and the condition that skips it.
 - An id whose file was deleted by hand shows as "nuevo" even if a project still names it.
 
 Git:
-- Two unusual kinds of `.gitattributes` line are still accepted (N11). No filter could be made to run through them.
+- Two unusual kinds of `.gitattributes` line are still accepted (N11). No filter could be made to run through them,
+  but a later ticket that adds a file with that name is refused.
 - Aborting a merge does not report a tracked file inside a folder of mode 000 as unsaved, and a file marked assume-unchanged makes
   each retry fail. Nothing was lost in either case.
 
@@ -50,7 +60,11 @@ App and service:
 - Pressing start while the old service is still stopping can show an error for a moment.
 - If the service is started without systemd and never connects, the error still suggests `journalctl`.
 - A project file that cannot be read is skipped by `project.list`, so the project disappears from the app without a reason.
-- Every command takes about 4.5 s to start.
+- The project page lists at most 200 tickets, with no way to reach the rest.
+- A chat proposal decided in another client keeps its buttons if it is older than the newest 100 messages; pressing one gives a clear
+  error.
+- Some texts from the service are still in English ("abandoned by user").
+- Every command of the installed package takes about 4.5 s to start.
 
 ## Next
 
