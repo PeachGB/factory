@@ -22,30 +22,77 @@ uv run factory-graph dry-run "Add a health endpoint"   # the whole workflow; no 
 ## Arch package
 
 `packaging/arch/PKGBUILD` builds the service venv from `uv.lock` (system Python 3.14) and the release
-Tauri app from the checkout's source. It builds no remote source because the repository has no upstream
-URL or license yet: `url` is unset and `license=('unknown')` until both are declared.
+Tauri app from committed `HEAD` only; uncommitted and untracked files are not packaged, and `makepkg`
+warns when the checkout is dirty. There is no remote source: the repository has no upstream URL or
+license yet, so `url` is unset and `license=('unknown')` until both are declared. Build output under
+`packaging/arch` (`src/`, `pkg/`, `*.pkg.tar*`) is ignored by git.
+
+If you previously ran `factory-graph service install` from a source checkout, remove that user unit before
+installing the package: `~/.config/systemd/user/factory-graph.service` shadows the packaged unit.
 
 ```sh
-cp -a /path/to/factory-graph /path/to/clean-repo
-cd /path/to/clean-repo/packaging/arch
-makepkg                                  # needs uv, nodejs, pnpm, rust and pkgconf
+uv run factory-graph service uninstall
+```
+
+First install, from the checkout:
+
+```sh
+cd packaging/arch
+makepkg -C                               # needs uv, nodejs, pnpm, rust and pkgconf
 sudo pacman -U factory-graph-0.1.0-1-x86_64.pkg.tar.zst
+systemctl --user daemon-reload
+systemctl --user enable --now factory-graph.service
 ```
 
 The package installs `factory-graph`, the desktop app and its entry and icon, and the user unit in
-`/usr/lib/systemd/user/factory-graph.service`. It does not enable or start the unit on install. With a
-user session running:
+`/usr/lib/systemd/user/factory-graph.service`. It does not enable or start the unit on install. It
+depends on Python 3.14, bubblewrap, git 2.44+ and the GTK/WebKit runtime; `libsecret` (keyring) and
+`libnotify` (notifications) are optional.
+
+Upgrade: stop before replacing files, build, install, reload, then start:
 
 ```sh
+systemctl --user stop factory-graph.service
+cd packaging/arch
+makepkg -Cf
+sudo pacman -U factory-graph-0.1.0-1-x86_64.pkg.tar.zst
 systemctl --user daemon-reload
-systemctl --user enable --now factory-graph.service   # optional: the app can start it too
+systemctl --user start factory-graph.service
 ```
 
-It depends on Python 3.14, bubblewrap, git 2.44+ and the GTK/WebKit runtime; `libsecret` (keyring) and
-`libnotify` (notifications) are optional. Stop the service before upgrading or removing the package:
-pacman does not stop user services. Config and state stay in `~/.config/factory-graph` and
-`~/.local/state/factory-graph` across upgrades and removals; delete them yourself for a clean removal.
+Bump `pkgver` or `pkgrel` in `PKGBUILD` for a distinguishable upgrade package; `-f` overwrites the
+archive when the version stays the same.
+
+Removal:
+
+```sh
+systemctl --user disable --now factory-graph.service
+sudo pacman -R factory-graph
+systemctl --user daemon-reload
+```
+
+Removal leaves config in `~/.config/factory-graph` (including an `env` key file), state in
+`~/.local/state/factory-graph` (`queue.db`, checkpoints, backups, logs and worktrees), keyring entries
+under `application=factory-graph` (`secret-tool clear application factory-graph key <ENV_NAME>` per key),
+and `factory/*` branches in your project repositories. Delete those yourself for a clean removal.
 `factory-graph service install` is for source installs, not the packaged unit.
+
+Rollback: keep the previous package archive. Stop the service, install the old archive
+(`sudo pacman -U /path/to/old.pkg.tar.zst`), run `systemctl --user daemon-reload`, then
+`systemctl --user start factory-graph.service`. Between versions on schema 1 nothing is lost. Newer code
+may migrate `queue.db`; older code refuses a newer schema, so rolling back past a migration requires the
+backup made before it, with the service stopped:
+
+```sh
+install -m 600 ~/.local/state/factory-graph/backups/queue-v0-TIMESTAMP.db \
+  ~/.local/state/factory-graph/queue.db
+rm -f ~/.local/state/factory-graph/queue.db-wal ~/.local/state/factory-graph/queue.db-shm
+```
+
+Restoring the v0 backup drops everything written to `queue.db` since the migration: tickets, answers,
+runs, events, chat, jobs and merge records. `checkpoints.db` is not in that backup, so it may not match
+the restored tickets; commits and branches stay in the repositories. New installs have no backup: one is
+made only when migrating from v0.
 
 ## Models
 
