@@ -18,8 +18,10 @@ from .api.schema import (
     ApprovalNode,
     Bundle,
     ChecksNode,
+    ConditionNode,
     ImportAccess,
     ImportApprovalChange,
+    ImportConditionChange,
     ImportControlLoss,
     ImportEscalationChange,
     ImportItem,
@@ -31,6 +33,7 @@ from .api.schema import (
     Issue,
     PipelineDoc,
     PromptText,
+    QuestionNode,
     SavedDoc,
     SkillText,
 )
@@ -58,31 +61,195 @@ def _issue(path: str, code: str, message: str, *, severity: str = "error") -> Is
 _CONTROL_ROLES = ("review", "qa", "security")
 
 
-def _required_controls(doc: PipelineDoc, agents: dict[str, AgentDoc]) -> dict[str, str]:
-    """Non-optional controls that every path from checks to the terminal has to cross."""
+def _required_controls(
+    doc: PipelineDoc, agents: dict[str, AgentDoc], *, optional: bool = False,
+) -> dict[str, str]:
+    """Controls every path from checks to the terminal must cross, alone or as a set.
+
+    With optional, optional review/qa/security nodes are included too because the lead
+    can plan them and they then have to run.
+    """
     checks = [node.id for node in doc.nodes if isinstance(node, ChecksNode)]
     terminal = pipeline_module._terminal_id(doc)
     if not checks or terminal is None:
         return {}
     adjacency = pipeline_module._adjacency(doc)
-    result: dict[str, str] = {}
+    controls: dict[str, tuple[str, str]] = {}
     for node in doc.nodes:
         if isinstance(node, ApprovalNode):
             control = "approval"
-        elif isinstance(node, AgentNode) and not node.optional:
+        elif isinstance(node, AgentNode) and (optional or not node.optional):
             agent = agents.get(node.agent)
             control = agent.role if agent is not None and agent.role in _CONTROL_ROLES else None
         else:
             control = None
         if control is None:
             continue
-        blocked = {node.group} if isinstance(node, AgentNode) and node.group is not None else {node.id}
+        blocked = node.group if isinstance(node, AgentNode) and node.group is not None else node.id
+        controls[node.id] = (control, blocked)
+    result: dict[str, str] = {}
+    for node_id, (control, blocked) in controls.items():
         if all(
-            terminal not in pipeline_module.reachable(adjacency, check, without=blocked)
+            terminal not in pipeline_module.reachable(adjacency, check, without={blocked})
             for check in checks
         ):
-            result[node.id] = control
+            result[node_id] = control
+    by_kind: dict[str, dict[str, str]] = {}
+    for node_id, (control, blocked) in controls.items():
+        by_kind.setdefault(control, {})[node_id] = blocked
+    for control, members in by_kind.items():
+        if control in result.values():
+            continue
+        # No single node is required, but one of this kind always is.
+        if all(
+            terminal not in pipeline_module.reachable(adjacency, check, without=set(members.values()))
+            for check in checks
+        ):
+            result.update({node_id: control for node_id in members})
+    remaining = {
+        node_id: blocked for node_id, (_control, blocked) in controls.items()
+        if node_id not in result
+    }
+    if remaining and all(
+        terminal not in pipeline_module.reachable(adjacency, check, without=set(remaining.values()))
+        for check in checks
+    ):
+        result.update({node_id: controls[node_id][0] for node_id in remaining})
     return result
+
+
+def _control_kinds(
+    doc: PipelineDoc, agents: dict[str, AgentDoc], *, optional: bool = True,
+) -> dict[str, str]:
+    result: dict[str, str] = {}
+    for node in doc.nodes:
+        if isinstance(node, ApprovalNode):
+            result[node.id] = "approval"
+        elif isinstance(node, AgentNode) and (optional or not node.optional):
+            agent = agents.get(node.agent)
+            if agent is not None and agent.role in _CONTROL_ROLES:
+                result[node.id] = agent.role
+    return result
+
+
+def _lost_controls(
+    pipeline: str, old_doc: PipelineDoc, new_doc: PipelineDoc,
+    old_agents: dict[str, AgentDoc], new_agents: dict[str, AgentDoc],
+) -> list[ImportControlLoss]:
+    lost: dict[str, str] = {}
+    for optional in (False, True):
+        before = _required_controls(old_doc, old_agents, optional=optional)
+        after = _required_controls(new_doc, new_agents, optional=optional)
+        for node_id, control in before.items():
+            if after.get(node_id) != control:
+                lost[node_id] = control
+    # A changed condition can switch off a control that is not on every path.
+    old_controls = _control_kinds(old_doc, old_agents)
+    new_optional_required = _required_controls(new_doc, new_agents, optional=True)
+    old_nodes = {node.id: node for node in old_doc.nodes}
+    new_nodes = {node.id: node for node in new_doc.nodes}
+    adjacency = pipeline_module._adjacency(old_doc)
+    for node_id, old_node in old_nodes.items():
+        new_node = new_nodes.get(node_id)
+        if not isinstance(old_node, ConditionNode) or not isinstance(new_node, ConditionNode):
+            continue
+        if old_node.test == new_node.test:
+            continue
+        downstream = pipeline_module.reachable(adjacency, node_id)
+        for control_id, control in old_controls.items():
+            if control_id in downstream and control_id not in new_optional_required:
+                lost.setdefault(control_id, control)
+    return [
+        ImportControlLoss(pipeline=pipeline, node=node_id, control=lost[node_id])
+        for node_id in sorted(lost)
+    ]
+
+
+def _node_mandatory(doc: PipelineDoc, node_id: str) -> bool:
+    entry = pipeline_module._entry_node(doc)
+    terminal = pipeline_module._terminal_id(doc)
+    if entry is None or terminal is None:
+        return False
+    return terminal not in pipeline_module.reachable(
+        pipeline_module._adjacency(doc), entry.id, without={node_id},
+    )
+
+
+def _flow_changes(
+    pipeline: str, old_doc: PipelineDoc | None, new_doc: PipelineDoc,
+) -> list[ImportConditionChange]:
+    old_nodes = {node.id: node for node in old_doc.nodes} if old_doc else {}
+    new_nodes = {node.id: node for node in new_doc.nodes}
+    changes: list[ImportConditionChange] = []
+    for node_id in sorted(set(old_nodes) | set(new_nodes)):
+        old = old_nodes.get(node_id)
+        new = new_nodes.get(node_id)
+        old_condition = old if isinstance(old, ConditionNode) else None
+        new_condition = new if isinstance(new, ConditionNode) else None
+        if old_condition is None and new_condition is None:
+            continue
+        if old_condition is not None and new_condition is None:
+            changes.append(ImportConditionChange(
+                pipeline=pipeline, node=node_id, kind="condition", action="removed",
+                from_=old_condition.test,
+            ))
+            continue
+        if old_condition is None and new_condition is not None:
+            changes.append(ImportConditionChange(
+                pipeline=pipeline, node=node_id, kind="condition", action="added",
+                to=new_condition.test,
+            ))
+            continue
+        assert old_condition is not None and new_condition is not None
+        if old_condition.test != new_condition.test:
+            changes.append(ImportConditionChange(
+                pipeline=pipeline, node=node_id, kind="condition", action="changed",
+                from_=old_condition.test, to=new_condition.test,
+            ))
+        if (
+            old_doc is not None
+            and _node_mandatory(old_doc, node_id)
+            and not _node_mandatory(new_doc, node_id)
+        ):
+            changes.append(ImportConditionChange(
+                pipeline=pipeline, node=node_id, kind="condition", action="bypassed",
+                from_=old_condition.test, to=new_condition.test,
+            ))
+    for node_id in sorted(set(old_nodes) | set(new_nodes)):
+        old = old_nodes.get(node_id)
+        new = new_nodes.get(node_id)
+        old_question = old if isinstance(old, QuestionNode) else None
+        new_question = new if isinstance(new, QuestionNode) else None
+        if old_question is None and new_question is None:
+            continue
+        if old_question is not None and new_question is None:
+            changes.append(ImportConditionChange(
+                pipeline=pipeline, node=node_id, kind="question", action="removed",
+                from_=old_question.text,
+            ))
+            continue
+        if old_question is None and new_question is not None:
+            changes.append(ImportConditionChange(
+                pipeline=pipeline, node=node_id, kind="question", action="added",
+                to=new_question.text,
+            ))
+            continue
+        assert old_question is not None and new_question is not None
+        if old_question.text != new_question.text:
+            changes.append(ImportConditionChange(
+                pipeline=pipeline, node=node_id, kind="question", action="changed",
+                from_=old_question.text, to=new_question.text,
+            ))
+        if (
+            old_doc is not None
+            and _node_mandatory(old_doc, node_id)
+            and not _node_mandatory(new_doc, node_id)
+        ):
+            changes.append(ImportConditionChange(
+                pipeline=pipeline, node=node_id, kind="question", action="bypassed",
+                from_=old_question.text, to=new_question.text,
+            ))
+    return changes
 
 
 def _destination(provider: str, config: Any) -> str:
@@ -440,11 +607,13 @@ class BundleStore:
         approvals: list[ImportApprovalChange] = []
         optionals: list[ImportOptionalChange] = []
         lost_controls: list[ImportControlLoss] = []
+        condition_changes: list[ImportConditionChange] = []
         for doc in bundle.pipelines:
             stored = store.read_json("pipelines", doc.id, PipelineDoc)
             previous_doc = (
                 stored.doc if stored.exists and isinstance(stored.doc, PipelineDoc) else None
             )
+            condition_changes.extend(_flow_changes(doc.id, previous_doc, doc))
             old_nodes = {node.id: node for node in previous_doc.nodes} if previous_doc else {}
             old_approvals = {
                 node_id for node_id, node in old_nodes.items()
@@ -464,15 +633,9 @@ class BundleStore:
                 )
             if previous_doc is None:
                 continue
-            old_controls = _required_controls(previous_doc, old_agents)
-            new_controls = _required_controls(doc, candidate_agents)
-            for node_id in sorted(old_controls):
-                if new_controls.get(node_id) != old_controls[node_id]:
-                    lost_controls.append(
-                        ImportControlLoss(
-                            pipeline=doc.id, node=node_id, control=old_controls[node_id],
-                        )
-                    )
+            lost_controls.extend(_lost_controls(
+                doc.id, previous_doc, doc, old_agents, candidate_agents,
+            ))
             new_nodes = {node.id: node for node in doc.nodes}
             for old in previous_doc.nodes:
                 if getattr(old, "type", None) != "agent":
@@ -496,9 +659,13 @@ class BundleStore:
                 new_optional = bool(replacement.optional)
                 new_agent_doc = candidate_agents.get(replacement.agent)
                 new_role = new_agent_doc.role if new_agent_doc is not None else None
-                if old_optional == new_optional and old_role == new_role:
+                if (
+                    old_optional == new_optional
+                    and old_role == new_role
+                    and old.agent == replacement.agent
+                ):
                     continue
-                role_changed = new_role != old_role
+                role_changed = new_role != old_role or old.agent != replacement.agent
                 optionals.append(
                     ImportOptionalChange(
                         pipeline=doc.id, node=old.id, agent=old.agent,
@@ -508,6 +675,13 @@ class BundleStore:
                         new_role=new_role if role_changed else None,
                     )
                 )
+
+        for pipeline_id, existing_doc in store._all_pipelines():
+            if pipeline_id in seen_pipelines:
+                continue
+            lost_controls.extend(_lost_controls(
+                pipeline_id, existing_doc, existing_doc, old_agents, candidate_agents,
+            ))
 
         prompt_changes: list[ImportPromptChange] = []
         escalations: list[ImportEscalationChange] = []
@@ -612,6 +786,7 @@ class BundleStore:
             approvals=approvals,
             optionals=optionals,
             lost_controls=lost_controls,
+            condition_changes=condition_changes,
             prompt_changes=prompt_changes,
             models=models,
             escalations=escalations,

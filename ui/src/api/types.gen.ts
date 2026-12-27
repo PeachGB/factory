@@ -300,6 +300,15 @@ export interface ImportApprovalChange {
   pipeline: string;
 }
 
+export interface ImportConditionChange {
+  action: "added" | "removed" | "changed" | "bypassed";
+  from?: string | ConditionTest | null;
+  kind: "condition" | "question";
+  node: string;
+  pipeline: string;
+  to?: string | ConditionTest | null;
+}
+
 export interface ImportControlLoss {
   control: "approval" | "review" | "qa" | "security";
   node: string;
@@ -343,6 +352,7 @@ export interface ImportPreview {
   affected_agents: string[];
   approvals: ImportApprovalChange[];
   commands: unknown[];
+  condition_changes: ImportConditionChange[];
   escalations: ImportEscalationChange[];
   issues: Issue[];
   items: ImportItem[];
@@ -366,6 +376,7 @@ export interface ImportPreviewResult {
   affected_agents: string[];
   approvals: ImportApprovalChange[];
   commands: unknown[];
+  condition_changes: ImportConditionChange[];
   escalations: ImportEscalationChange[];
   issues: Issue[];
   items: ImportItem[];

@@ -1,6 +1,6 @@
 import { useState } from "react";
 import { call, transport, useAction } from "../api/client";
-import type { ImportPreview } from "../api/types.gen";
+import type { ConditionTest, ImportConditionChange, ImportPreview } from "../api/types.gen";
 import { useToast } from "../app/crew";
 import { ACCESS, visible } from "../text/es";
 import { Icon } from "../ui/Icon";
@@ -10,6 +10,31 @@ import { ErrorNote } from "../ui/kit-extra";
 const KIND = { pipeline: "Pipeline", agent: "Agente", skill: "Skill" };
 const PROMPT_ACTION = { added: "agrega instrucciones", removed: "quita instrucciones", changed: "cambia instrucciones" };
 const CONTROL = { approval: "aprobación", review: "revisión", qa: "QA", security: "seguridad" };
+const CONDITION_FIELD: Record<ConditionTest["field"], string> = {
+  template: "la plantilla", priority: "la prioridad", planned: "los roles planificados",
+  round: "la vuelta", changed_files: "los archivos cambiados", diff_chars: "los caracteres del diff",
+};
+
+function describeCondition(test: string | ConditionTest | null | undefined): string {
+  if (test === null || test === undefined) return "";
+  if (typeof test === "string") return test;
+  const field = CONDITION_FIELD[test.field] ?? test.field;
+  const values = Array.isArray(test.value) ? test.value.join(", ") : String(test.value);
+  if (test.op === "in") return `${field} está en ${values}`;
+  if (test.op === "any_glob") return `${field} coincide con ${values}`;
+  return `${field} es mayor que ${values}`;
+}
+
+function describeFlowChange(change: ImportConditionChange): string {
+  const name = change.kind === "condition" ? "la condición" : "la pregunta";
+  const quote = (value: string) => change.kind === "question" ? `«${value}»` : value;
+  const from = quote(visible(describeCondition(change.from_)));
+  const to = quote(visible(describeCondition(change.to)));
+  if (change.action === "added") return `agrega ${name}: ${to}`;
+  if (change.action === "removed") return `quita ${name}: ${from}`;
+  if (change.action === "changed") return `cambia ${name}: de ${from} a ${to}`;
+  return `ahora se puede saltear ${name}: ${from || to}`;
+}
 
 /** Shows everything an imported file would change before anything is saved. */
 export function ImportDialog({ onClose }: { onClose: () => void }) {
@@ -36,6 +61,7 @@ export function ImportDialog({ onClose }: { onClose: () => void }) {
         {p.approvals.length > 0 && <section><h3>Control de aprobación</h3><ul className="bullets">{p.approvals.map((a) => <li key={a.pipeline + a.node}><strong>{a.pipeline}</strong>: nodo de aprobación <code>{a.node}</code> {a.action === "added" ? "agregado" : "quitado"}</li>)}</ul></section>}
         {p.optionals.length > 0 && <section><h3>Revisiones opcionales</h3><ul className="bullets">{p.optionals.map((o) => <li key={o.pipeline + o.node}><strong>{o.pipeline}</strong>: <code>{o.node}</code> ({o.role}) {o.action === "removed" ? "se quita de la pipeline" : <>pasa de {o.from ? "opcional" : "obligatorio"} a {o.to ? "opcional" : "obligatorio"}{o.new_role ? <> y el nodo pasa a {o.new_agent ? `${o.new_agent} ` : ""}({o.new_role})</> : null}</>}</li>)}</ul></section>}
         {p.lost_controls.length > 0 && <section><h3>Controles que dejan de exigirse</h3><ul className="bullets">{p.lost_controls.map((c) => <li key={c.pipeline + c.node + c.control}><strong>{c.pipeline}</strong>: ya no obliga a pasar por <code>{c.node}</code> ({CONTROL[c.control]})</li>)}</ul></section>}
+        {p.condition_changes.length > 0 && <section><h3>Condiciones y preguntas</h3><ul className="bullets">{p.condition_changes.map((c, index) => <li key={`${c.pipeline}:${c.node}:${c.kind}:${c.action}:${index}`}><strong>{c.pipeline}</strong>: <code>{c.node}</code> {describeFlowChange(c)}</li>)}</ul></section>}
         {p.prompt_changes.length > 0 && <section><h3>Instrucciones personalizadas</h3><ul className="bullets">{p.prompt_changes.map((c) => <li key={c.agent}><strong>{c.agent}</strong>: {PROMPT_ACTION[c.action]}{c.from && <details><summary>texto anterior</summary><pre className="well output">{visible(c.from)}</pre></details>}{c.to && <details><summary>texto nuevo</summary><pre className="well output">{visible(c.to)}</pre></details>}</li>)}</ul></section>}
         {elsewhere.length > 0 && <div className="notice notice-call"><Icon name="warn" /><div className="grow"><strong>Tu código se manda a otros proveedores</strong><ul className="bullets">{elsewhere.map((e) => <li key={e} className="wrap-anywhere">{visible(e)}</li>)}</ul></div></div>}
         {p.models.length > 0 && <section><h3>Modelos</h3><ul className="bullets">{p.models.map((m) => <li key={m.agent}><strong>{m.agent}</strong>: <span className="mono">{visible(m.to.join(", "))}</span></li>)}</ul></section>}

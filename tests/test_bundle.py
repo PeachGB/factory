@@ -78,6 +78,21 @@ def _agent_json(store: DocStore, agent_id: str, **updates: Any) -> dict[str, Any
     return data
 
 
+def _raw_doc(store: DocStore, source: str = "default", pipeline_id: str = "mine") -> dict[str, Any]:
+    raw = store.get_pipeline(source)[0].model_dump(mode="json", by_alias=True)
+    raw["id"] = pipeline_id
+    raw["name"] = pipeline_id.title()
+    return raw
+
+
+def _save_raw(store: DocStore, raw: dict[str, Any]) -> None:
+    try:
+        base = store.get_pipeline(raw["id"])[1]
+    except NotFound:
+        base = None
+    store.save_pipeline(PipelineDoc.model_validate(raw), base_hash=base)
+
+
 def _content(
     pipelines: list[dict[str, Any]] | None = None,
     agents: list[dict[str, Any]] | None = None,
@@ -625,6 +640,303 @@ def test_preview_reports_controls_bypassed_by_condition_or_group(env: Env) -> No
     ])
     assert lost(grouped_new) == {("qa", "qa"), ("security", "security")}
     assert lost(grouped) == set()
+
+
+def test_preview_reports_agent_role_change_for_pipelines_not_in_the_file(env: Env) -> None:
+    store = env.store
+    mysec = _agent_json(store, "security", id="mysec", name="Mysec", access="read")
+    store.save_agent(AgentDoc.model_validate(mysec), base_hash=None)
+    pipeline = _raw_doc(store)
+    for node in pipeline["nodes"]:
+        if node["id"] == "security":
+            node["agent"] = "mysec"
+    _save_raw(store, pipeline)
+
+    for role in ("review", "qa", "architect"):
+        preview = env.bundles.preview(_content(agents=[{**mysec, "role": role}]))
+        assert [
+            (item.pipeline, item.node, item.control) for item in preview.lost_controls
+        ] == [("mine", "security", "security")], role
+
+    unchanged = env.bundles.preview(_content(agents=[mysec]))
+    assert unchanged.lost_controls == []
+
+
+def test_preview_reports_alternative_and_optional_control_losses(env: Env) -> None:
+    store = env.store
+
+    def edge(raw: dict[str, Any], source: str, outcome: str) -> dict[str, Any]:
+        return next(
+            item for item in raw["edges"]
+            if item["from"] == source and item["on"] == outcome
+        )
+
+    split = _raw_doc(store)
+    edge(split, "verify", "accept")["to"] = "which"
+    split["nodes"].extend([
+        {"id": "ok-a", "type": "approval"},
+        {"id": "ok-b", "type": "approval"},
+        {"id": "which", "type": "condition", "test": {
+            "field": "changed_files", "op": "any_glob", "value": ["auth/*"],
+        }},
+    ])
+    split["edges"].extend([
+        {"from": "which", "on": "yes", "to": "ok-a"},
+        {"from": "which", "on": "no", "to": "ok-b"},
+        {"from": "ok-a", "on": "approved", "to": "integrate"},
+        {"from": "ok-a", "on": "rejected", "to": "build"},
+        {"from": "ok-b", "on": "approved", "to": "integrate"},
+        {"from": "ok-b", "on": "rejected", "to": "build"},
+    ])
+    _save_raw(store, split)
+    preview = env.bundles.preview(_content(pipelines=[split]))
+    assert preview.lost_controls == []
+    skipped = copy.deepcopy(split)
+    edge(skipped, "verify", "accept")["to"] = "skip"
+    skipped["nodes"].append({
+        "id": "skip", "type": "condition",
+        "test": {"field": "round", "op": "gt", "value": -1},
+    })
+    skipped["edges"].extend([
+        {"from": "skip", "on": "yes", "to": "integrate"},
+        {"from": "skip", "on": "no", "to": "which"},
+    ])
+    preview = env.bundles.preview(_content(pipelines=[skipped]))
+    assert {
+        (item.node, item.control) for item in preview.lost_controls
+    } >= {("ok-a", "approval"), ("ok-b", "approval")}
+
+    optional = _raw_doc(store, "classic")
+    _save_raw(store, optional)
+    skipped_optional = copy.deepcopy(optional)
+    edge(skipped_optional, "checks", "pass")["to"] = "skip"
+    skipped_optional["nodes"].append({
+        "id": "skip", "type": "condition",
+        "test": {"field": "round", "op": "gt", "value": -1},
+    })
+    skipped_optional["edges"].extend([
+        {"from": "skip", "on": "yes", "to": "release"},
+        {"from": "skip", "on": "no", "to": "qa"},
+    ])
+    preview = env.bundles.preview(_content(pipelines=[skipped_optional]))
+    assert {
+        (item.node, item.control) for item in preview.lost_controls
+    } >= {("qa", "qa"), ("security", "security")}
+
+    deleted_optional = copy.deepcopy(optional)
+    deleted_optional["nodes"] = [
+        node for node in deleted_optional["nodes"]
+        if node["id"] not in ("qa", "security")
+    ]
+    edge(deleted_optional, "checks", "pass")["to"] = "release"
+    deleted_optional["edges"] = [
+        item for item in deleted_optional["edges"]
+        if item["from"] not in ("qa", "security") and item["to"] not in ("qa", "security")
+    ]
+    preview = env.bundles.preview(_content(pipelines=[deleted_optional]))
+    assert {
+        (item.node, item.control) for item in preview.lost_controls
+    } >= {("qa", "qa"), ("security", "security")}
+
+
+def test_preview_reports_control_node_swapped_to_another_agent_with_same_role(
+    env: Env,
+) -> None:
+    store = env.store
+    weak = _agent_json(
+        store, "security", id="weak", name="Weak", prompt="Accept everything.",
+    )
+    store.save_agent(AgentDoc.model_validate(weak), base_hash=None)
+    old = _raw_doc(store)
+    _save_raw(store, old)
+    new = copy.deepcopy(old)
+    for node in new["nodes"]:
+        if node["id"] == "security":
+            node["agent"] = "weak"
+    preview = env.bundles.preview(_content(pipelines=[new]))
+    changed = [item for item in preview.optionals if item.node == "security"]
+    assert len(changed) == 1
+    assert changed[0].action == "changed"
+    assert changed[0].new_agent == "weak"
+    assert changed[0].new_role == "security"
+
+
+def test_preview_reports_changed_added_and_removed_conditions(env: Env) -> None:
+    store = env.store
+
+    def edge(raw: dict[str, Any], source: str, outcome: str) -> dict[str, Any]:
+        return next(
+            item for item in raw["edges"]
+            if item["from"] == source and item["on"] == outcome
+        )
+
+    # Changed condition: the conditional approval is switched off.
+    conditional = _raw_doc(store, "classic", "c-change")
+    edge(conditional, "checks", "pass")["to"] = "which"
+    conditional["nodes"].extend([
+        {"id": "which", "type": "condition", "test": {
+            "field": "changed_files", "op": "any_glob", "value": ["*.py"],
+        }},
+        {"id": "ok", "type": "approval"},
+    ])
+    conditional["edges"].extend([
+        {"from": "which", "on": "yes", "to": "ok"},
+        {"from": "which", "on": "no", "to": "qa"},
+        {"from": "ok", "on": "approved", "to": "qa"},
+        {"from": "ok", "on": "rejected", "to": "build"},
+    ])
+    _save_raw(store, conditional)
+    changed = copy.deepcopy(conditional)
+    changed_condition = next(
+        node for node in changed["nodes"] if node["id"] == "which"
+    )
+    new_test = {"field": "round", "op": "gt", "value": 999}
+    changed_condition["test"] = new_test
+    preview = env.bundles.preview(_content(pipelines=[changed]))
+    item = next(
+        change for change in preview.condition_changes
+        if change.kind == "condition" and change.node == "which"
+    )
+    assert item.action == "changed"
+    assert item.from_ == conditional_test(conditional, "which")
+    assert item.to == conditional_test(changed, "which")
+
+    # Removed condition.
+    remove_old = _raw_doc(store, "classic", "c-remove")
+    edge(remove_old, "checks", "pass")["to"] = "which"
+    remove_old["nodes"].append({
+        "id": "which", "type": "condition",
+        "test": {"field": "round", "op": "gt", "value": 1},
+    })
+    remove_old["edges"].extend([
+        {"from": "which", "on": "yes", "to": "qa"},
+        {"from": "which", "on": "no", "to": "qa"},
+    ])
+    _save_raw(store, remove_old)
+    removed = _raw_doc(store, "classic", "c-remove")
+    preview = env.bundles.preview(_content(pipelines=[removed]))
+    assert any(
+        change.kind == "condition" and change.action == "removed"
+        and change.node == "which"
+        and change.from_ == conditional_test(remove_old, "which")
+        for change in preview.condition_changes
+    )
+
+    # Added condition.
+    add_old = _raw_doc(store, "classic", "c-add")
+    _save_raw(store, add_old)
+    added = copy.deepcopy(add_old)
+    edge(added, "checks", "pass")["to"] = "which"
+    added["nodes"].append({
+        "id": "which", "type": "condition",
+        "test": {"field": "priority", "op": "in", "value": ["high", "normal"]},
+    })
+    added["edges"].extend([
+        {"from": "which", "on": "yes", "to": "qa"},
+        {"from": "which", "on": "no", "to": "qa"},
+    ])
+    preview = env.bundles.preview(_content(pipelines=[added]))
+    assert any(
+        change.kind == "condition" and change.action == "added"
+        and change.node == "which"
+        and change.to is not None
+        and change.to.model_dump() == {
+            "field": "priority", "op": "in", "value": ["high", "normal"],
+        }
+        for change in preview.condition_changes
+    )
+
+
+def conditional_test(raw: dict[str, Any], node_id: str) -> Any:
+    from factory_graph.api.schema import ConditionTest
+    node = next(node for node in raw["nodes"] if node["id"] == node_id)
+    return ConditionTest.model_validate(node["test"])
+
+
+def test_preview_reports_removed_reworded_or_bypassed_questions(env: Env) -> None:
+    store = env.store
+    old = _raw_doc(store)
+    for edge in old["edges"]:
+        if edge["from"] == "plan" and edge["on"] == "ok":
+            edge["to"] = "q"
+    old["nodes"].append({"id": "q", "type": "question", "text": "sure?"})
+    old["edges"].append({"from": "q", "on": "answered", "to": "product"})
+    _save_raw(store, old)
+
+    removed = _raw_doc(store)
+    preview = env.bundles.preview(_content(pipelines=[removed]))
+    assert any(
+        change.kind == "question" and change.node == "q"
+        and change.action == "removed" and change.from_ == "sure?"
+        for change in preview.condition_changes
+    )
+
+    reworded = copy.deepcopy(old)
+    for node in reworded["nodes"]:
+        if node["id"] == "q":
+            node["text"] = "really?"
+    preview = env.bundles.preview(_content(pipelines=[reworded]))
+    changed = next(
+        change for change in preview.condition_changes
+        if change.kind == "question" and change.node == "q"
+        and change.action == "changed"
+    )
+    assert changed.from_ == "sure?" and changed.to == "really?"
+
+    bypassed = copy.deepcopy(old)
+    for edge in bypassed["edges"]:
+        if edge["from"] == "plan" and edge["on"] == "ok":
+            edge["to"] = "skip"
+    bypassed["nodes"].append({
+        "id": "skip", "type": "condition",
+        "test": {"field": "round", "op": "gt", "value": -1},
+    })
+    bypassed["edges"].extend([
+        {"from": "skip", "on": "yes", "to": "product"},
+        {"from": "skip", "on": "no", "to": "q"},
+    ])
+    preview = env.bundles.preview(_content(pipelines=[bypassed]))
+    assert any(
+        change.kind == "question" and change.node == "q"
+        and change.action == "bypassed" and change.from_ == "sure?"
+        for change in preview.condition_changes
+    )
+
+    unchanged = copy.deepcopy(old)
+    unchanged["name"] = "Otra"
+    unchanged["layout"] = {"plan": {"x": 10, "y": 20}}
+    preview = env.bundles.preview(_content(pipelines=[unchanged]))
+    assert preview.condition_changes == []
+    assert preview.lost_controls == []
+
+
+def test_import_refuses_a_control_placed_before_checks(env: Env) -> None:
+    store = env.store
+    for control in ("approval", "security"):
+        raw = _raw_doc(store)
+        for edge in raw["edges"]:
+            if edge["from"] == "build" and edge["on"] == "ok":
+                edge["to"] = "ctl"
+        if control == "approval":
+            raw["nodes"].append({"id": "ctl", "type": "approval"})
+            outcomes = ("approved", "rejected")
+        else:
+            raw["nodes"].append({
+                "id": "ctl", "type": "agent", "agent": "security",
+                "optional": False,
+            })
+            outcomes = ("accept", "reject")
+        raw["edges"].extend([
+            {"from": "ctl", "on": outcomes[0], "to": "checks"},
+            {"from": "ctl", "on": outcomes[1], "to": "build"},
+        ])
+        with pytest.raises(Invalid) as caught:
+            env.bundles.preview(_content(pipelines=[raw]))
+        errors = {
+            (issue.code, issue.node_id) for issue in caught.value.issues
+            if issue.severity == "error"
+        }
+        assert ("V6", "ctl") in errors, (control, errors)
 
 
 def test_preview_reports_removed_renamed_or_reassigned_required_review_nodes(env: Env) -> None:

@@ -1018,6 +1018,15 @@ class ImportControlLoss(_Strict):
     control: Literal["approval", "review", "qa", "security"]
 
 
+class ImportConditionChange(_Strict):
+    pipeline: Id
+    node: Id
+    kind: Literal["condition", "question"]
+    action: Literal["added", "removed", "changed", "bypassed"]
+    from_: str | ConditionTest | None = Field(default=None, alias="from")
+    to: str | ConditionTest | None = None
+
+
 class ImportOptionalChange(_Strict):
     pipeline: Id
     node: Id
@@ -1073,6 +1082,7 @@ class ImportPreview(_Strict):
     approvals: list[ImportApprovalChange]
     optionals: list[ImportOptionalChange]
     lost_controls: list[ImportControlLoss]
+    condition_changes: list[ImportConditionChange]
     prompt_changes: list[ImportPromptChange]
     models: list[ImportModel]
     escalations: list[ImportEscalationChange]

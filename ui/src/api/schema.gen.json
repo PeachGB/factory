@@ -1638,6 +1638,77 @@
       "title": "ImportApprovalChange",
       "type": "object"
     },
+    "ImportConditionChange": {
+      "additionalProperties": false,
+      "properties": {
+        "action": {
+          "enum": [
+            "added",
+            "removed",
+            "changed",
+            "bypassed"
+          ],
+          "title": "Action",
+          "type": "string"
+        },
+        "from": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "$ref": "#/$defs/ConditionTest"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "From"
+        },
+        "kind": {
+          "enum": [
+            "condition",
+            "question"
+          ],
+          "title": "Kind",
+          "type": "string"
+        },
+        "node": {
+          "pattern": "^[a-z][a-z0-9-]{0,31}$",
+          "title": "Node",
+          "type": "string"
+        },
+        "pipeline": {
+          "pattern": "^[a-z][a-z0-9-]{0,31}$",
+          "title": "Pipeline",
+          "type": "string"
+        },
+        "to": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "$ref": "#/$defs/ConditionTest"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "To"
+        }
+      },
+      "required": [
+        "pipeline",
+        "node",
+        "kind",
+        "action"
+      ],
+      "title": "ImportConditionChange",
+      "type": "object"
+    },
     "ImportControlLoss": {
       "additionalProperties": false,
       "properties": {
@@ -1918,6 +1989,13 @@
           "title": "Commands",
           "type": "array"
         },
+        "condition_changes": {
+          "items": {
+            "$ref": "#/$defs/ImportConditionChange"
+          },
+          "title": "Condition Changes",
+          "type": "array"
+        },
         "escalations": {
           "items": {
             "$ref": "#/$defs/ImportEscalationChange"
@@ -2006,6 +2084,7 @@
         "approvals",
         "optionals",
         "lost_controls",
+        "condition_changes",
         "prompt_changes",
         "models",
         "escalations",
@@ -2065,6 +2144,13 @@
           "title": "Commands",
           "type": "array"
         },
+        "condition_changes": {
+          "items": {
+            "$ref": "#/$defs/ImportConditionChange"
+          },
+          "title": "Condition Changes",
+          "type": "array"
+        },
         "escalations": {
           "items": {
             "$ref": "#/$defs/ImportEscalationChange"
@@ -2153,6 +2239,7 @@
         "approvals",
         "optionals",
         "lost_controls",
+        "condition_changes",
         "prompt_changes",
         "models",
         "escalations",
