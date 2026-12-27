@@ -324,20 +324,6 @@ def _add_error_names_path(res: proc.ProcResult) -> bool:
     return bool(re.search(r"error:[^\n]*'[^'\n]+'", raw))
 
 
-def _add_error_paths(res: proc.ProcResult) -> list[str]:
-    raw = (res.stderr + res.stdout).decode("utf-8", "replace")
-    paths: list[str] = []
-    for pattern in (
-        r"invalid path '(.*)'", r"unable to add '(.*)'",
-        r"unable to index file '(.*)'", r'open\("(.*)"\)',
-        r"could not open directory '(.*)'",
-    ):
-        for match in re.findall(pattern, raw):
-            if match not in paths:
-                paths.append(match)
-    return paths
-
-
 def _quote_relpath(value: str) -> str:
     return json.dumps(value.replace(os.sep, "/"))
 
@@ -2063,20 +2049,20 @@ class GitWorkspace:
     def _add_all(
         self, ctx: _Ctx, *, env_extra: dict[str, str] | None = None,
         ignore_errors: bool = False,
-    ) -> list[str]:
+    ) -> None:
         args = ["add", "-A"]
         if ignore_errors:
             args.append("--ignore-errors")
         res = self._run(ctx, args, env_extra=env_extra, check=False)
         if res.exit_code == 0:
-            return []
+            return
         message = _short_error(res)
         if ignore_errors and res.exit_code == 1:
             print(
                 f"[workspace] left out worktree paths git refused: {message}",
                 file=sys.stderr, flush=True,
             )
-            return _add_error_paths(res) or [message]
+            return
         if _add_error_names_path(res):
             raise WorktreeRepairable(
                 f"Git add failed: {message}. Remove or rename the path it names, "
@@ -2098,9 +2084,22 @@ class GitWorkspace:
                 os.utime(temp, ns=(real_stat.st_atime_ns, real_stat.st_mtime_ns))
             env = {"GIT_INDEX_FILE": str(temp)}
             self._detach_plain_gitlinks(rec, ctx, env)
-            left_out = self._add_all(ctx, env_extra=env, ignore_errors=ignore_add_errors)
-            if skipped is not None:
-                skipped.extend(left_out)
+            self._add_all(ctx, env_extra=env, ignore_errors=ignore_add_errors)
+            if skipped is not None and ignore_add_errors:
+                # Ask git, not its error text, which tracked and untracked paths it left out.
+                found = self._run(
+                    ctx,
+                    ["diff-files", "--name-only", "-z", "--ignore-submodules=all"],
+                    env_extra=env, max_output=_LIST_CAP,
+                )
+                others = self._run(
+                    ctx, ["ls-files", "--others", "--exclude-standard", "-z"],
+                    env_extra=env, max_output=_LIST_CAP,
+                )
+                for raw in found.stdout.split(b"\0") + others.stdout.split(b"\0"):
+                    path = _decode(raw)
+                    if path and path not in skipped:
+                        skipped.append(path)
             return self._one(ctx, ["write-tree"], env_extra=env)
         finally:
             for path in (temp, lock):

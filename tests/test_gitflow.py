@@ -3030,6 +3030,52 @@ def test_abort_merge_keeps_unreadable_tracked_file_with_both_quote_types(
     assert h.git(repo, "show", f"{ref}:{name}").stdout.decode() == "MODEL WORK\n"
 
 
+@pytest.mark.parametrize(
+    ("name_bytes", "with_plain"),
+    [
+        (b"a\nb.txt", True),
+        (b"a\x01b.txt", False),
+        (b"a\rb.txt", True),
+        (b"caf\xe9.txt", False),
+        (b"d\n1/x.txt", True),
+    ],
+)
+def test_abort_merge_keeps_tracked_work_for_awkward_names(
+    h: Harness, name_bytes: bytes, with_plain: bool,
+) -> None:
+    name = os.fsdecode(name_bytes)
+    repo = h.init_repo(files={
+        "d/a.txt": "A\n", "plain.txt": "old\n", name: "old\n",
+    })
+    h.git(repo, "branch", "dev")
+    gw = GitWorkspace(h.tmp_path / "state", "dev")
+    info = gw.prepare("t-abort-name", "title", repo)
+    (info.path / "d/a.txt").write_text("mine\n")
+    gw.commit(info, "m", gw.snapshot(info))
+    theirs = h.new_commit(repo, "dev", {
+        "d/a.txt": "theirs\n", name: "dev version\n",
+    })
+    h.move_ref(repo, "refs/heads/dev", theirs, h.rev(repo, "dev"))
+    assert gw.merge_integration(info).status == "conflict"
+    (info.path / "d/a.txt").write_text("resolution\n")
+    names = [name] + (["plain.txt"] if with_plain else [])
+    targets = [info.path / item for item in names]
+    for target in targets:
+        target.write_text("MODEL WORK\n")
+        target.chmod(0)
+    try:
+        gw.abort_merge(info)
+    finally:
+        for target in targets:
+            if target.exists():
+                target.chmod(0o644)
+    ref = "refs/factory-graph/discarded/factory/t-abort-name/1"
+    for item, target in zip(names, targets):
+        saved = h.git(repo, "show", f"{ref}:{item}", check=False).stdout
+        kept_worktree = target.exists() and target.read_text() == "MODEL WORK\n"
+        assert saved == b"MODEL WORK\n" or kept_worktree, item
+
+
 def test_abort_merge_raises_if_tracked_path_is_still_left_out(
     h: Harness, monkeypatch: pytest.MonkeyPatch,
 ) -> None:
