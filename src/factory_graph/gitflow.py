@@ -1437,6 +1437,17 @@ class GitWorkspace:
             if self._attr_check_git_dir_state(target) is not False:
                 return target, common / "objects"
             if os.path.lexists(target):
+                try:
+                    st = os.lstat(target)
+                    mode = stat.S_IMODE(st.st_mode)
+                    if (
+                        stat.S_ISDIR(st.st_mode)
+                        and st.st_uid == os.geteuid()
+                        and mode & 0o700 != 0o700
+                    ):
+                        os.chmod(target, mode | 0o700)
+                except OSError:
+                    pass
                 trash = self._tmp_dir / f"attr-check-old-{uuid.uuid4().hex}.git"
                 try:
                     os.rename(target, trash)
@@ -1488,6 +1499,8 @@ class GitWorkspace:
         try:
             if not (target / "HEAD").is_file() or not (target / "config").is_file():
                 return False
+        except PermissionError:
+            return False
         except OSError:
             return None
         argv = [self._git_bin()]
