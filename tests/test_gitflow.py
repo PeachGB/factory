@@ -1,10 +1,14 @@
 import base64
+import fcntl
 import json
 import os
+import resource
 import re
+import shlex
 import shutil
 import stat
 import subprocess
+import sys
 import time
 import uuid
 from pathlib import Path
@@ -134,6 +138,31 @@ def _admin_dir(worktree: Path) -> Path:
     if value.endswith(b"\n"):
         value = value[:-1]
     return Path(os.fsdecode(value))
+
+
+def _quarantine_folders(qroot: Path) -> list[tuple[Path, Path, int]]:
+    """Return (call_folder, entry_folder, mode) and restore access for inspecting tests."""
+    result: list[tuple[Path, Path, int]] = []
+    if not qroot.exists():
+        return result
+    for call in sorted(qroot.iterdir()):
+        if not call.is_dir():
+            continue
+        for folder in sorted(call.iterdir()):
+            if not folder.is_dir():
+                continue
+            mode = stat.S_IMODE(os.stat(folder).st_mode)
+            os.chmod(folder, 0o700)
+            result.append((call, folder, mode))
+    return result
+
+
+def _quarantine_logs(qroot: Path) -> list[str]:
+    return [
+        (folder / "log").read_text()
+        for _call, folder, _mode in _quarantine_folders(qroot)
+        if (folder / "log").is_file()
+    ]
 
 
 # --- prepare and workspace rules -------------------------------------------
@@ -523,8 +552,9 @@ def test_integrate_creates_missing_branch_fast_forwards_and_moves(h: Harness) ->
     (info.path / "a.txt").write_text("new branch\n")
     tree = gw.snapshot(info)
     sha = gw.commit(info, "new branch", tree)
+    base = h.rev(repo, "HEAD")
     res = gw.integrate(info)
-    assert res == IntegrationResult(status="integrated", sha=sha, detail=res.detail)
+    assert res == IntegrationResult(status="integrated", sha=sha, detail=res.detail, base=base)
     assert h.rev(repo, "refs/heads/dev") == sha
     assert gw.is_integrated(info, sha)
     again = gw.integrate(info)
@@ -987,7 +1017,9 @@ def test_source_contains_no_network_argv_or_unsafe_spawn() -> None:
     root = Path(__file__).resolve().parents[1] / "src" / "factory_graph"
     for name in ("gitflow.py", "fake_workspace.py"):
         text = (root / name).read_text()
-        assert not re.search(r"\b(push|fetch|pull)\b", text, re.IGNORECASE)
+        # Hook event names such as pre-push/push-to-checkout are config overrides,
+        # not git subcommands; standalone push/fetch/pull tokens must not appear.
+        assert not re.search(r"(?<![\w-])(push|fetch|pull)(?![\w-])", text, re.IGNORECASE)
         assert "shell=True" not in text
         assert "os.fork" not in text
         assert "multiprocessing" not in text
@@ -1447,7 +1479,7 @@ def test_prepare_existing_allows_repairable_worktree_but_snapshot_and_commit_ref
     assert gw.prepare("t-repair", "title", repo) == info
     assert not nested.exists()
     quarantine = h.tmp_path / "state" / "quarantine" / "t-repair"
-    logs = [p.read_text() for p in quarantine.glob("*/log")]
+    logs = _quarantine_logs(quarantine)
     assert any("sub/.git" in text for text in logs)
     assert gw.snapshot(info) == head_tree
 
@@ -1603,19 +1635,21 @@ def test_secure_moves_all_nested_git_variants_to_quarantine(h: Harness) -> None:
     assert (target / "keep.txt").read_text() == "safe\n"
 
     qroot = state / "quarantine" / "t-secure"
-    dirs = sorted(path for path in qroot.iterdir() if path.is_dir())
-    assert len(dirs) == 4
+    call_dirs = [path for path in qroot.iterdir() if path.is_dir()]
+    assert len(call_dirs) == 1
+    folders = _quarantine_folders(qroot)
+    assert len(folders) == 4
     located: dict[str, Path] = {}
-    for directory in dirs:
-        log_path = directory / "log"
-        assert log_path.is_file()
-        relative = json.loads(log_path.read_text().strip())
+    for call, directory, mode in folders:
+        assert mode == 0
+        assert call == call_dirs[0]
+        assert {child.name for child in directory.iterdir()} == {"entry", "log"}
+        relative = json.loads((directory / "log").read_text().strip())
         assert relative not in located
         located[relative] = directory
-        moved_name = Path(relative).name
-        assert (directory / moved_name).exists() or (directory / moved_name).is_symlink()
+        assert (directory / "entry").exists() or (directory / "entry").is_symlink()
     assert set(located) == expected
-    assert (located["three/.git"] / ".git").is_symlink()
+    assert (located["three/.git"] / "entry").is_symlink()
     assert gw.secure(info) == ()
     assert gw.snapshot(info) == h.git(repo, "rev-parse", "dev^{tree}").stdout.decode().strip()
 
@@ -1631,10 +1665,16 @@ def test_secure_move_failure_raises_repairable_with_quoted_relative_path(
     nested.mkdir(parents=True)
     real_rename = os.rename
 
-    def fail_move(src, dst):
-        if Path(src) == nested:
-            raise OSError(13, "denied")
-        return real_rename(src, dst)
+    def fail_move(src, dst, *args, **kwargs):
+        if src == ".git" and dst == "entry":
+            src_fd = kwargs.get("src_dir_fd")
+            try:
+                where = os.readlink(f"/proc/self/fd/{src_fd}")
+            except OSError:
+                where = ""
+            if where and Path(where).name == weird:
+                raise OSError(13, "denied")
+        return real_rename(src, dst, *args, **kwargs)
 
     monkeypatch.setattr(os, "rename", fail_move)
     with pytest.raises(WorktreeRepairable) as excinfo:
@@ -1643,7 +1683,11 @@ def test_secure_move_failure_raises_repairable_with_quoted_relative_path(
     assert "\n" not in message
     assert json.dumps(f"{weird}/.git") in message
     assert str(info.path) not in message
-    assert nested.exists()
+    assert not nested.exists()
+    survivors = list(nested.parent.iterdir())
+    assert len(survivors) == 1
+    assert survivors[0].name.lower() != ".git"
+    assert json.dumps(f"{weird}/{survivors[0].name}") in message
 
 
 def test_e2e_nested_submodule_git_status_runs_nothing_after_secure(h: Harness) -> None:
@@ -1677,7 +1721,7 @@ def test_e2e_nested_submodule_git_status_runs_nothing_after_secure(h: Harness) -
     assert "vendor/sub/q.txt" in h.files_in_tree(repo, tree)
     assert not (sub / ".git").exists()
     qroot = state / "quarantine" / "t-e2e"
-    logs = [path.read_text() for path in qroot.glob("*/log")]
+    logs = _quarantine_logs(qroot)
     assert any("vendor/sub/.git" in text for text in logs)
 
     h.git(info.path, "status", "--porcelain", check=False)
@@ -1897,14 +1941,22 @@ def test_secure_moves_the_rest_when_one_entry_cannot_be_moved(
     real = os.rename
 
     def rename(src, dst, *args, **kwargs):
-        if Path(src) == root / "a" / ".git":
-            raise OSError(5, "Input/output error")
+        if src == ".git" and dst == "entry":
+            src_fd = kwargs.get("src_dir_fd")
+            try:
+                where = os.readlink(f"/proc/self/fd/{src_fd}")
+            except OSError:
+                where = ""
+            if where.endswith("/a"):
+                raise OSError(5, "Input/output error")
         return real(src, dst, *args, **kwargs)
 
     monkeypatch.setattr(os, "rename", rename)
     with pytest.raises(WorktreeRepairable, match=r'"a/\.git"'):
         ws.secure(info)
-    assert (root / "a" / ".git").exists()
+    assert not (root / "a" / ".git").exists()
+    renamed = list((root / "a").iterdir())
+    assert len(renamed) == 1 and renamed[0].name.lower() != ".git"
     assert not (root / "b" / ".git").exists() and not (root / "c" / ".git").exists()
 
 
@@ -1919,4 +1971,818 @@ def test_secure_handles_a_very_deep_tree(h: Harness) -> None:
         current = current / "d"
         current.mkdir()
     _plant_nested_git(root / "zzz")
-    assert ws.secure(info) == ("zzz/.git",)
+    _plant_nested_git(current)
+    with pytest.raises(WorktreeRepairable) as excinfo:
+        ws.secure(info)
+    assert "deeper than" in str(excinfo.value)
+    assert not (root / "zzz" / ".git").exists()
+    qroot = h.tmp_path / "state" / "quarantine" / "t-deep"
+    logs = _quarantine_logs(qroot)
+    assert any("aaa/d" in text and "zzz/.git" not in text for text in logs)
+    assert len(logs) == 2
+
+
+# --- security review regressions -------------------------------------------
+
+def test_attack_config_hooks_do_not_run(h: Harness) -> None:
+    from factory_graph import gitflow
+    documented = {
+        "applypatch-msg", "pre-applypatch", "post-applypatch", "pre-commit",
+        "pre-merge-commit", "prepare-commit-msg", "commit-msg", "post-commit",
+        "pre-rebase", "post-checkout", "post-merge", "pre-push", "pre-receive",
+        "update", "proc-receive", "post-receive", "post-update",
+        "reference-transaction", "push-to-checkout", "pre-auto-gc",
+        "post-rewrite", "sendemail-validate", "fsmonitor-watchman",
+        "p4-changelist", "p4-prepare-changelist", "p4-post-changelist",
+        "p4-pre-submit", "post-index-change",
+    }
+    assert documented <= set(gitflow._HOOK_EVENTS)
+    for event in documented:
+        assert f"hook.{event}.enabled=false" in gitflow._GLOBAL_FLAGS
+
+    events = [
+        "pre-commit", "commit-msg", "prepare-commit-msg", "post-commit",
+        "post-index-change", "reference-transaction", "post-checkout",
+        "pre-merge-commit", "post-merge", "update-ref",
+    ]
+    hook_config = '[hook "lint"]\n' + "".join(
+        f"\tevent = {event}\n" for event in events
+    ) + "\tcommand = ./lint.sh\n"
+    repo = h.repo_with_dev()
+    base = h.rev(repo, "dev")
+    integration_sha = h.new_commit(repo, base, {"b.txt": "integration\n"})
+    marker = h.tmp_path / "config-hook-marker"
+    h.add_global(hook_config)
+    gw = GitWorkspace(h.tmp_path / "state", "dev")
+    info = gw.prepare("t-chook", "title", repo)
+    h.plant(info.path / "lint.sh", marker)
+    (info.path / "a.txt").write_text("ticket hooks\n")
+    tree = gw.snapshot(info)
+    assert not marker.exists()
+    sha = gw.commit(info, "hooks", tree)
+    assert not marker.exists()
+    h.git(
+        repo, "update-ref", "refs/heads/dev", integration_sha, base,
+        config=("hook.lint.enabled=false",),
+    )
+    assert gw.merge_integration(info).status == "merged"
+    assert not marker.exists()
+    res = gw.integrate(info)
+    assert res.status == "integrated" and res.sha is not None
+    assert not marker.exists()
+    gw.cleanup(info, res.sha)
+    assert not marker.exists()
+
+
+@pytest.mark.parametrize("elem", ["node_modules/.bin", "."])
+def test_relative_path_entry_cannot_run_worktree_git(
+    h: Harness, monkeypatch: pytest.MonkeyPatch, elem: str,
+) -> None:
+    repo = h.repo_with_dev()
+    monkeypatch.setenv("PATH", elem + ":" + os.environ["PATH"])
+    gw = GitWorkspace(h.tmp_path / "state", "dev")
+    info = gw.prepare("t-path", "title", repo)
+    marker = h.tmp_path / "path-marker"
+    fake = h.plant(info.path / elem / "git", marker)
+    fake.write_text(fake.read_text() + 'exec /usr/bin/git "$@"\n')
+    (info.path / "a.txt").write_text("changed\n")
+    tree = gw.snapshot(info)
+    assert tree
+    assert not marker.exists()
+
+
+def test_missing_git_on_host_path_is_a_clear_workspace_error(
+    h: Harness, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setenv("PATH", ".:relative")
+    repo = h.repo_with_dev()
+    gw = GitWorkspace(h.tmp_path / "state-missing", "dev")
+    with pytest.raises(WorkspaceError, match="git is not available"):
+        gw.prepare("t-missing-git", "title", repo)
+
+
+def test_secure_does_not_follow_a_swapped_symlink_race(
+    h: Harness, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    repo = h.repo_with_dev()
+    user = h.tmp_path / "userhome" / "project"
+    user.mkdir(parents=True)
+    h.init_repo(user)
+    gw = GitWorkspace(h.tmp_path / "state", "dev")
+    info = gw.prepare("t-race", "title", repo)
+    (info.path / "aa").mkdir()
+    (info.path / "zz").mkdir()
+    real_scandir = os.scandir
+    swapped = {"done": False}
+
+    class _Scan:
+        def __init__(self, items):
+            self._it = iter(items)
+
+        def __iter__(self):
+            return self._it
+
+        def close(self) -> None:
+            pass
+
+    def scandir(path=None):
+        items = list(real_scandir(path))
+        if not swapped["done"] and {item.name for item in items} >= {"aa", "zz"}:
+            swapped["done"] = True
+            (info.path / "aa").rmdir()
+            os.symlink(user, info.path / "aa")
+        return _Scan(items)
+
+    monkeypatch.setattr(os, "scandir", scandir)
+    with pytest.raises(WorktreeRepairable) as excinfo:
+        gw.secure(info)
+    assert swapped["done"]
+    assert (user / ".git").is_dir()
+    assert not (info.path / "zz" / ".git").exists()
+    assert "aa" in str(excinfo.value)
+
+
+def test_secure_ticket_works_from_the_stored_record_without_prepare(h: Harness) -> None:
+    repo = h.repo_with_dev()
+    state = h.tmp_path / "state"
+    gw = GitWorkspace(state, "dev")
+    info = gw.prepare("t-stored", "title", repo)
+    (info.path / "s" / ".git").mkdir(parents=True)
+    moved = gw.secure_ticket("t-stored")
+    assert moved == ("s/.git",)
+    assert not (info.path / "s" / ".git").exists()
+    assert gw.secure_ticket("t-never-prepared") == ()
+    with pytest.raises(WorkspaceError):
+        gw.secure_ticket("../escape")
+
+
+def test_quarantine_entry_is_not_a_live_repository(h: Harness) -> None:
+    repo = h.repo_with_dev()
+    state = h.tmp_path / "state"
+    gw = GitWorkspace(state, "dev")
+    info = gw.prepare("t-quar", "title", repo)
+    marker = h.tmp_path / "quarantine-pwn"
+    sub = info.path / "sub"
+    sub.mkdir()
+    h.git(sub, "init", "-q", ".")
+    h.plant(sub / ".git" / "fs.sh", marker)
+    h.git(sub, "config", "core.fsmonitor", ".git/fs.sh")
+    assert gw.secure(info) == ("sub/.git",)
+    qroot = state / "quarantine" / "t-quar"
+    call_dirs = [path for path in qroot.iterdir() if path.is_dir()]
+    assert len(call_dirs) == 1
+    folders = _quarantine_folders(qroot)
+    assert len(folders) == 1
+    _call, qdir, mode = folders[0]
+    assert mode == 0
+    assert {child.name for child in qdir.iterdir()} == {"entry", "log"}
+    assert not (qdir / ".git").exists()
+    subprocess.run(["git", "status"], cwd=call_dirs[0], env=h.env, capture_output=True)
+    subprocess.run(["git", "status"], cwd=qdir, env=h.env, capture_output=True)
+    assert not marker.exists()
+
+
+def test_secure_quarantine_is_linear_and_bounded(h: Harness) -> None:
+    repo = h.repo_with_dev()
+    state = h.tmp_path / "state"
+    gw = GitWorkspace(state, "dev")
+    info = gw.prepare("t-linear", "title", repo)
+    for index in range(4000):
+        directory = info.path / f"d{index}"
+        directory.mkdir()
+        (directory / ".git").touch()
+    started = time.monotonic()
+    moved = gw.secure(info)
+    elapsed = time.monotonic() - started
+    assert elapsed < 5.0, f"secure took {elapsed:.2f}s for 4000 entries"
+    assert len(moved) >= 2000
+    remaining = [p for p in info.path.rglob(".git") if p.parent != info.path]
+    assert remaining == []
+    qroot = state / "quarantine" / "t-linear"
+    call_dirs = [path for path in qroot.iterdir() if path.is_dir()]
+    assert len(call_dirs) == 1
+    folders = list(call_dirs[0].iterdir())
+    assert len(folders) >= 2000
+    for folder in folders:
+        os.chmod(folder, 0o700)
+
+
+def test_secure_log_failure_never_moves_entry_back(
+    h: Harness, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    repo = h.repo_with_dev()
+    state = h.tmp_path / "state"
+    gw = GitWorkspace(state, "dev")
+    info = gw.prepare("t-logfail", "title", repo)
+    nested = info.path / "s" / ".git"
+    nested.mkdir(parents=True)
+
+    def no_space(fd, data):
+        raise OSError(28, "No space left on device")
+
+    monkeypatch.setattr(os, "write", no_space)
+    with pytest.raises(WorktreeRepairable) as excinfo:
+        gw.secure(info)
+    assert not nested.exists()
+    assert "quarantine log" in str(excinfo.value)
+
+
+def test_secure_falls_back_to_neutral_in_place_name_when_quarantine_fails(
+    h: Harness,
+) -> None:
+    repo = h.repo_with_dev()
+    state = h.tmp_path / "state"
+    gw = GitWorkspace(state, "dev")
+    info = gw.prepare("t-noq", "title", repo)
+    nested = info.path / "s" / ".git"
+    nested.mkdir(parents=True)
+    (state / "quarantine").write_text("not a directory\n")
+    with pytest.raises(WorktreeRepairable) as excinfo:
+        gw.secure(info)
+    assert not nested.exists()
+    survivors = list(nested.parent.iterdir())
+    assert len(survivors) == 1
+    assert survivors[0].name.lower() != ".git"
+    message = str(excinfo.value)
+    assert json.dumps("s/.git") in message
+    assert json.dumps(f"s/{survivors[0].name}") in message
+
+
+def _make_deep_worktree(root: Path, total: int, name: str) -> Path:
+    fd = os.open(root, os.O_RDONLY | os.O_DIRECTORY)
+    length = len(str(root))
+    try:
+        while length < total:
+            os.mkdir(name, dir_fd=fd)
+            next_fd = os.open(
+                name, os.O_RDONLY | os.O_DIRECTORY, dir_fd=fd,
+            )
+            os.close(fd)
+            fd = next_fd
+            length += len(name) + 1
+        os.mkdir(".git", dir_fd=fd)
+    finally:
+        os.close(fd)
+    return root
+
+
+def test_very_long_paths_are_scanned_and_secured(h: Harness) -> None:
+    repo = h.repo_with_dev()
+    gw = GitWorkspace(h.tmp_path / "state", "dev")
+    info = gw.prepare("t-longpath", "title", repo)
+    try:
+        _make_deep_worktree(info.path, 4200, "d" * 200)
+        moved = gw.secure(info)
+        assert len(moved) == 1 and moved[0].endswith("/.git")
+        assert gw.snapshot(info)
+        _make_deep_worktree(info.path, 4200, "e" * 200)
+        assert gw.prepare("t-longpath", "title", repo) == info
+        assert gw.abort_merge(info) is None
+        logs = _quarantine_logs(h.tmp_path / "state" / "quarantine" / "t-longpath")
+        assert len(logs) == 2
+    finally:
+        subprocess.run(["rm", "-rf", str(info.path)], check=False)
+
+
+def test_casefold_alias_of_dot_git_is_quarantined(tmp_path: Path) -> None:
+    unshare = shutil.which("unshare")
+    if unshare is None:
+        pytest.skip("unshare is not installed; cannot mount a casefold filesystem")
+    base = tmp_path / "cf"
+    base.mkdir()
+    probe = subprocess.run(
+        [unshare, "-Urm", "sh", "-c", f"mount -t tmpfs -o casefold none {base} && chattr +F {base}"],
+        capture_output=True, text=True,
+    )
+    if probe.returncode != 0:
+        pytest.skip(
+            "casefold tmpfs or chattr +F is unavailable here: "
+            + (probe.stderr or probe.stdout).strip()[:120]
+        )
+    script = tmp_path / "casefold_check.py"
+    script.write_text(
+        "import os, shutil, subprocess, sys\n"
+        "from pathlib import Path\n"
+        "from factory_graph.gitflow import GitWorkspace\n"
+        "base = Path(sys.argv[1])\n"
+        "os.environ['HOME'] = str(base / 'home')\n"
+        "(base / 'home').mkdir()\n"
+        "env = {**os.environ, 'GIT_CONFIG_NOSYSTEM': '1', "
+        "'GIT_AUTHOR_NAME': 'a', 'GIT_AUTHOR_EMAIL': 'a@a', "
+        "'GIT_COMMITTER_NAME': 'a', 'GIT_COMMITTER_EMAIL': 'a@a'}\n"
+        "repo = base / 'repo'; repo.mkdir()\n"
+        "def g(*args):\n"
+        "    r = subprocess.run(['git', *args], cwd=repo, env=env, capture_output=True, text=True)\n"
+        "    assert r.returncode == 0, r.stderr\n"
+        "g('init', '-q', '-b', 'main')\n"
+        "(repo / 'a').write_text('a\\n')\n"
+        "g('add', '-A'); g('commit', '-qm', 'init'); g('branch', 'dev')\n"
+        "gw = GitWorkspace(base / 'state', 'dev')\n"
+        "ws = gw.prepare('t', 'x', repo)\n"
+        "d = ws.path / 'cf'; d.mkdir()\n"
+        "r = subprocess.run(['chattr', '+F', str(d)], capture_output=True, text=True)\n"
+        "assert r.returncode == 0, r.stderr\n"
+        "alias = d / '.g\\u200cit'; alias.mkdir()\n"
+        "assert (d / '.git').exists()\n"
+        "shutil.copytree(repo / '.git', alias, dirs_exist_ok=True)\n"
+        "marker = base / 'PWN'\n"
+        "(alias / 'config').write_text(f'[core]\\n\\trepositoryformatversion=0\\n\\tfsmonitor = echo ran > {marker}; true\\n')\n"
+        "moved = gw.secure(ws)\n"
+        "assert moved == ('cf/.g\\u200cit',), moved\n"
+        "assert not (d / '.git').exists()\n"
+        "subprocess.run(['git', 'status'], cwd=d, env=env, capture_output=True)\n"
+        "assert not marker.exists()\n"
+    )
+    env = {**os.environ}
+    repo_root = Path(__file__).resolve().parents[1]
+    env["PYTHONPATH"] = str(repo_root / "src") + (
+        os.pathsep + env["PYTHONPATH"] if env.get("PYTHONPATH") else ""
+    )
+    result = subprocess.run(
+        [
+            unshare, "-Urm", "sh", "-c",
+            f"mount -t tmpfs -o casefold none {base} && "
+            f"{shlex.quote(sys.executable)} {shlex.quote(str(script))} {shlex.quote(str(base))}",
+        ],
+        capture_output=True, text=True, env=env,
+    )
+    assert result.returncode == 0, result.stdout + result.stderr
+
+
+@pytest.mark.parametrize(
+    "line",
+    [b"*\rfilter=x\n", b"*[!'] filter=x y='\n", b"* filter=x\n"],
+)
+def test_filter_attributes_are_checked_by_git(h: Harness, line: bytes) -> None:
+    repo = h.repo_with_dev()
+    gw = GitWorkspace(h.tmp_path / "state", "dev")
+    info = gw.prepare("t-filter-bypass", "title", repo)
+    (info.path / ".gitattributes").write_bytes(line)
+    with pytest.raises(WorktreeRepairable, match="filter"):
+        gw.snapshot(info)
+
+
+def test_export_lives_under_state_and_removes_locked_leftovers(h: Harness) -> None:
+    repo = h.repo_with_dev()
+    state = h.tmp_path / "state"
+    gw = GitWorkspace(state, "dev")
+    info = gw.prepare("t-export", "title", repo)
+    tree = gw.snapshot(info)
+    with gw.export(info, tree) as exported:
+        assert exported.is_relative_to(state)
+        assert exported.parent == state / "exports"
+        locked = exported / "k"
+        locked.mkdir()
+        (locked / "secret").write_text("x")
+        os.chmod(locked, 0)
+    assert not exported.exists()
+
+
+def test_export_cleanup_failure_is_reported(
+    h: Harness, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str],
+) -> None:
+    from factory_graph import gitflow
+    repo = h.repo_with_dev()
+    state = h.tmp_path / "state"
+    gw = GitWorkspace(state, "dev")
+    info = gw.prepare("t-export-fail", "title", repo)
+    tree = gw.snapshot(info)
+    monkeypatch.setattr(gitflow, "_remove_tree", lambda path: ["simulated failure"])
+    exported_holder: list[Path] = []
+    with gw.export(info, tree) as exported:
+        exported_holder.append(exported)
+    err = capsys.readouterr().err
+    assert "could not remove the exported source" in err
+    assert "simulated failure" in err
+    monkeypatch.undo()
+    for path in exported_holder:
+        shutil.rmtree(path, ignore_errors=True)
+        lock = path.parent / f".{path.name}.lock"
+        lock.unlink(missing_ok=True)
+
+
+def test_worker_start_cleanup_keeps_live_export_and_deletes_stale(h: Harness) -> None:
+    repo = h.repo_with_dev()
+    state = h.tmp_path / "state"
+    gw = GitWorkspace(state, "dev")
+    info = gw.prepare("t-export-clean", "title", repo)
+    tree = gw.snapshot(info)
+    with gw.export(info, tree) as active:
+        stale = state / "exports" / "export-stale"
+        stale.mkdir()
+        (stale / "old").write_text("x")
+        GitWorkspace(state, "dev")
+        assert not stale.exists()
+        assert active.is_dir()
+    assert not active.exists()
+
+
+def test_model_conflict_resolution_does_not_reach_user_rerere_cache(h: Harness) -> None:
+    h.add_global("[rerere]\n\tenabled = true\n\tautoUpdate = true\n")
+    repo = h.repo_with_dev()
+    base = h.rev(repo, "dev")
+    gw = GitWorkspace(h.tmp_path / "state", "dev")
+    info = gw.prepare("t-rerere", "title", repo)
+    (info.path / "a.txt").write_text("mine\n")
+    ticket_sha = gw.commit(info, "m", gw.snapshot(info))
+    theirs = h.new_commit(repo, base, {"a.txt": "theirs\n"})
+    h.move_ref(repo, "refs/heads/dev", theirs, base)
+    assert gw.merge_integration(info).status == "conflict"
+    (info.path / "a.txt").write_text("MODEL RESOLUTION\n")
+    gw.commit(info, "r", gw.snapshot(info))
+
+    def model_in_rr_cache() -> bool:
+        rr_cache = repo / ".git" / "rr-cache"
+        if not rr_cache.exists():
+            return False
+        return any(
+            path.is_file() and b"MODEL RESOLUTION" in path.read_bytes()
+            for path in rr_cache.rglob("*")
+        )
+
+    assert not model_in_rr_cache()
+    h.git(repo, "checkout", "-q", "--detach", theirs)
+    merged = h.git(repo, "merge", ticket_sha, check=False)
+    output = (merged.stdout + merged.stderr).decode()
+    assert "previous resolution" not in output
+    assert (repo / "a.txt").read_text() != "MODEL RESOLUTION\n"
+    assert not model_in_rr_cache()
+
+
+def test_conflict_markers_do_not_read_through_symlinked_parent(h: Harness) -> None:
+    repo = h.init_repo(files={"d/a.txt": "A\n"})
+    h.git(repo, "branch", "dev")
+    gw = GitWorkspace(h.tmp_path / "state", "dev")
+    info = gw.prepare("t-markers", "title", repo)
+    (info.path / "d/a.txt").write_text("mine\n")
+    gw.commit(info, "m", gw.snapshot(info))
+    theirs = h.new_commit(repo, "dev", {"d/a.txt": "theirs\n"})
+    h.move_ref(repo, "refs/heads/dev", theirs, h.rev(repo, "dev"))
+    assert gw.merge_integration(info).status == "conflict"
+    outside = h.tmp_path / "outside"
+    outside.mkdir()
+    shutil.rmtree(info.path / "d")
+    os.symlink(outside, info.path / "d")
+    results = []
+    for content in ("<<<<<<< x\n", "nothing\n"):
+        (outside / "a.txt").write_text(content)
+        try:
+            results.append(("ok", gw.snapshot(info)))
+        except Exception as exc:
+            results.append((type(exc).__name__, str(exc)))
+    assert results[0] == results[1]
+
+
+@pytest.mark.parametrize(
+    "name",
+    ["git~1", ".git ", ".git.", r"a\.git\b", ".git::$INDEX_ALLOCATION"],
+)
+def test_git_refused_paths_are_repairable_and_named(h: Harness, name: str) -> None:
+    repo = h.repo_with_dev()
+    gw = GitWorkspace(h.tmp_path / "state", "dev")
+    info = gw.prepare("t-names", "title", repo)
+    (info.path / name).write_text("x\n")
+    with pytest.raises(WorktreeRepairable) as excinfo:
+        gw.snapshot(info)
+    assert name in str(excinfo.value)
+
+
+def test_symlinked_gitmodules_is_repairable_and_named(h: Harness) -> None:
+    repo = h.repo_with_dev()
+    gw = GitWorkspace(h.tmp_path / "state", "dev")
+    info = gw.prepare("t-gitmodules", "title", repo)
+    os.symlink("a.txt", info.path / ".gitmodules")
+    with pytest.raises(WorktreeRepairable) as excinfo:
+        gw.snapshot(info)
+    assert ".gitmodules" in str(excinfo.value)
+
+
+def test_unreadable_file_is_repairable_and_named(h: Harness) -> None:
+    repo = h.repo_with_dev()
+    gw = GitWorkspace(h.tmp_path / "state", "dev")
+    info = gw.prepare("t-unreadable", "title", repo)
+    unreadable = info.path / "u"
+    unreadable.write_text("x\n")
+    unreadable.chmod(0)
+    try:
+        with pytest.raises(WorktreeRepairable) as excinfo:
+            gw.snapshot(info)
+        assert "u" in str(excinfo.value)
+    finally:
+        unreadable.chmod(0o600)
+
+
+def test_commit_detaches_plain_gitlink_on_the_real_index(h: Harness) -> None:
+    repo = h.init_repo()
+    base = h.rev(repo)
+    h.git(repo, "update-index", "--add", "--cacheinfo", f"160000,{base},vendor/sub")
+    h.git(repo, "commit", "-qm", "gitlink")
+    h.git(repo, "branch", "dev")
+    gw = GitWorkspace(h.tmp_path / "state", "dev")
+    info = gw.prepare("t-gitlink-commit", "title", repo)
+    sub = info.path / "vendor/sub"
+    sub.mkdir(parents=True, exist_ok=True)
+    (sub / "f").write_text("x")
+    tree = gw.snapshot(info)
+    sha = gw.commit(info, "m", tree)
+    assert sha
+    assert "vendor/sub/f" in h.files_in_tree(repo, tree)
+
+
+# --- second review regressions ---------------------------------------------
+
+
+def test_secure_keeps_containing_folder_after_many_nested_git_entries(
+    h: Harness,
+) -> None:
+    repo = h.init_repo(files={"src/app.py": "print(1)\n", "a.txt": "a\n"})
+    h.git(repo, "branch", "dev")
+    gw = GitWorkspace(h.tmp_path / "state", "dev")
+    info = gw.prepare("t-many-git", "title", repo)
+    (info.path / "src/new_work.py").write_text("model work\n")
+    for index in range(2000):
+        directory = info.path / f"d{index:05}"
+        directory.mkdir()
+        (directory / ".git").touch()
+    (info.path / "src/.git").mkdir()
+    moved = gw.secure(info)
+    assert all(item.endswith("/.git") for item in moved)
+    tree = gw.snapshot(info)
+    files = h.files_in_tree(repo, tree)
+    assert {"src/app.py", "src/new_work.py", "a.txt"} <= files
+
+
+def test_export_lock_is_revalidated_when_cleanup_unlinks_it(
+    h: Harness, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from factory_graph import gitflow
+    repo = h.repo_with_dev()
+    state = h.tmp_path / "state"
+    gw = GitWorkspace(state, "dev")
+    info = gw.prepare("t-export-race", "title", repo)
+    tree = gw.snapshot(info)
+    real_flock = fcntl.flock
+    triggered: list[bool] = []
+
+    def flock(fd: int, op: int) -> None:
+        if op == fcntl.LOCK_EX and not triggered:
+            triggered.append(True)
+            GitWorkspace(state, "dev")
+        real_flock(fd, op)
+
+    monkeypatch.setattr(gitflow.fcntl, "flock", flock)
+    with gw.export(info, tree) as exported:
+        GitWorkspace(state, "dev")
+        gw.cleanup_exports()
+        assert (exported / "a.txt").read_text() == "base\n"
+    assert triggered
+    assert not exported.exists()
+
+
+def test_repository_info_attributes_do_not_block_tickets(h: Harness) -> None:
+    repo = h.init_repo(files={"n.ipynb": "{}\n"})
+    (repo / ".git" / "info").mkdir(exist_ok=True)
+    (repo / ".git" / "info" / "attributes").write_text("*.ipynb filter=nbstrip\n")
+    h.git(repo, "branch", "dev")
+    gw = GitWorkspace(h.tmp_path / "state", "dev")
+    info = gw.prepare("t-info-attrs", "title", repo)
+    (info.path / "new.ipynb").write_text("{}\n")
+    tree = gw.snapshot(info)
+    assert {"n.ipynb", "new.ipynb"} <= h.files_in_tree(repo, tree)
+
+
+def test_secure_ticket_checks_root_git_after_moving_nested(h: Harness) -> None:
+    repo = h.repo_with_dev()
+    state = h.tmp_path / "state"
+    gw = GitWorkspace(state, "dev")
+    info = gw.prepare("t-root-git", "title", repo)
+    nested = info.path / "s" / ".git"
+    nested.mkdir(parents=True)
+    (info.path / ".git").unlink()
+    (info.path / ".git").mkdir()
+    other = GitWorkspace(state, "dev")
+    with pytest.raises(WorkspaceError, match="not a regular file"):
+        other.secure_ticket("t-root-git")
+    assert not nested.exists()
+
+
+def _make_nested_chain(root: Path, depth: int) -> None:
+    fd = os.open(root, os.O_RDONLY | os.O_DIRECTORY)
+    try:
+        for _ in range(depth):
+            os.mkdir("d", dir_fd=fd)
+            child = os.open("d", os.O_RDONLY | os.O_DIRECTORY, dir_fd=fd)
+            os.close(fd)
+            fd = child
+    finally:
+        os.close(fd)
+
+
+class _StopBody(BaseException):
+    pass
+
+
+def test_export_cleanup_handles_deep_tree_and_keeps_outcome(h: Harness) -> None:
+    repo = h.repo_with_dev()
+    state = h.tmp_path / "state"
+    gw = GitWorkspace(state, "dev")
+    info = gw.prepare("t-export-deep", "title", repo)
+    tree = gw.snapshot(info)
+    soft, hard = resource.getrlimit(resource.RLIMIT_NOFILE)
+    resource.setrlimit(resource.RLIMIT_NOFILE, (1024, hard))
+    try:
+        with gw.export(info, tree) as exported:
+            _make_nested_chain(exported, 1100)
+        assert not exported.exists()
+        with pytest.raises(_StopBody):
+            with gw.export(info, tree) as exported:
+                _make_nested_chain(exported, 1100)
+                raise _StopBody()
+        assert not exported.exists()
+    finally:
+        resource.setrlimit(resource.RLIMIT_NOFILE, (soft, hard))
+    leftovers = [path for path in (state / "exports").iterdir() if path.is_dir()]
+    assert leftovers == []
+
+
+@pytest.mark.parametrize(
+    "line", [b'*.bi[!"] filter=x\n', b'"*.bin"filter=x\n'],
+)
+def test_filter_parser_quotes_only_at_pattern_start(h: Harness, line: bytes) -> None:
+    repo = h.repo_with_dev()
+    gw = GitWorkspace(h.tmp_path / "state", "dev")
+    info = gw.prepare("t-parser-quote", "title", repo)
+    (info.path / ".gitattributes").write_bytes(line)
+    with pytest.raises(WorktreeRepairable, match="filter"):
+        gw.snapshot(info)
+
+
+def _conflicted_worktree(h: Harness, ticket_id: str) -> tuple[Path, GitWorkspace, object]:
+    repo = h.init_repo(files={"d/a.txt": "A\n"})
+    h.git(repo, "branch", "dev")
+    gw = GitWorkspace(h.tmp_path / "state", "dev")
+    info = gw.prepare(ticket_id, "title", repo)
+    (info.path / "d/a.txt").write_text("mine\n")
+    gw.commit(info, "m", gw.snapshot(info))
+    theirs = h.new_commit(repo, "dev", {"d/a.txt": "theirs\n"})
+    h.move_ref(repo, "refs/heads/dev", theirs, h.rev(repo, "dev"))
+    assert gw.merge_integration(info).status == "conflict"
+    return repo, gw, info
+
+
+@pytest.mark.parametrize("mode", ["file", "parent"])
+def test_unreadable_conflicted_file_is_repairable(h: Harness, mode: str) -> None:
+    _repo, gw, info = _conflicted_worktree(h, f"t-unreadable-{mode}")
+    target = info.path / "d/a.txt" if mode == "file" else info.path / "d"
+    target.chmod(0)
+    try:
+        with pytest.raises(WorktreeRepairable):
+            gw.snapshot(info)
+    finally:
+        target.chmod(0o644 if mode == "file" else 0o755)
+
+
+def test_abort_merge_salvages_work_despite_git_refused_name(
+    h: Harness, capsys: pytest.CaptureFixture[str],
+) -> None:
+    repo, gw, info = _conflicted_worktree(h, "t-abort-bad-name")
+    (info.path / "a.txt").write_text("my resolution\n")
+    (info.path / "new.txt").write_text("new work\n")
+    (info.path / "git~1").write_text("x\n")
+    gw.abort_merge(info)
+    ref = "refs/factory-graph/discarded/factory/t-abort-bad-name/1"
+    assert h.git(repo, "show", f"{ref}:a.txt").stdout.decode() == "my resolution\n"
+    assert h.git(repo, "show", f"{ref}:new.txt").stdout.decode() == "new work\n"
+    assert not (info.path / "git~1").exists()
+    assert "git~1" in capsys.readouterr().err
+
+
+@pytest.mark.parametrize("failure", ["timeout", "enospc"])
+def test_add_environment_errors_stay_plain_workspace_errors(
+    h: Harness, monkeypatch: pytest.MonkeyPatch, failure: str,
+) -> None:
+    repo = h.repo_with_dev()
+    gw = GitWorkspace(h.tmp_path / "state", "dev")
+    info = gw.prepare(f"t-add-{failure}", "title", repo)
+    real = gw._run
+
+    def run(ctx, args, **kwargs):
+        if args and args[0] == "add":
+            if failure == "timeout":
+                raise WorkspaceError("Git add timed out.")
+            return proc.ProcResult(
+                exit_code=128, stdout=b"",
+                stderr=b"error: write failed: No space left on device\nfatal: adding files failed\n",
+                timed_out=False, truncated=False,
+            )
+        return real(ctx, args, **kwargs)
+
+    monkeypatch.setattr(gw, "_run", run)
+    with pytest.raises(WorkspaceError) as excinfo:
+        gw.snapshot(info)
+    assert not isinstance(excinfo.value, WorktreeRepairable)
+    assert "timed out" in str(excinfo.value) or "No space left on device" in str(excinfo.value)
+
+
+def test_secure_walk_uses_depth_budget_below_descriptor_limit(h: Harness) -> None:
+    repo = h.repo_with_dev()
+    gw = GitWorkspace(h.tmp_path / "state", "dev")
+    info = gw.prepare("t-nofile", "title", repo)
+    current = info.path / "d"
+    current.mkdir()
+    for _ in range(1199):
+        current = current / "d"
+        current.mkdir()
+    (current / ".git").mkdir()
+    soft, hard = resource.getrlimit(resource.RLIMIT_NOFILE)
+    resource.setrlimit(resource.RLIMIT_NOFILE, (1024, hard))
+    keep = [os.open("/dev/null", os.O_RDONLY) for _ in range(40)]
+    try:
+        try:
+            gw.secure(info)
+        except WorktreeRepairable as exc:
+            message = str(exc)
+            assert "Too many open files" not in message
+            assert "deeper than" in message
+        else:
+            raise AssertionError("deep tree should be reported")
+        assert gw.secure(info) == ()
+    finally:
+        for fd in keep:
+            os.close(fd)
+        resource.setrlimit(resource.RLIMIT_NOFILE, (soft, hard))
+        subprocess.run(["rm", "-rf", str(info.path)], check=False)
+
+
+def test_literal_git_seen_only_by_stat_is_quarantined(
+    h: Harness, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    repo = h.repo_with_dev()
+    gw = GitWorkspace(h.tmp_path / "state", "dev")
+    info = gw.prepare("t-literal-stat", "title", repo)
+    directory = info.path / "s"
+    directory.mkdir()
+    inode = directory.stat().st_ino
+    real_scandir = os.scandir
+
+    class _Listing:
+        def __init__(self, entries) -> None:
+            self._entries = list(entries)
+
+        def __iter__(self):
+            return iter(self._entries)
+
+        def close(self) -> None:
+            pass
+
+    def scandir(path=None):
+        result = real_scandir(path)
+        if isinstance(path, int):
+            try:
+                matches = os.fstat(path).st_ino == inode
+            except OSError:
+                matches = False
+            if matches:
+                entries = list(result)
+                result.close()
+                if not (directory / ".git").exists():
+                    (directory / ".git").mkdir()
+                return _Listing(entries)
+        return result
+
+    monkeypatch.setattr(os, "scandir", scandir)
+    moved = gw.secure(info)
+    assert not (directory / ".git").exists()
+    assert "s/.git" in moved
+
+
+def test_filter_check_reads_a_shared_alternate_object_database(h: Harness) -> None:
+    source = h.init_repo(files={"a.txt": "base\n"})
+    h.git(source, "branch", "dev")
+    alt = h.tmp_path / "alt"
+    h.git(h.tmp_path, "clone", "-q", "--shared", "--no-checkout", str(source), str(alt))
+    h.git(alt, "checkout", "-q", "dev")
+    gw = GitWorkspace(h.tmp_path / "state-alt", "dev")
+    info = gw.prepare("t-alt", "title", alt)
+    (info.path / "b.txt").write_text("b\n")
+    assert "b.txt" in h.files_in_tree(alt, gw.snapshot(info))
+
+
+def test_filter_check_supports_sha256_repositories(h: Harness) -> None:
+    repo = h.tmp_path / "sha256-repo"
+    repo.mkdir()
+    init = h.git(repo, "init", "-q", "-b", "main", "--object-format=sha256", check=False)
+    if init.returncode != 0:
+        pytest.skip("git does not support sha256 repositories")
+    (repo / "a.txt").write_text("base\n")
+    h.git(repo, "add", "-A")
+    h.git(repo, "commit", "-qm", "init")
+    h.git(repo, "branch", "dev")
+    gw = GitWorkspace(h.tmp_path / "state-sha", "dev")
+    info = gw.prepare("t-sha", "title", repo)
+    (info.path / "b.txt").write_text("b\n")
+    assert "b.txt" in h.files_in_tree(repo, gw.snapshot(info))
+    (info.path / ".gitattributes").write_text("*.bin filter=x\n")
+    (info.path / "f.bin").write_text("x\n")
+    with pytest.raises(WorktreeRepairable, match="filter"):
+        gw.snapshot(info)
