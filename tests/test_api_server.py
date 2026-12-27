@@ -364,12 +364,27 @@ def test_deep_or_huge_json_gets_a_parse_error_not_silence(tmp_path: Path) -> Non
                 )
                 await asyncio.to_thread(raw.send, deep)
                 message = await asyncio.to_thread(raw.read_message)
+                # 3.12 runs out of parser stack; 3.14 parses this depth and validation rejects it.
+                if message["error"]["data"] == {"kind": "PARSE"}:
+                    assert message["id"] is None
+                    assert message["error"]["code"] == -32700
+                else:
+                    assert message["id"] == 1
+                    assert message["error"]["code"] == -32602
+                    assert message["error"]["data"]["kind"] == "INVALID_PARAMS"
+
+                too_deep = (
+                    b'{"jsonrpc":"2.0","id":2,"method":"system.hello","params":'
+                    + b"[" * 150_000 + b"0" + b"]" * 150_000 + b"}\n"
+                )
+                await asyncio.to_thread(raw.send, too_deep)
+                message = await asyncio.to_thread(raw.read_message)
                 assert message["id"] is None
                 assert message["error"]["code"] == -32700
                 assert message["error"]["data"] == {"kind": "PARSE"}
 
                 huge = (
-                    b'{"jsonrpc":"2.0","id":2,"method":"system.hello","params":{"client":"x",'
+                    b'{"jsonrpc":"2.0","id":3,"method":"system.hello","params":{"client":"x",'
                     b'"version":"1","notify":false,"n":' + b"9" * 5000 + b"}}\n"
                 )
                 await asyncio.to_thread(raw.send, huge)
@@ -381,11 +396,11 @@ def test_deep_or_huge_json_gets_a_parse_error_not_silence(tmp_path: Path) -> Non
                 await asyncio.to_thread(
                     raw.send,
                     {
-                        "jsonrpc": "2.0", "id": 3, "method": "system.hello",
+                        "jsonrpc": "2.0", "id": 4, "method": "system.hello",
                         "params": {"client": "x", "version": "1", "notify": False},
                     },
                 )
-                assert (await asyncio.to_thread(raw.read_message))["id"] == 3
+                assert (await asyncio.to_thread(raw.read_message))["id"] == 4
             finally:
                 await asyncio.to_thread(raw.close)
 

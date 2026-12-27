@@ -74,11 +74,13 @@ SIGTERM: stop accepting, SIGTERM the workers and jobs, wait 15 s, SIGKILL the re
 All blocking work (git, files, SQLite over 50 ms) runs in `asyncio.to_thread`. **Children are spawned only from the main
 thread**: PDEATHSIG fires when the creating *thread* ends.
 
-`factory-graph service install|uninstall|status` writes `~/.config/systemd/user/factory-graph.service`:
+`factory-graph service install|uninstall|status` manages the user unit `factory-graph.service`. `status` resolves the unit systemd would use from `FragmentPath`, falling back to a plain file lookup in `~/.config/systemd/user/factory-graph.service` then `/usr/lib/systemd/user/factory-graph.service` when systemd does not answer. `install` writes `~/.config/systemd/user/factory-graph.service` and refuses when the packaged unit exists; `uninstall` refuses for the packaged unit and errors when no unit is installed.
 
 ```ini
 [Unit]
 Description=factory-graph service
+StartLimitIntervalSec=300
+StartLimitBurst=5
 [Service]
 Type=exec
 ExecStart=/absolute/path/to/factory-graph serve
@@ -92,7 +94,7 @@ NoNewPrivileges=yes
 WantedBy=default.target
 ```
 
-No `EnvironmentFile=`: it would put keys in the environment every child inherits. The Arch package ships the same unit in `/usr/lib/systemd/user`.
+No `EnvironmentFile=`: it would put keys in the environment every child inherits. The Arch package ships the same unit in `/usr/lib/systemd/user`. Exit codes stay unchanged (`serve` still exits 1 for config/schema errors and 4 for a busy lock). The start limit stops `Restart=on-failure` after five failed starts in 300 s: with `RestartSec=5` and up to 8 s of startup, five attempts take about 65 s, well inside the window.
 
 ### 1.2 Scheduler
 
@@ -1038,7 +1040,7 @@ Same user, other programs: out of scope, as in the README (they can read our mem
 
 - In the built app Tauri adds nonces to `style-src`, so `<style>` elements added at run time are blocked. Use CSS files or CSS modules, no CSS-in-JS. Test the *built* app for this; the dev server does not show it.
 - `build.rs` lists the commands with `AppManifest::commands`, because by default every registered command is open to every window. `capabilities/main.json` grants window `main` only the `allow-*` permissions of those commands.
-- Commands: `rpc(method, params)` (method in `methods.gen.json`, minus `system.path` and `system.hello`), `subscribe(params, channel)` (`tauri::ipc::Channel`), `unsubscribe`, `open_folder(kind, id)`, `open_link(url)`, `pick_repo()`, `pick_import()`, `save_export(kind, id)`, `start_service()` (fixed argv `systemctl --user start factory-graph.service`).
+- Commands: `rpc(method, params)` (method in `methods.gen.json`, minus `system.path` and `system.hello`), `subscribe(params, channel)` (`tauri::ipc::Channel`), `unsubscribe`, `open_folder(kind, id)`, `open_link(url)`, `pick_repo()`, `pick_import()`, `save_export(kind, id)`, `start_service()` (fixed argv `systemctl --user start factory-graph.service` when systemctl exists). If a unit exists and systemctl fails to start it, `start_service()` returns `SERVICE_START` with the `journalctl` and `reset-failed` commands and does not launch a detached service; the detached `factory-graph serve` fallback is used only when no unit exists or there is no user systemd. The window keeps the button in starting state and ignores clicks until connected or failed.
 - Plugins, used from Rust only: `single-instance` (registered first; focuses the window), `notification`, `opener`, `dialog`.
 - The bridge holds one connection, reconnects with backoff (0.5 s to 10 s) and resumes subscriptions from the last cursor.
 

@@ -1421,3 +1421,33 @@ def test_merge_preparing_ticket_finishes_ready_with_a_resolved_conflict_through_
     assert api.call("merge.apply", ticket_id=tid, merge_sha=res.sha)["state"] == "merged"
     assert (repo / "README.md").read_text(encoding="utf-8") == "resolved\n"
     assert _git(repo, "rev-parse", "factory/integration").stdout.strip() == res.sha
+
+
+def test_doctor_reports_packaged_unit_for_settings(
+    api_factory, tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from factory_graph import unit
+
+    packaged = tmp_path / "usr/lib/systemd/user/factory-graph.service"
+    packaged.parent.mkdir(parents=True)
+    packaged.write_text(unit.unit_text("/usr/bin/factory-graph"), encoding="utf-8")
+    monkeypatch.setattr(unit, "PACKAGED_UNIT_PATH", packaged)
+    bindir = tmp_path / "bin"
+    bindir.mkdir()
+    systemctl = bindir / "systemctl"
+    systemctl.write_text(
+        "#!/bin/sh\n"
+        'case "$2" in\n'
+        '  show) exit 0;;\n'
+        '  is-active) echo active; exit 0;;\n'
+        '  is-enabled) echo enabled; exit 0;;\n'
+        'esac\n'
+        "exit 0\n",
+        encoding="utf-8",
+    )
+    systemctl.chmod(0o755)
+    monkeypatch.setenv("PATH", f"{bindir}:{os.environ.get('PATH', '')}")
+
+    api = api_factory()
+    report = api.call("system.doctor")
+    assert report["service"]["unit"] == str(packaged)

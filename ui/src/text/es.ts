@@ -87,6 +87,7 @@ export function errorText(error: ApiError): string {
     case "LIMIT": return "Hay demasiadas tareas de ese tipo en curso. Esperá a que termine alguna.";
     case "TOO_LARGE": return "Es demasiado grande: el máximo es 1 MiB.";
     case "NO_SERVICE": return "No encontré el programa factory-graph. Revisá que esté instalado y en el PATH.";
+    case "SERVICE_START": return "El servicio no pudo arrancar. Mirá por qué con journalctl --user -u factory-graph.service. Antes de intentar de nuevo, corré systemctl --user reset-failed factory-graph.service.";
     case "INTERNAL": return `Algo falló en el servicio${error.data.log_id ? ` (registro ${error.data.log_id})` : ""}.`;
     default: return error.message || "Algo falló.";
   }

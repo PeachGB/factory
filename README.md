@@ -49,6 +49,10 @@ The package installs `factory-graph`, the desktop app and its entry and icon, an
 depends on Python 3.14, bubblewrap, git 2.44+ and the GTK/WebKit runtime; `libsecret` (keyring) and
 `libnotify` (notifications) are optional.
 
+If the service does not start (including after reaching its start limit), see why with
+`journalctl --user -u factory-graph.service`; before trying again, run
+`systemctl --user reset-failed factory-graph.service`.
+
 Upgrade: stop before replacing files, build, install, reload, then start:
 
 ```sh

@@ -1,5 +1,6 @@
 import { useState } from "react";
-import { call, transport, useAction, useBridge, useQuery } from "../api/client";
+import { call, useAction, useBridge, useQuery } from "../api/client";
+import { useServiceStart } from "../api/serviceStart";
 import type { ProviderInfo, SettingsResult } from "../api/types.gen";
 import { useToast } from "../app/crew";
 import { ago, plural } from "../text/es";
@@ -111,7 +112,7 @@ function LimitsForm({ s }: { s: SettingsResult }) {
 
 function Service() {
   const bridge = useBridge();
-  const start = useAction();
+  const start = useServiceStart();
   const status = useQuery("system.status", {}, (e) => ["claimed", "released", "done", "failed", "needs_you", "job"].includes(e.kind));
   const doctor = useQuery("system.doctor", {});
   const ok = (good: unknown, text: string, bad: string) => <li className="row"><Icon name={good ? "check" : "warn"} />{good ? text : bad}</li>;
@@ -125,7 +126,7 @@ function Service() {
         {ok(d.keyring.available, "Hay llavero del sistema", "No hay llavero del sistema: las keys van a un archivo privado")}
         {ok(d.service.unit, "El servicio arranca con tu sesión", "El servicio no está instalado para arrancar solo")}
       </ul>}</Loaded>
-      {!bridge.connected && <div><Button busy={start.busy} onClick={() => void start.run(() => transport.startService())}>Arrancar el servicio</Button></div>}
+      {!bridge.connected && <div><Button busy={start.starting} disabled={start.starting} onClick={() => void start.start()}>{start.starting ? "Arrancando el servicio…" : "Arrancar el servicio"}</Button></div>}
       <ErrorNote error={start.error} />
     </section>
   );

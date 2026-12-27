@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import os
+import shlex
 import stat
 from pathlib import Path
 
@@ -9,15 +10,18 @@ import pytest
 from factory_graph import unit
 
 
-def _fake_systemctl(tmp_path: Path) -> tuple[Path, Path]:
+def _fake_systemctl(
+    tmp_path: Path, *, fragment: str = "", show_rc: int = 0,
+) -> tuple[Path, Path]:
     bindir = tmp_path / "bin"
-    bindir.mkdir()
+    bindir.mkdir(exist_ok=True)
     log = tmp_path / "systemctl.log"
     script = bindir / "systemctl"
     script.write_text(
         "#!/bin/sh\n"
-        f'printf "%s\\n" "$*" >> {log}\n'
+        f'printf "%s\\n" "$*" >> {shlex.quote(str(log))}\n'
         'case "$2" in\n'
+        f'  show) printf "%s\\n" {shlex.quote(fragment)}; exit {show_rc};;\n'
         '  is-active) echo active; exit 0;;\n'
         '  is-enabled) echo enabled; exit 0;;\n'
         'esac\n'
@@ -28,9 +32,20 @@ def _fake_systemctl(tmp_path: Path) -> tuple[Path, Path]:
     return bindir, log
 
 
+def _fake_env(tmp_path: Path, bindir: Path) -> dict[str, str]:
+    return {
+        "HOME": str(tmp_path / "home"),
+        "XDG_CONFIG_HOME": str(tmp_path / "config"),
+        "PATH": f"{bindir}:{os.environ.get('PATH', '')}",
+    }
+
+
 def test_unit_text_matches_contract_and_quotes_executable() -> None:
     text = unit.unit_text("/opt/my tools%/factory-graph")
     assert "[Unit]" in text and "Description=factory-graph service" in text
+    unit_section = text.split("[Service]")[0]
+    assert "StartLimitIntervalSec=300" in unit_section
+    assert "StartLimitBurst=5" in unit_section
     assert "Type=exec" in text
     assert 'ExecStart="/opt/my tools%%/factory-graph" serve' in text
     assert "Restart=on-failure" in text and "RestartSec=5" in text
@@ -38,6 +53,11 @@ def test_unit_text_matches_contract_and_quotes_executable() -> None:
     assert "UMask=0077" in text and "NoNewPrivileges=yes" in text
     assert "WantedBy=default.target" in text
     assert "EnvironmentFile" not in text
+
+
+def test_packaged_unit_matches_generated_unit() -> None:
+    packaged = Path(__file__).resolve().parents[1] / "packaging/arch/factory-graph.service"
+    assert packaged.read_text(encoding="utf-8") == unit.unit_text("/usr/bin/factory-graph")
 
 
 def test_install_uninstall_status_with_fake_systemctl(tmp_path: Path) -> None:
@@ -81,3 +101,114 @@ def test_missing_systemctl_is_a_clear_message(tmp_path: Path) -> None:
 def test_unit_path_defaults_to_home_config(tmp_path: Path) -> None:
     path = unit.unit_path({"HOME": str(tmp_path)})
     assert path == tmp_path / ".config" / "systemd" / "user" / "factory-graph.service"
+
+
+def test_status_uses_fragment_path_from_systemd(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    packaged = tmp_path / "usr/lib/systemd/user/factory-graph.service"
+    packaged.parent.mkdir(parents=True)
+    packaged.write_text(unit.unit_text("/usr/bin/factory-graph"), encoding="utf-8")
+    monkeypatch.setattr(unit, "PACKAGED_UNIT_PATH", packaged)
+    bindir, log = _fake_systemctl(tmp_path, fragment=str(packaged))
+    env = _fake_env(tmp_path, bindir)
+
+    result = unit.status(env)
+    assert result["installed"] is True
+    assert result["path"] == str(packaged)
+    calls = log.read_text(encoding="utf-8").splitlines()
+    assert "--user show --property=FragmentPath --value factory-graph.service" in calls
+
+
+def test_status_finds_packaged_unit_without_systemd_answer(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    packaged = tmp_path / "usr/lib/systemd/user/factory-graph.service"
+    packaged.parent.mkdir(parents=True)
+    packaged.write_text(unit.unit_text("/usr/bin/factory-graph"), encoding="utf-8")
+    monkeypatch.setattr(unit, "PACKAGED_UNIT_PATH", packaged)
+    bindir, _ = _fake_systemctl(tmp_path, show_rc=1)
+    env = _fake_env(tmp_path, bindir)
+
+    result = unit.status(env)
+    assert result["installed"] is True
+    assert result["path"] == str(packaged)
+
+
+def test_install_refuses_when_packaged_unit_exists(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    packaged = tmp_path / "usr/lib/systemd/user/factory-graph.service"
+    packaged.parent.mkdir(parents=True)
+    packaged.write_text(unit.unit_text("/usr/bin/factory-graph"), encoding="utf-8")
+    monkeypatch.setattr(unit, "PACKAGED_UNIT_PATH", packaged)
+    bindir, log = _fake_systemctl(tmp_path)
+    env = _fake_env(tmp_path, bindir)
+
+    with pytest.raises(unit.UnitError, match="package"):
+        unit.install(env)
+    assert not unit.unit_path(env).exists()
+    calls = log.read_text(encoding="utf-8") if log.exists() else ""
+    assert "enable" not in calls and "start" not in calls and "daemon-reload" not in calls
+
+
+def test_uninstall_refuses_packaged_unit_and_reports_nothing_removed(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    packaged = tmp_path / "usr/lib/systemd/user/factory-graph.service"
+    packaged.parent.mkdir(parents=True)
+    packaged.write_text(unit.unit_text("/usr/bin/factory-graph"), encoding="utf-8")
+    monkeypatch.setattr(unit, "PACKAGED_UNIT_PATH", packaged)
+    bindir, log = _fake_systemctl(tmp_path, fragment=str(packaged))
+    env = _fake_env(tmp_path, bindir)
+
+    with pytest.raises(unit.UnitError, match="package"):
+        unit.uninstall(env)
+    assert packaged.is_file()
+    calls = log.read_text(encoding="utf-8") if log.exists() else ""
+    assert "disable" not in calls and "stop" not in calls
+
+    packaged.unlink()
+    if log.exists():
+        log.write_text("", encoding="utf-8")
+    with pytest.raises(unit.UnitError, match="no factory-graph user unit"):
+        unit.uninstall(env)
+    calls = log.read_text(encoding="utf-8") if log.exists() else ""
+    assert "disable" not in calls and "stop" not in calls
+
+
+def test_cli_service_status_and_uninstall_use_packaged_or_empty_state(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str],
+) -> None:
+    from factory_graph import cli
+
+    packaged = tmp_path / "usr/lib/systemd/user/factory-graph.service"
+    packaged.parent.mkdir(parents=True)
+    packaged.write_text(unit.unit_text("/usr/bin/factory-graph"), encoding="utf-8")
+    monkeypatch.setattr(unit, "PACKAGED_UNIT_PATH", packaged)
+    bindir, log = _fake_systemctl(tmp_path, fragment=str(packaged))
+    env = _fake_env(tmp_path, bindir)
+    for key, value in env.items():
+        monkeypatch.setenv(key, value)
+
+    assert cli.main(["service", "status"]) == 0
+    status_out = capsys.readouterr().out
+    assert "installed: True" in status_out
+    assert f"path: {packaged}" in status_out
+
+    assert cli.main(["service", "uninstall"]) == 1
+    captured = capsys.readouterr()
+    assert "service uninstalled" not in captured.out
+    assert "package" in captured.err
+    calls = log.read_text(encoding="utf-8") if log.exists() else ""
+    assert "disable" not in calls and "stop" not in calls
+
+    packaged.unlink()
+    if log.exists():
+        log.write_text("", encoding="utf-8")
+    assert cli.main(["service", "uninstall"]) == 1
+    captured = capsys.readouterr()
+    assert "service uninstalled" not in captured.out
+    assert "no factory-graph user unit" in captured.err
+    calls = log.read_text(encoding="utf-8") if log.exists() else ""
+    assert "disable" not in calls and "stop" not in calls

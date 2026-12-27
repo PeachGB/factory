@@ -1,5 +1,6 @@
 import { Component, useCallback, useEffect, useRef, useState, type ReactNode } from "react";
-import { transport, useAction, useBridge, useQuery } from "../api/client";
+import { useBridge, useQuery } from "../api/client";
+import { useServiceStart } from "../api/serviceStart";
 import type { Project, TicketRow } from "../api/types.gen";
 import { AddProject } from "../screens/AddProject";
 import { Crew } from "../screens/Crew";
@@ -58,14 +59,14 @@ class ErrorBoundary extends Component<{ children: ReactNode }, { failed: boolean
 }
 
 function NoService() {
-  const start = useAction();
+  const start = useServiceStart();
   const [waited, setWaited] = useState(false);
   useEffect(() => { const t = setTimeout(() => setWaited(true), 1500); return () => clearTimeout(t); }, []);
   if (!waited) return <main className="gate" aria-busy="true"><p className="muted" role="status">Conectando con la factory…</p></main>;
   return (
     <main className="gate">
       <Figure look={CAPTAIN} size={120} bust={false} rod pose="off" />
-      <Empty title="El servicio de la factory está detenido" action={<Button kind="primary" icon="play" busy={start.busy} onClick={() => start.run(() => transport.startService())}>Arrancar el servicio</Button>}>
+      <Empty title="El servicio de la factory está detenido" action={<Button kind="primary" icon="play" busy={start.starting} disabled={start.starting} onClick={() => void start.start()}>{start.starting ? "Arrancando el servicio…" : "Arrancar el servicio"}</Button>}>
         <p>Es el programa que trabaja los tickets, aunque cierres esta ventana. Tus proyectos y tickets están a salvo.</p>
       </Empty>
       <ErrorNote error={start.error} />
