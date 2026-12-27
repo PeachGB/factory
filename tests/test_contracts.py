@@ -7,10 +7,12 @@ from pydantic import ValidationError
 
 from factory_graph.contracts import (
     OUTPUT_MODELS,
+    Access,
     ChangesPort,
     DiffResult,
     HarnessDeps,
     IntegrationResult,
+    ModelRef,
     NullChanges,
     NullRecorder,
     Output,
@@ -19,8 +21,12 @@ from factory_graph.contracts import (
     Progress,
     RecorderPort,
     Reply,
+    RoleRequest,
     Workspace,
+    WorkspaceError,
 )
+from factory_graph.fake_workspace import FakeWorkspace
+from factory_graph.harness.tools import create_toolbox
 
 
 def _deps(**overrides) -> HarnessDeps:
@@ -203,3 +209,46 @@ def test_null_ports_are_noops() -> None:
 
 def test_workspace_has_drop_unchanged() -> None:
     assert callable(getattr(Workspace, "drop_unchanged"))
+
+
+def test_toolbox_finishing_names_for_new_outputs(tmp_path: Path) -> None:
+    deps = _deps()
+    for output, expected in (
+        (Output.REPLY, "submit_reply"),
+        (Output.PREFLIGHT, "submit_preflight"),
+    ):
+        request = RoleRequest(
+            ticket_id="t-1",
+            role="chat",
+            instructions="",
+            task="",
+            cwd=tmp_path,
+            access=Access.READ,
+            output=output,
+            session_id="s-1",
+            model=ModelRef("opencode-go", "glm-5.3"),
+        )
+        box = create_toolbox(request, deps)
+        try:
+            finishing = [spec.name for spec in box.specs(Access.READ, output) if spec.finishing]
+        finally:
+            box.close()
+        assert finishing == [expected]
+
+
+def test_fake_workspace_drop_unchanged(tmp_path: Path) -> None:
+    workspace = FakeWorkspace(tmp_path / "root")
+    clean = workspace.prepare("t-clean", "clean", tmp_path / "repo")
+    workspace.drop_unchanged(clean)
+    assert not clean.path.exists()
+
+    changed = workspace.prepare("t-changed", "changed", tmp_path / "repo")
+    workspace.touch(changed, "a.txt")
+    with pytest.raises(WorkspaceError):
+        workspace.drop_unchanged(changed)
+
+    committed = workspace.prepare("t-committed", "committed", tmp_path / "repo")
+    workspace.touch(committed, "a.txt")
+    workspace.commit(committed, "msg", workspace.snapshot(committed))
+    with pytest.raises(WorkspaceError):
+        workspace.drop_unchanged(committed)

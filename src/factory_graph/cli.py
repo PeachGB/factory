@@ -247,6 +247,8 @@ def _config_dict(config: Config) -> dict[str, Any]:
                 "effort": role.effort,
                 "timeout_s": role.timeout_s,
                 "max_turns": role.max_turns,
+                "escalation": [str(model) for model in role.escalation],
+                "escalate_after": role.escalate_after,
             }
             for name, role in config.roles.items()
         },
@@ -258,6 +260,8 @@ def _config_dict(config: Config) -> dict[str, Any]:
             "max_output_chars": config.sandbox.max_output_chars,
         },
         "limits": dataclasses.asdict(config.limits),
+        "service": dataclasses.asdict(config.service),
+        "default_pipelines": dataclasses.asdict(config.default_pipelines),
         "git": dataclasses.asdict(config.git),
         "repos": {
             path: {
