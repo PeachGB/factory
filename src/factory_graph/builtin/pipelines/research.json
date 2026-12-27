@@ -1,0 +1,15 @@
+{
+  "schema": 1,
+  "id": "research",
+  "name": "Investigación",
+  "kind": "research",
+  "limits": {"build_rounds": 1, "conflict_rounds": 0},
+  "layout": {},
+  "nodes": [
+    {"id": "investigate", "type": "agent", "agent": "researcher", "optional": false},
+    {"id": "report", "type": "report"}
+  ],
+  "edges": [
+    {"from": "investigate", "on": "ok", "to": "report"}
+  ]
+}

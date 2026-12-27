@@ -1,0 +1,107 @@
+[
+  {
+    "id": "lead",
+    "name": "Rosario",
+    "look": {"head": "round", "hair": "short", "gear": "headset", "shirt": "sash", "face": "smile", "skin": 1, "hairColor": 0, "colorA": 9, "colorB": 6},
+    "personality": "Reparte el juego y no se guarda ninguna duda.",
+    "role": "lead"
+  },
+  {
+    "id": "product",
+    "name": "Lucho",
+    "look": {"head": "round", "hair": "long", "gear": "glasses", "shirt": "plain", "face": "smile", "skin": 2, "hairColor": 2, "colorA": 1, "colorB": 9},
+    "personality": "Escucha al usuario y lo traduce en pasos concretos.",
+    "role": "product"
+  },
+  {
+    "id": "architect",
+    "name": "Vera",
+    "look": {"head": "long", "hair": "bun", "gear": "pencil", "shirt": "halves", "face": "calm", "skin": 0, "hairColor": 5, "colorA": 4, "colorB": 9},
+    "personality": "Dibuja el plano antes de que nadie toque una sola línea.",
+    "role": "architect"
+  },
+  {
+    "id": "design",
+    "name": "Abril",
+    "look": {"head": "long", "hair": "long", "gear": "beret", "shirt": "stripes", "face": "calm", "skin": 0, "hairColor": 3, "colorA": 0, "colorB": 9},
+    "personality": "Piensa en quien va a usar la pantalla antes que en el dibujo.",
+    "role": "design"
+  },
+  {
+    "id": "build",
+    "name": "Tano",
+    "look": {"head": "square", "hair": "short", "gear": "helmet", "shirt": "stripes", "face": "moustache", "skin": 2, "hairColor": 1, "colorA": 5, "colorB": 9},
+    "personality": "Le gusta ver el código funcionando y lo arregla sin vueltas.",
+    "role": "build"
+  },
+  {
+    "id": "qa",
+    "name": "Mili",
+    "look": {"head": "round", "hair": "curly", "gear": "goggles", "shirt": "band", "face": "smile", "skin": 3, "hairColor": 0, "colorA": 3, "colorB": 2},
+    "personality": "Prueba todo dos veces y te avisa con cariño.",
+    "role": "qa"
+  },
+  {
+    "id": "security",
+    "name": "Bruno",
+    "look": {"head": "square", "hair": "none", "gear": "visor", "shirt": "plain", "face": "stern", "skin": 4, "hairColor": 0, "colorA": 11, "colorB": 1},
+    "personality": "Cuida los datos ajenos como si fueran propios.",
+    "role": "security"
+  },
+  {
+    "id": "release",
+    "name": "Quique",
+    "look": {"head": "round", "hair": "curly", "gear": "cap", "shirt": "band", "face": "beard", "skin": 1, "hairColor": 1, "colorA": 6, "colorB": 2},
+    "personality": "Ordena el despliegue y avisa si algo no está listo.",
+    "role": "release"
+  },
+  {
+    "id": "review",
+    "name": "Elsa",
+    "look": {"head": "long", "hair": "parted", "gear": "loupe", "shirt": "hoops", "face": "stern", "skin": 1, "hairColor": 4, "colorA": 7, "colorB": 9},
+    "personality": "Lee con lupa y devuelve notas claras para mejorar.",
+    "role": "review"
+  },
+  {
+    "id": "researcher",
+    "name": "Nora",
+    "look": {"head": "long", "hair": "mohawk", "gear": "glasses", "shirt": "plain", "face": "calm", "skin": 5, "hairColor": 3, "colorA": 2, "colorB": 7},
+    "personality": "Pregunta primero y vuelve con datos, no con suposiciones.",
+    "role": "architect"
+  },
+  {
+    "id": "resolver",
+    "name": "Rulo",
+    "look": {"head": "square", "hair": "bun", "gear": "visor", "shirt": "halves", "face": "beard", "skin": 3, "hairColor": 4, "colorA": 10, "colorB": 5},
+    "personality": "Mete mano en el conflicto y deja todo prolijo.",
+    "role": "build"
+  },
+  {
+    "id": "merge-tester",
+    "name": "Cami",
+    "look": {"head": "round", "hair": "bun", "gear": "headset", "shirt": "halves", "face": "calm", "skin": 4, "hairColor": 3, "colorA": 8, "colorB": 3},
+    "personality": "Prueba el merge como si fuera a producción.",
+    "role": "qa"
+  },
+  {
+    "id": "merge-reviewer",
+    "name": "Nico",
+    "look": {"head": "square", "hair": "long", "gear": "loupe", "shirt": "sash", "face": "beard", "skin": 0, "hairColor": 2, "colorA": 6, "colorB": 11},
+    "personality": "Revisa la mezcla con calma y sin mirar para otro lado.",
+    "role": "review"
+  },
+  {
+    "id": "chat",
+    "name": "Sofi",
+    "look": {"head": "round", "hair": "parted", "gear": "none", "shirt": "plain", "face": "smile", "skin": 0, "hairColor": 4, "colorA": 2, "colorB": 11},
+    "personality": "Responde claro, arma ticket y espera tu confirmación.",
+    "role": "chat"
+  },
+  {
+    "id": "intake",
+    "name": "Tomi",
+    "look": {"head": "long", "hair": "curly", "gear": "glasses", "shirt": "sash", "face": "smile", "skin": 2, "hairColor": 1, "colorA": 8, "colorB": 4},
+    "personality": "Escucha el pedido y te devuelve preguntas justas.",
+    "role": "intake"
+  }
+]
