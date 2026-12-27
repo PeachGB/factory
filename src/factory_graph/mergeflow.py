@@ -9,7 +9,6 @@ from __future__ import annotations
 import os
 import secrets
 import shlex
-from collections.abc import Callable
 from pathlib import Path
 from typing import Any
 
@@ -18,7 +17,6 @@ from .contracts import IntegrationResult, WorkspaceError, WorkspaceInfo
 from .gitflow import GitWorkspace, _Ctx, _decode
 from .integration import Integration, ProjectGit, Tips
 from .queue import Merge, Ticket, TicketQueue
-from .secrets import SecretStore
 
 ACTIVE = ("preparing", "ready", "stale")
 MAX_FILES = 50
@@ -129,11 +127,9 @@ class MergeWorkspace(GitWorkspace):
 class MergeDesk:
     def __init__(
         self, queue: TicketQueue, integration: Integration,
-        redact: Callable[[str], str] | None = None,
     ) -> None:
         self.queue = queue
         self.integration = integration
-        self.redact = redact or SecretStore().redact
 
     # --- reading -------------------------------------------------------------------
 
@@ -308,7 +304,7 @@ class MergeDesk:
             conf=("merge.autoStash=false", "submodule.recurse=false"), check=False,
         )
         if result.exit_code != 0 and git._rev(git.repo, str(git.target_ref)) == tips.target:
-            message = self.redact(_decode(result.stderr).strip())[:2000]
+            message = _decode(result.stderr).strip()[:2000]
             raise MergeError(
                 "failed", message or "git could not advance the branch",
                 path=str(checkout.cwd), command=_command(checkout.cwd, merge.merge_sha),

@@ -411,7 +411,7 @@ METHODS: dict[str, Method]
 | -32001 | `HELLO_REQUIRED` | |
 | -32002 | `NOT_FOUND` | `{what, id}` |
 | -32003 | `BAD_STATE` | `{state, allowed}` |
-| -32004 | `CONFLICT` | `{hash}`: the document changed since it was read |
+| -32004 | `CONFLICT` | `{hash}`: the document changed since it was read, or the ready merge sha from `merge.apply` |
 | -32005 | `INVALID_DOCUMENT` | `{issues: Issue[]}` |
 | -32006 | `IN_USE` | `{by: str[]}` |
 | -32007 | `REPO` | `{reason: "not_git"\|"no_commits"\|"lfs"\|"bare"\|"duplicate"\|"branch"}` |
@@ -892,7 +892,7 @@ State for this kind starts with a synthetic plan (summary, `commit_message = "Me
 | `nothing`, `no_target` | | |
 | `target_moved` | | prepare again |
 | `dirty`, `untracked`, `in_progress` | `files`, `path`, `command` = `git -C <P> merge --ff-only <merge_sha>` | the user cleans up and clicks again, or runs the command; `merge.status` then sees it and sets `merged` |
-| `failed` | git's message, redacted | |
+| `failed` | git's message, at most 2,000 characters | |
 
 The checkout is never stashed, reset or forced. `blocked` in `MergeStatus` runs the checks of steps 1 and 3 without changing anything, so the UI can warn before the click.
 

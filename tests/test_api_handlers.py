@@ -27,7 +27,6 @@ from factory_graph.keys import EnvFileStore, KeyRing, KeyStoreError
 from factory_graph.mergeflow import MergeDesk, MergeWorkspace
 from factory_graph.proc import ProcResult
 from factory_graph.queue import TicketQueue
-from factory_graph.secrets import SecretStore
 from factory_graph.service import QueueEventSource
 
 
@@ -500,7 +499,8 @@ def test_merge_apply_failed_reports_reason_path_command(
     def failing(self, ctx, args, **kwargs):
         if args and args[0] == "merge" and "--ff-only" in args:
             return ProcResult(
-                exit_code=1, stdout=b"", stderr=b"fatal: simulated merge failure\n",
+                exit_code=1, stdout=b"",
+                stderr=b"fatal: simulated merge failure\n" + b"x" * 4000,
                 timed_out=False, truncated=False,
             )
         return real(self, ctx, args, **kwargs)
@@ -513,15 +513,8 @@ def test_merge_apply_failed_reports_reason_path_command(
     assert caught.value.data["path"] == str(repo)
     assert caught.value.data["command"] == f"git -C {repo} merge --ff-only {merge['merge_sha']}"
     assert "simulated merge failure" in str(caught.value)
+    assert len(str(caught.value)) == 2000
     assert _git(repo, "rev-parse", "main").stdout.strip() != merge["merge_sha"]
-
-    # The failed message goes through the redactor before the length cap.
-    api.core.merges.redact = SecretStore({"ACME_API_KEY": "simulated merge failure"}).redact
-    with pytest.raises(RpcError) as caught:
-        api.call("merge.apply", ticket_id=merge["ticket_id"], merge_sha=merge["merge_sha"])
-    assert caught.value.data["reason"] == "failed"
-    assert "simulated merge failure" not in str(caught.value)
-    assert "[REDACTED:ACME_API_KEY]" in str(caught.value)
 
 
 def test_merge_apply_refuses_wrong_sha_and_unknown_ticket(api: Api, tmp_path: Path) -> None:
