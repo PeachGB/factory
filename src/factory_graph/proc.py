@@ -40,7 +40,7 @@ def host_path(path: str | None) -> str:
 
 
 # The command each thread is waiting for, so another thread can end it (kill_running).
-_running: dict[int, subprocess.Popen] = {}
+_running: dict[threading.Thread, subprocess.Popen] = {}
 
 
 class StopRun(Exception):
@@ -145,7 +145,7 @@ def run(
         stdin=subprocess.DEVNULL if stdin is None else subprocess.PIPE,
         stdout=subprocess.PIPE, stderr=subprocess.STDOUT if merge_stderr else subprocess.PIPE,
     )
-    _running[threading.get_ident()] = proc
+    _running[threading.current_thread()] = proc
     stop_reason: str | None = None
 
     def stop(reason: str) -> None:
@@ -193,7 +193,7 @@ def run(
     except subprocess.TimeoutExpired:
         timed_out = True
     finally:
-        _running.pop(threading.get_ident(), None)
+        _running.pop(threading.current_thread(), None)
         _kill_group(proc)
     for capture in filter(None, (out, err)):
         capture.join(5)
@@ -204,10 +204,10 @@ def run(
     )
 
 
-def kill_running(thread_id: int | None) -> None:
+def kill_running(thread: threading.Thread) -> None:
     """End the command that run() is waiting for in that thread, if there is one. It returns there as a
     command killed by a signal."""
-    proc = _running.get(thread_id) if thread_id is not None else None
+    proc = _running.get(thread)
     if proc is not None and proc.poll() is None:
         try:
             os.killpg(proc.pid, signal.SIGKILL)

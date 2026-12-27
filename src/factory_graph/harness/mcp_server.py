@@ -367,5 +367,5 @@ class _ServeThread(threading.Thread):
         if threading.current_thread() is not self:
             # A call that is still running must not touch the worktree after the role ends.
             while self.is_alive():
-                proc.kill_running(self.ident)
+                proc.kill_running(self)
                 self.join(0.1)

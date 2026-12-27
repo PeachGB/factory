@@ -152,11 +152,10 @@ def test_kill_running_ends_the_command_of_one_thread():
         thread.start()
     time.sleep(0.4)
     start = time.monotonic()
-    proc.kill_running(threads["long"].ident)
+    proc.kill_running(threads["long"])
     threads["long"].join(5)
     assert time.monotonic() - start < 2
     assert results["long"].exit_code == -9 and not results["long"].timed_out
     threads["short"].join(5)
     assert results["short"].exit_code == 0
-    proc.kill_running(threads["long"].ident)
-    proc.kill_running(None)
+    proc.kill_running(threads["long"])

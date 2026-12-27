@@ -172,6 +172,8 @@ class SandboxRunner:
             res = proc.run(
                 [bwrap_bin, "--help"], env={"PATH": _HOST_PATH}, timeout_s=5.0, max_output=200_000,
             )
+            if res.exit_code != 0:
+                return False            # cut short: the next command asks again
             self._overlay = b"--overlay-src" in res.stdout and b"--tmp-overlay" in res.stdout
         return self._overlay
 
