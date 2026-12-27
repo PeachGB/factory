@@ -54,6 +54,9 @@ class Trials:
     def path(self, ticket_id: str) -> Path:
         return self.state_dir / "try" / ticket_id
 
+    def _run_path(self, ticket_id: str) -> Path:
+        return self.state_dir / "try-runs" / ticket_id
+
     async def start(self, ticket: Ticket, project: ProjectDoc, tree: str, *, run: bool) -> tuple[Path, bool]:
         if project.id in self._starting or (
             run and any(r.project_id == project.id for k, r in self._running.items() if k != ticket.id)
@@ -62,26 +65,48 @@ class Trials:
         self._starting.add(project.id)
         try:
             await self.stop(ticket.id)
-            path = await asyncio.to_thread(self._copy, ticket, tree)
+            await asyncio.to_thread(self.remove_old)
+            path = await asyncio.to_thread(self._copy, ticket, tree, self.path(ticket.id))
             if run:
-                await self._run(ticket.id, project, path)
+                run_path = await asyncio.to_thread(
+                    self._copy, ticket, tree, self._run_path(ticket.id),
+                )
+                try:
+                    await self._run(ticket.id, project, run_path)
+                except BaseException:
+                    await asyncio.to_thread(self._finish_run, run_path)
+                    raise
             return path, run
         finally:
             self._starting.discard(project.id)
 
-    def _copy(self, ticket: Ticket, tree: str) -> Path:
-        self.remove_old()
+    def _copy(self, ticket: Ticket, tree: str, path: Path) -> Path:
         git = GitWorkspace(self.state_dir)
         info = git.prepared(ticket.id)
         if info is None:
             raise WorkspaceError("The ticket has no worktree.")
-        path = self.path(ticket.id)
         path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
         if path.exists() or path.is_symlink():
-            _remove_tree(path)
+            if path.is_dir() and not path.is_symlink():
+                _remove_tree(path)
+            else:
+                path.unlink(missing_ok=True)
         with git.export(info, tree) as exported:
             os.rename(exported, path)
         return path
+
+    def _finish_run(self, path: Path) -> None:
+        """Quarantine any .git the try command left behind, then remove the execution copy."""
+        if not (path.exists() or path.is_symlink()):
+            return
+        if path.is_dir() and not path.is_symlink():
+            try:
+                GitWorkspace(self.state_dir).secure_directory(path)
+            except Exception:
+                pass
+            _remove_tree(path)
+        else:
+            path.unlink(missing_ok=True)
 
     async def _run(self, ticket_id: str, project: ProjectDoc, path: Path) -> None:
         settings = replace(
@@ -123,6 +148,7 @@ class Trials:
         finally:
             _kill(process)
             code = await process.wait()
+            await asyncio.to_thread(self._finish_run, self._run_path(ticket_id))
             self._running.pop(ticket_id, None)
             self._event(ticket_id, {"state": state, "exit_code": code})
 
@@ -146,6 +172,11 @@ class Trials:
             waiting = ticket is not None and ticket.state in ("needs_you", "queued", "running")
             if not waiting or time.time() - path.lstat().st_mtime > KEEP_S:
                 _remove_tree(path) if path.is_dir() and not path.is_symlink() else path.unlink(missing_ok=True)
+        runs = self.state_dir / "try-runs"
+        for path in runs.iterdir() if runs.is_dir() else ():
+            if path.name in self._running:
+                continue
+            _remove_tree(path) if path.is_dir() and not path.is_symlink() else path.unlink(missing_ok=True)
 
     def _event(self, ticket_id: str, data: dict[str, Any]) -> None:
         with self.queue.transaction() as conn:

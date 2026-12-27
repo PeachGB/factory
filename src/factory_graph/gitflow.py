@@ -923,6 +923,7 @@ class GitWorkspace:
     def _make_frame(
         self, state: _QuarantineState, fd: int, rel: tuple[str, ...],
         original_mode: int | None, *, is_root: bool,
+        keep_root_git: bool = True,
     ) -> _WalkFrame | None:
         try:
             scan = os.scandir(fd)
@@ -952,7 +953,7 @@ class GitWorkspace:
         names = {name for name, _dir in entries}
         targets: set[str] = set()
         for name, _is_dir in entries:
-            if is_root and name == ".git":
+            if is_root and keep_root_git and name == ".git":
                 continue
             if name.lower() == ".git":
                 targets.add(name)
@@ -962,7 +963,7 @@ class GitWorkspace:
             literal = None
         if literal is not None:
             literal_ino = (literal.st_dev, literal.st_ino)
-            if is_root:
+            if is_root and keep_root_git:
                 filtered: set[str] = set()
                 for name in targets:
                     try:
@@ -993,7 +994,9 @@ class GitWorkspace:
             entries=entries, targets=targets,
         )
 
-    def _secure_record(self, rec: _Record) -> tuple[str, ...]:
+    def _secure_record(
+        self, rec: _Record, *, protect_root_git: bool = True,
+    ) -> tuple[str, ...]:
         """Move every nested .git out. One that resists does not stop the others; it raises at the end."""
         root = rec.path
         state = _QuarantineState(rec=rec, moved=[], failed=[])
@@ -1014,7 +1017,10 @@ class GitWorkspace:
                 ) from exc
             finally:
                 os.close(parent_fd)
-            root_frame = self._make_frame(state, root_fd, (), root_mode, is_root=True)
+            root_frame = self._make_frame(
+                state, root_fd, (), root_mode, is_root=True,
+                keep_root_git=protect_root_git,
+            )
             if root_frame is None:
                 self._close_frame(_WalkFrame(root_fd, (), root_mode, [], set()))
             else:
@@ -1080,6 +1086,18 @@ class GitWorkspace:
     def secure(self, ws: WorkspaceInfo) -> tuple[str, ...]:
         rec = self._validate_root(ws)
         return self._secure_record(rec)
+
+    @_scoped
+    def secure_directory(self, path: Path) -> tuple[str, ...]:
+        """Move every .git entry out of a plain folder, including one at its root (try copies)."""
+        path = Path(path)
+        if not path.is_dir() or path.is_symlink():
+            return ()
+        rec = _Record(
+            path=path, branch="", git_dir=path, common_dir=path, repo=path,
+            git_file=b"", base_sha="",
+        )
+        return self._secure_record(rec, protect_root_git=False)
 
     def _ticket_record(self, ticket_id: str) -> _Record | None:
         """What prepare() wrote down about a ticket's worktree, by any process."""
