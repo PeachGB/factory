@@ -6,8 +6,10 @@ import json
 import os
 import re
 import shutil
+import threading
 import time
-from collections.abc import Callable, Mapping
+from collections.abc import Callable, Iterator, Mapping, Sequence
+from contextlib import contextmanager
 from pathlib import Path
 from typing import Any
 
@@ -29,7 +31,10 @@ from .contracts import (
     Harness,
     HarnessDeps,
     ModelRef,
+    NullChanges,
+    NullRecorder,
     Output,
+    Progress,
     RoleResult,
     Status,
     Usage,
@@ -40,10 +45,13 @@ from .contracts import (
 from .fake_workspace import FakeWorkspace
 from .gitflow import GitWorkspace
 from .harness import claude_code as claude_code_module
+from .harness.demo import DemoHarness
 from .harness.fake import FakeHarness
 from .harness.fallback import FallbackHarness
 from .harness.registry import build_harnesses, load_harness
-from .queue import Ticket, TicketQueue
+from .keys import KeyStore, load_keys
+from .queue import Change, Ticket, TicketQueue
+from .runlog import Recorder
 from .sandbox import SandboxRunner, SandboxSettings
 from .secrets import SecretStore
 
@@ -89,19 +97,23 @@ def resolve_git_repo(repo: str | Path) -> str:
 
 
 class _TrackingWorkspace:
-    """Delegates Workspace calls and remembers prepared worktrees for harness callbacks."""
+    """Delegates Workspace calls and remembers prepared worktrees for harness callbacks.
+
+    The members of a group share it from their threads. GitWorkspace keeps state during a call, so calls
+    take turns. An export only locks while it is made and removed: a member that runs the tests for
+    minutes must not stop the others from reading the diff.
+    """
 
     def __init__(self, inner: Workspace) -> None:
         self.inner = inner
+        self._lock = threading.RLock()
         self._prepared: dict[Path, tuple[WorkspaceInfo, Path]] = {}
-        self._last: tuple[WorkspaceInfo, Path] | None = None
 
     def prepare(self, ticket_id: str, title: str, repo: Path) -> WorkspaceInfo:
-        info = self.inner.prepare(ticket_id, title, repo)
-        entry = (info, Path(repo))
-        self._prepared[Path(info.path)] = entry
-        self._last = entry
-        return info
+        with self._lock:
+            info = self.inner.prepare(ticket_id, title, repo)
+            self._prepared[Path(info.path)] = (info, Path(repo))
+            return info
 
     def lookup(self, cwd: Path | str) -> tuple[WorkspaceInfo, Path] | None:
         key = Path(cwd)
@@ -109,66 +121,68 @@ class _TrackingWorkspace:
         if found is not None:
             return found
         try:
-            resolved = key.resolve()
+            return self._prepared.get(key.resolve())
         except OSError:
-            resolved = key
-        found = self._prepared.get(resolved)
-        if found is not None:
-            return found
-        for path, entry in self._prepared.items():
-            if str(path) == str(key) or str(path) == str(resolved):
-                return entry
-        return None
+            return None
 
-    def snapshot(self, ws: WorkspaceInfo) -> str:
-        return self.inner.snapshot(ws)
+    @contextmanager
+    def export(self, ws: WorkspaceInfo, tree: str) -> Iterator[Path]:
+        with self._lock:
+            manager = self.inner.export(ws, tree)
+            path = manager.__enter__()
+        try:
+            yield path
+        finally:
+            with self._lock:
+                manager.__exit__(None, None, None)
 
-    def diff(
-        self, ws: WorkspaceInfo, path: str | None = None, max_chars: int = 200_000,
-    ) -> DiffResult:
-        return self.inner.diff(ws, path, max_chars=max_chars)
+    def __getattr__(self, name: str) -> Any:
+        value = getattr(self.inner, name)
+        if not callable(value):
+            return value
 
-    def export(self, ws: WorkspaceInfo, tree: str):
-        return self.inner.export(ws, tree)
-
-    def commit(self, ws: WorkspaceInfo, message: str, expected_tree: str) -> str:
-        return self.inner.commit(ws, message, expected_tree)
+        def locked(*args: Any, **kwargs: Any) -> Any:
+            with self._lock:
+                return value(*args, **kwargs)
+        return locked
 
     def abort_merge(self, ws: WorkspaceInfo):
         abort = getattr(self.inner, "abort_merge", None)
         if callable(abort):
-            return abort(ws)
+            with self._lock:
+                return abort(ws)
         return None
-
-    def secure(self, ws: WorkspaceInfo) -> tuple[str, ...]:
-        secure = getattr(self.inner, "secure", None)
-        if callable(secure):
-            return tuple(secure(ws) or ())
-        return ()
 
     def secure_ticket(self, ticket_id: str) -> tuple[str, ...]:
         secure = getattr(self.inner, "secure_ticket", None)
         if callable(secure):
-            return tuple(secure(ticket_id) or ())
+            with self._lock:
+                return tuple(secure(ticket_id) or ())
         return ()
 
     def cleanup_exports(self) -> tuple[str, ...]:
         cleanup = getattr(self.inner, "cleanup_exports", None)
         if callable(cleanup):
-            return tuple(cleanup() or ())
+            with self._lock:
+                return tuple(cleanup() or ())
         return ()
 
     def merge_integration(self, ws: WorkspaceInfo):
-        return self.inner.merge_integration(ws)
+        with self._lock:
+            return self.inner.merge_integration(ws)
 
-    def integrate(self, ws: WorkspaceInfo):
-        return self.inner.integrate(ws)
 
-    def is_integrated(self, ws: WorkspaceInfo, sha: str) -> bool:
-        return self.inner.is_integrated(ws, sha)
+class _QueueChanges:
+    """The `changes` rows of a ticket, as the engine sees them."""
 
-    def cleanup(self, ws: WorkspaceInfo, sha: str) -> None:
-        self.inner.cleanup(ws, sha)
+    def __init__(self, queue: TicketQueue) -> None:
+        self.queue = queue
+
+    def pending(self, ticket_id: str) -> Sequence[Change]:
+        return self.queue.pending_changes(ticket_id)
+
+    def move(self, ticket_id: str, change: Any) -> None:
+        self.queue.add_change_ticket(ticket_id, int(change.id), str(change.text))
 
 
 class _QueueFollowUps:
@@ -234,7 +248,11 @@ class App:
         queue: TicketQueue | None = None,
         env: Mapping[str, str] | None = None,
         clock: Callable[[], float] | None = None,
+        key_stores: Sequence[KeyStore] = (),
+        prompts: Mapping[str, str] | None = None,
     ) -> None:
+        """`config.roles` is keyed by whatever the graph looks agents up by: the nine roles, or the nodes
+        of a ticket's own pipeline (assignment.py), and then `prompts` has their instructions."""
         self.config = config
         self.state_dir = Path(state_dir)
         self.state_dir.mkdir(mode=0o700, parents=True, exist_ok=True)
@@ -257,6 +275,11 @@ class App:
             if provider.credentials == "sdk":
                 key_names.update(("ANTHROPIC_API_KEY", "ANTHROPIC_AUTH_TOKEN"))
         self.secrets.take(sorted(key_names))
+        missing = [name for name in sorted(key_names) if not self.secrets.has(name)]
+        if key_stores and missing:
+            for name, value in load_keys(missing, key_stores).items():
+                self.secrets.put(name, value)
+        self._recorder: Recorder | None = None
 
         inner = workspace or GitWorkspace(self.state_dir, config.git.integration_branch)
         self.workspace = _TrackingWorkspace(inner)
@@ -269,12 +292,21 @@ class App:
             redact=self.secrets.redact,
             diff=self._harness_diff,
             checks=_RoutingChecks(self),
+            progress=self._progress,
         )
         self._filter_harness, filter_providers = self._filter_for_harness(harness)
+        self._providers = filter_providers
         self._provider_harnesses = self._build_provider_harnesses(harness)
         self._role_models = self._select_role_models(filter_providers)
         self._shared_down: dict[str, float] = {}
-        self.role_harnesses = self._build_role_harnesses()
+        self.role_harnesses = {
+            role: self._chain(role, models) for role, models in self._role_models.items()
+        }
+        self.escalated_harnesses = {
+            role: self._chain(role, (*stronger, *self._role_models[role]))
+            for role, role_config in config.roles.items()
+            if (stronger := self._usable(role_config.escalation, filter_providers))
+        }
         self.primary_models = {
             role: ModelRef(
                 models[0].provider,
@@ -283,13 +315,15 @@ class App:
             )
             for role, models in self._role_models.items()
         }
-        self._prompts = {role: load_prompt(role) for role in config.roles}
+        self._prompts = dict(prompts) if prompts is not None else {
+            role: load_prompt(role) for role in config.roles
+        }
         self._validate_access()
 
     def _filter_for_harness(
         self, harness: str | Harness | None,
     ) -> tuple[str | None, set[str] | None]:
-        if not isinstance(harness, str) or harness == "fake":
+        if not isinstance(harness, str) or harness in ("fake", "demo"):
             return None, None
         if harness not in self.config.harnesses:
             return None, None
@@ -302,15 +336,16 @@ class App:
             return harness, used
         return None, None
 
+    @staticmethod
+    def _usable(models: Sequence[ModelRef], providers: set[str] | None) -> tuple[ModelRef, ...]:
+        return tuple(m for m in models if providers is None or m.provider in providers)
+
     def _select_role_models(
         self, filter_providers: set[str] | None,
     ) -> dict[str, tuple[ModelRef, ...]]:
         result: dict[str, tuple[ModelRef, ...]] = {}
         for role, role_config in self.config.roles.items():
-            models = tuple(
-                model for model in role_config.models
-                if filter_providers is None or model.provider in filter_providers
-            )
+            models = self._usable(role_config.models, filter_providers)
             if not models:
                 if self._filter_harness is not None:
                     raise AppError(
@@ -330,6 +365,9 @@ class App:
         if harness == "fake":
             fake = FakeHarness()
             return {name: fake for name in providers}
+        if harness == "demo":
+            demo = DemoHarness(self._harness_deps)
+            return {name: demo for name in providers}
         if harness is not None:
             if harness not in self.config.harnesses:
                 raise AppError(f"unknown harness: {harness}")
@@ -369,39 +407,30 @@ class App:
                 f"could not build harnesses: {type(exc).__name__}: {exc}"
             )) from exc
 
-    def _build_role_harnesses(self) -> dict[str, Harness]:
-        result: dict[str, Harness] = {}
-        for role, role_config in self.config.roles.items():
-            chain: list[tuple[ModelRef, Harness]] = []
-            for model in self._role_models[role]:
-                harness = self._provider_harnesses.get(model.provider)
-                if harness is None:
-                    raise AppError(
-                        f"role {role!r} uses provider {model.provider!r} with no harness"
-                    )
-                chain.append((
-                    ModelRef(
-                        provider=model.provider,
-                        model=model.model,
-                        effort=role_config.effort,
-                    ),
-                    harness,
-                ))
-            result[role] = FallbackHarness(
-                chain,
-                self.config.harness.max_handovers,
-                self.config.harness.limit_cooldown_s,
-                records_dir=self.state_dir / "handovers",
-                redact=self.secrets.redact,
-                down_until=self._shared_down,
-                clock=self._clock,
-            )
-        return result
+    def _chain(self, role: str, models: Sequence[ModelRef]) -> Harness:
+        chain: list[tuple[ModelRef, Harness]] = []
+        for model in dict.fromkeys(models):
+            harness = self._provider_harnesses.get(model.provider)
+            if harness is None:
+                raise AppError(
+                    f"role {role!r} uses provider {model.provider!r} with no harness"
+                )
+            effort = self.config.roles[role].effort
+            chain.append((ModelRef(provider=model.provider, model=model.model, effort=effort), harness))
+        return FallbackHarness(
+            chain,
+            self.config.harness.max_handovers,
+            self.config.harness.limit_cooldown_s,
+            records_dir=self.state_dir / "handovers",
+            redact=self.secrets.redact,
+            down_until=self._shared_down,
+            clock=self._clock,
+        )
 
     def _validate_access(self) -> None:
         for role, role_config in self.config.roles.items():
             required = role_config.access
-            for model in self._role_models[role]:
+            for model in (*self._role_models[role], *self._usable(role_config.escalation, self._providers)):
                 harness = self._provider_harnesses.get(model.provider)
                 if harness is None:
                     raise AppError(
@@ -429,6 +458,24 @@ class App:
 
     def redact(self, text: str) -> str:
         return self.secrets.redact(text)
+
+    @property
+    def recorder(self) -> Recorder | NullRecorder:
+        """Opened on first use: doctor and dry-run never write run records."""
+        if self.queue is None:
+            return NullRecorder()
+        if self._recorder is None:
+            self._recorder = Recorder(self.queue.db_path, self.secrets)
+        return self._recorder
+
+    def _progress(self, event: Progress) -> None:
+        if self._recorder is not None:
+            self._recorder.progress(event)
+
+    def close(self) -> None:
+        if self._recorder is not None:
+            self._recorder.close()
+            self._recorder = None
 
     def redact_obj(self, value: Any) -> Any:
         return self.secrets.redact_obj(value)
@@ -513,7 +560,9 @@ class App:
             raise WorkspaceError("ticket has no repository")
         return self.workspace.prepare(ticket_id, title, Path(str(repo)))
 
-    def graph_deps(self, ticket: Ticket) -> graph.GraphDeps:
+    def graph_deps(
+        self, ticket: Ticket, *, approval_required: Callable[[], bool] = lambda: False,
+    ) -> graph.GraphDeps:
         return graph.GraphDeps(
             harness_for=lambda role: self.role_harnesses[role],
             model_for=lambda role: self.primary_models[role],
@@ -525,6 +574,10 @@ class App:
             check_timeout_s=self.config.sandbox.command_timeout_s,
             roles=self.config.roles,
             redact=self.redact,
+            recorder=self.recorder,
+            changes=NullChanges() if self.queue is None else _QueueChanges(self.queue),
+            approval_required=approval_required,
+            escalated_harness_for=self.escalated_harnesses.get,
         )
 
     def sandbox_self_test(self) -> CommandResult:

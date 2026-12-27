@@ -8,7 +8,7 @@ import threading
 import time
 import traceback
 import unicodedata
-from collections.abc import Mapping
+from collections.abc import Callable, Mapping
 from contextlib import contextmanager
 from datetime import datetime, timezone
 from pathlib import Path
@@ -26,7 +26,8 @@ from .graph import (
     pending_question,
     thread_config,
 )
-from .queue import Claim, StateError, TicketQueue, state_init_lock
+from .pipeline import Compiled
+from .queue import Claim, StateError, Ticket, TicketQueue, state_init_lock
 
 from langgraph.checkpoint.serde.jsonplus import JsonPlusSerializer
 from langgraph.checkpoint.sqlite import SqliteSaver
@@ -105,6 +106,9 @@ class Worker:
         self._active_compiled: Any = None
         self._active_config: Any = None
         self._active_result_value: Any = None
+        # Set by supervise.py for tickets of a project; the defaults are the fixed graph of the CLI.
+        self.pipeline: Compiled | None = None
+        self.approval_required: Callable[[], bool] = lambda: False
         if app is not None:
             self.app = app
             self.queue = (
@@ -321,6 +325,23 @@ class Worker:
         current = self.queue.get(ticket_id)
         return bool(current is not None and current.cancel_requested)
 
+    def _sync_changes(self, ticket_id: str, values: Any) -> None:
+        """Mark what the engine took in. Only after its checkpoint exists, so a crash in between
+        repeats the marking and never the change."""
+        taken = values.get("changes") if isinstance(values, Mapping) else None
+        if not taken:
+            return
+        pending = {change.id for change in self.queue.pending_changes(ticket_id)}
+        for effect in ("added", "reopened"):
+            ids = [c["id"] for c in taken if c["effect"] == effect and c["id"] in pending]
+            if ids:
+                self.queue.mark_applied(ids, effect)
+
+    def _spin_off(self, ticket_id: str) -> None:
+        """What the user asked for too late for this ticket goes on as its own."""
+        for change in self.queue.pending_changes(ticket_id):
+            self.queue.add_change_ticket(ticket_id, change.id, change.text)
+
     @staticmethod
     def _result_from_values(values: Any) -> Any:
         if not isinstance(values, Mapping):
@@ -491,6 +512,8 @@ class Worker:
         try:
             for chunk in stream:
                 self._print_progress(claim.ticket.id, chunk)
+                for updates in chunk.values() if isinstance(chunk, dict) else ():
+                    self._sync_changes(claim.ticket.id, updates)
                 if self._cancel_requested(claim.ticket.id):
                     snapshot = compiled.get_state(config)
                     current_outcome = outcome(
@@ -535,6 +558,9 @@ class Worker:
                 pass
             return
         kind, detail = finished
+        if kind == "reported":
+            self._record_report(claim, ws, values)
+            return
         if kind != "integrated":
             warning = self._secure_active(claim.ticket.id)
             reason = _safe_line(self.app.redact(str(detail)))
@@ -563,6 +589,7 @@ class Worker:
         result = values.get("result")
         if not isinstance(result, dict):
             result = {"status": "integrated", "sha": sha}
+        self._spin_off(claim.ticket.id)
         try:
             claim.done(self.app.redact_obj(result))
         except StateError:
@@ -573,6 +600,39 @@ class Worker:
             self._record_event(
                 claim.ticket.id, "cleanup_error", {"error": self._short_error(exc)},
             )
+
+    def _record_report(self, claim: Claim, ws: Any, values: Mapping[str, Any]) -> None:
+        """Research leaves an answer and no commit."""
+        self._spin_off(claim.ticket.id)
+        try:
+            claim.done(self.app.redact_obj(values.get("result") or {"status": "reported"}))
+        except StateError:
+            return
+        try:
+            self.app.workspace.drop_unchanged(ws)
+        except Exception as exc:
+            self._record_event(
+                claim.ticket.id, "cleanup_error", {"error": self._short_error(exc)},
+            )
+
+    def _initial_state(self, ticket: Ticket, generation: int) -> dict[str, Any]:
+        state = initial_state(
+            ticket.id,
+            generation,
+            ticket.title,
+            ticket.details,
+            ticket.repo or "",
+            self.app.checks_for_ticket(ticket),
+            kind=ticket.kind,
+            template=ticket.template,
+            priority=ticket.priority,
+            assumptions=ticket.assumptions,
+        )
+        state["changes"] = [
+            {"id": c.id, "text": c.text, "effect": c.effect}
+            for c in self.queue.changes(ticket.id) if c.state == "applied"
+        ]
+        return state
 
     def _start_generation(
         self, compiled: Any, claim: Claim, ws: Any, ticket: Any, generation: int,
@@ -591,14 +651,7 @@ class Worker:
             return
         config = thread_config(ticket.id, generation)
         self._active_config = config
-        state = initial_state(
-            ticket.id,
-            generation,
-            ticket.title,
-            ticket.details,
-            ticket.repo or "",
-            self.app.checks_for_ticket(ticket),
-        )
+        state = self._initial_state(ticket, generation)
         if self._run_graph(compiled, state, config, claim):
             return
         self._finish_from_snapshot(compiled, config, claim, ws)
@@ -662,14 +715,17 @@ class Worker:
         ticket = claim.ticket
         ws = self.app.prepare_workspace(ticket.id, ticket.title, ticket.repo)
         self._active_ws = ws
-        deps = self.app.graph_deps(ticket)
+        deps = self.app.graph_deps(ticket, approval_required=self.approval_required)
+        # A run nobody finished belongs to a worker that died.
+        self.app.recorder.interrupt_running(ticket.id)
         with self._checkpointer() as saver:
-            compiled = build_graph(deps, saver)
+            compiled = build_graph(deps, saver, self.pipeline)
             self._active_compiled = compiled
             config = thread_config(ticket.id, ticket.generation)
             self._active_config = config
             snapshot = compiled.get_state(config)
             values = snapshot.values if snapshot is not None else {}
+            self._sync_changes(ticket.id, values)
 
             if not values:
                 self._start_generation(
@@ -691,9 +747,10 @@ class Worker:
                     and answer.get("interrupt_id") == pending.get("interrupt_id")
                     and isinstance(answer.get("text"), str)
                 ):
-                    command = Command(
-                        resume={pending["interrupt_id"]: answer["text"]},
-                    )
+                    reply: Any = answer["text"]
+                    if answer.get("decision"):
+                        reply = {"decision": answer["decision"], "text": answer["text"]}
+                    command = Command(resume={pending["interrupt_id"]: reply})
                     if self._run_graph(compiled, command, config, claim):
                         return
                     self._finish_from_snapshot(compiled, config, claim, ws)
@@ -742,14 +799,19 @@ class Worker:
             self._finish_from_snapshot(compiled, config, claim, ws)
 
     def _run_one(self) -> bool:
-        self._active_ws = None
-        self._active_compiled = None
-        self._active_config = None
-        self._active_result_value = None
         self._secure_crashed()
         claim = self.queue.claim(stop_on_crash=True)
         if claim is None:
             return self._secure_crashed()
+        self.process(claim)
+        return True
+
+    def process(self, claim: Claim) -> None:
+        """Run a claimed ticket until it is done, needs the user, or this process has to stop."""
+        self._active_ws = None
+        self._active_compiled = None
+        self._active_config = None
+        self._active_result_value = None
         try:
             with claim:
                 try:
@@ -767,12 +829,13 @@ class Worker:
                 except BaseException:
                     self._secure_active(claim.ticket.id)
                     raise
+                finally:
+                    self.app.recorder.interrupt_running(claim.ticket.id)
         finally:
             self._active_ws = None
             self._active_compiled = None
             self._active_config = None
             self._active_result_value = None
-        return True
 
     def run(self, mode: str = "forever", poll_s: float | None = None) -> int:
         if mode not in ("once", "drain", "forever"):
@@ -803,6 +866,8 @@ class Worker:
                             time.sleep(delay)
             except (_Terminated, KeyboardInterrupt):
                 self._stop = True
+            finally:
+                self.app.close()
         return 1 if self._stop else 0
 
     def run_once(self) -> int:

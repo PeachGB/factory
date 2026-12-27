@@ -16,7 +16,10 @@ dependencies = [
 factory-graph = "factory_graph.cli:main"
 
 [dependency-groups]
-dev = ["pytest>=8"]
+dev = [
+    "pytest>=8",
+    "pytest-xdist>=3.9.0",
+]
 
 [build-system]
 requires = ["hatchling"]

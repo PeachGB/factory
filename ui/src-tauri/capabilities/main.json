@@ -1,0 +1,19 @@
+{
+  "$schema": "../gen/schemas/desktop-schema.json",
+  "identifier": "main",
+  "windows": ["main"],
+  "permissions": [
+    "core:event:allow-listen",
+    "core:event:allow-unlisten",
+    "allow-bridge-state",
+    "allow-rpc",
+    "allow-subscribe",
+    "allow-unsubscribe",
+    "allow-open-folder",
+    "allow-open-link",
+    "allow-pick-repo",
+    "allow-pick-import",
+    "allow-save-export",
+    "allow-start-service"
+  ]
+}

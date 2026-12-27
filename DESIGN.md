@@ -188,7 +188,9 @@ hostile.
   (Git LFS and similar), deciding with `git check-attr --source=<tree> --stdin -z filter` over the
   tree's paths (with `core.attributesFile` disabled, system attributes ignored and the check run
   against an empty private git dir sharing only the repository's objects, so `.git/info/attributes`
-  cannot block a ticket) and keeping the clear error message naming the attribute file.
+  cannot block a ticket) and keeping the clear error message naming the `.gitattributes` file that
+  holds the rule. Git children force `LC_ALL=C.UTF-8` so error classification does not depend on the
+  user's locale.
 - Every git child starts by exec with PDEATHSIG=KILL, so none outlives a killed worker. `prepare` removes
   a leftover `index.lock` in this ticket's own git dir (the caller holds the ticket lock).
 - Before any such call, `_assert_safe(ws)`: the worktree's root `.git` is a regular file with the exact
@@ -247,7 +249,9 @@ hostile.
   No pending merge but a snapshot other than HEAD means an interrupted merge (or hand edits): the snapshot is
   saved as a commit under `refs/factory-graph/discarded/`, then the worktree is reset to HEAD.
 - `abort_merge`: the worker calls it when a retry starts a new generation; it saves the state in the same
-  place first. HEAD keeps the reviewed commit.
+  place first. HEAD keeps the reviewed commit. Unreadable conflicted files get owner read access back so
+  their resolution can be saved; paths git still refuses are left in the worktree (no clean), returned to
+  the worker and recorded as an `abort_left_out` event.
 - `integrate`: requires a clean worktree and no pending merge. In this order: HEAD already in the
   integration branch (the user ran the command, or a crash hid our own update): `integrated`. The
   integration branch not an ancestor of HEAD: `moved`. Checked out in any worktree: `blocked` with the
@@ -355,10 +359,17 @@ The package never opens, copies, stores or forwards Claude credentials, and neve
   one connection at a time, bounds a line at 4 MiB (oversized or invalid JSON closes the connection),
   serialises calls with a lock, and ignores unknown MCP methods such as `server/discover` with `-32601`.
   Access is enforced by the same dispatcher as the native harness; finishing tools are not advertised
-  over MCP because Claude finishes with structured output. Tool results are capped at 30 000 characters.
+  over MCP because Claude finishes with structured output. Tool results are capped at 30 000 characters
+  and every answer is made UTF-8 safe; any exception per message becomes an error reply and never kills
+  the server. The listener closes as soon as it accepts one same-uid connection. Closing the server ends the
+  command that is running and waits for its call, so nothing changes the worktree after the role. Losing the
+  connection turns a good result into a failure when we ended it, or when claude did more than 5 s before the result.
 - **Ready gate.** `initialize` echoes a known protocol version or answers `2025-11-25`; `notifications`
   (no id) get nothing; `ping` returns `{}`; `tools/call` waits up to 10 s for `ready` (set only after a
-  valid `system/init`) before calling the ToolBox, so no tool can run before validation.
+  valid `system/init`) before calling the ToolBox, so no tool can run before validation. `close()` refuses
+  any call that has not yet started and joins a running call without a timeout before the ToolBox root
+  closes, the session is stored, and `run()` returns. A lost server thread or dropped connection before
+  `result` fails the run.
 - **Empty cwd.** The `claude` process runs in that empty directory, not the worktree, so repository
   `CLAUDE.md`, `.claude` settings and `.mcp.json` are never loaded. The temp dir and ToolBox root fd are
   closed on every path; `proc.run` kills the process group, so the relay and `claude` never outlive us.
@@ -373,12 +384,14 @@ The package never opens, copies, stores or forwards Claude credentials, and neve
 - **Stream validation.** stdout is newline-delimited JSON (`stream-json`). The first `system/init` event
   must list exactly `StructuredOutput` plus our `mcp__factory__*` names, exactly one `mcp_servers` entry
   `factory` with status `connected`, no `mcp_server_errors`, and `permissionMode == "dontAsk"`. It must
-  arrive before the first `assistant` event. Anything else, or a later `tool_use` with a name outside
-  that set, stops the run immediately through `proc.StopRun`: the process group is killed and the result
-  is FAILED. Memory keeps only init validation state, the last assistant text and the last `result`.
+  arrive before the first `assistant` event. Anything else, a stream line the parser cannot read, a line
+  over 10 MiB, any callback exception, or a later `*tool_use` block with a name outside that set stops
+  the run immediately through `proc.StopRun`: the process group is killed and the result is FAILED.
+  Memory keeps only init validation state, the last assistant text and the last `result`.
 - The prompt keeps the task and the changed-file list (the diff is a tool now, not pasted). For an
-  interrupted WRITE run the prompt carries the native handoff style: recorded work notes, an unfinished
-  `about to` marked `outcome unknown`, and "check git_diff first; do not redo finished work".
+  interrupted WRITE run the prompt carries the native handoff style: recorded work notes JSON-encoded
+  inside an `untrusted-notes-...` tag, an unfinished `about to` marked `outcome unknown`, and
+  "check git_diff first; do not redo finished work". Notes and excerpts are redacted before cutting.
 - Environment is an allowlist: HOME, filtered PATH (absolute non-empty entries only), LANG, LC_*, TERM,
   TMPDIR, USER, LOGNAME, SHELL, XDG_*, CLAUDE_CONFIG_DIR, proxy and CA variables. The binary is resolved
   once per run to an absolute path with `shutil.which` on that filtered PATH. We set
