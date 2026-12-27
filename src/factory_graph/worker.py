@@ -212,18 +212,38 @@ class Worker:
         self._record_secured(ticket_id, moved)
         return None
 
-    def _secure_crashed(self) -> None:
+    def _secure_crashed(self) -> bool:
         take = getattr(self.queue, "take_crashed", None)
-        if not callable(take):
-            return
+        clear = getattr(self.queue, "clear_crashed", None)
+        ticket_lock = getattr(self.queue, "ticket_lock", None)
+        if not callable(take) or not callable(clear):
+            return False
         try:
             crashed = list(take())
         except Exception:
-            return
+            return False
+        secured = False
         for ticket_id in crashed:
-            warning = self._secure_ticket(ticket_id)
-            if warning:
-                self._apply_warning(ticket_id, warning)
+            def secure_and_clear() -> None:
+                warning = self._secure_ticket(ticket_id)
+                if warning:
+                    self._apply_warning(ticket_id, warning)
+                try:
+                    clear(ticket_id)
+                except Exception:
+                    pass
+            try:
+                if callable(ticket_lock):
+                    with ticket_lock(ticket_id) as locked:
+                        if locked:
+                            secure_and_clear()
+                            secured = True
+                else:
+                    secure_and_clear()
+                    secured = True
+            except Exception:
+                continue
+        return secured
 
     def _cleanup_exports(self) -> None:
         cleanup = getattr(self.app.workspace, "cleanup_exports", None)
@@ -722,10 +742,10 @@ class Worker:
         self._active_compiled = None
         self._active_config = None
         self._active_result_value = None
-        claim = self.queue.claim()
         self._secure_crashed()
+        claim = self.queue.claim(stop_on_crash=True)
         if claim is None:
-            return False
+            return self._secure_crashed()
         try:
             with claim:
                 try:

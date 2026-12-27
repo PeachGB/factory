@@ -771,3 +771,25 @@ headers = { Authorization = "Bearer nested-secret-value" }
     assert provider["token"] == "[REDACTED]"
     assert provider["api_key"] == "[REDACTED]"
     assert provider["headers"]["Authorization"] == "[REDACTED]"
+
+
+def test_status_prints_question_context_warning_on_its_own_line(tmp_path: Path) -> None:
+    from factory_graph.queue import TicketQueue
+
+    env = _env(tmp_path)
+    state = tmp_path / "warning-state"
+    queue = TicketQueue(state)
+    warning = "The worktree may not be safe for git: boom. Do not run git there."
+    ticket = queue.add("warn me", repo=str(tmp_path / "repo"))
+    with queue.claim() as claim:
+        claim.needs_you({
+            "interrupt_id": None,
+            "kind": "question",
+            "question": "Continue?",
+            "context": {"warning": warning},
+        })
+    status = _run(["status", ticket.id, "--state-dir", str(state)], env)
+    assert status.returncode == 0, status.stderr
+    lines = status.stdout.splitlines()
+    assert "question: Continue?" in lines
+    assert f"warning: {warning}" in lines

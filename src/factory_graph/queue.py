@@ -6,7 +6,6 @@ import json
 import os
 import secrets
 import sqlite3
-import threading
 from collections.abc import Iterable, Sequence
 from contextlib import contextmanager
 from dataclasses import dataclass, field
@@ -184,8 +183,6 @@ class TicketQueue:
         self.followups_per_ticket = followups_per_ticket
         self.followup_depth = followup_depth
         self.crash_claims = crash_claims
-        self._crashed: list[str] = []
-        self._crashed_lock = threading.Lock()
         self._init_db()
 
     def _init_db(self) -> None:
@@ -380,6 +377,16 @@ class TicketQueue:
         return fd
 
     @contextmanager
+    def ticket_lock(self, ticket_id: str | Ticket) -> Iterator[bool]:
+        """Hold the ticket lock if it is free; yields False when another worker holds it."""
+        fd = self._try_lock(_ticket_id(ticket_id))
+        try:
+            yield fd is not None
+        finally:
+            if fd is not None:
+                os.close(fd)
+
+    @contextmanager
     def project_lock(self, project_id: str) -> Iterator[None]:
         """Non-blocking per-project worker lock; raises BlockingIOError when busy."""
         lock_path = self.locks_dir / f"project-{project_id}.lock"
@@ -402,8 +409,14 @@ class TicketQueue:
         finally:
             os.close(fd)
 
-    def claim(self, ticket_id: str | None = None) -> Claim | None:
-        """Return a Claim for the first claimable ticket (or that id), or None."""
+    def claim(
+        self, ticket_id: str | None = None, *, stop_on_crash: bool = False,
+    ) -> Claim | None:
+        """Return a Claim for the first claimable ticket (or that id), or None.
+
+        With stop_on_crash, a ticket that just hit the crash limit ends the scan so the
+        caller can secure its worktree before any other ticket is claimed.
+        """
         lock_fd: int | None = None
         try:
             with self._connect(immediate=True) as conn:
@@ -454,14 +467,18 @@ class TicketQueue:
                                     conn, row["id"], "failed",
                                     {"error": "worker crash limit exceeded", "crashes": crashes},
                                 )
-                                with self._crashed_lock:
-                                    self._crashed.append(row["id"])
+                                self._append_event(
+                                    conn, row["id"], "needs_secure",
+                                    {"error": "worker crash limit exceeded"},
+                                )
                             except BaseException:
                                 os.close(lock_fd)
                                 lock_fd = None
                                 raise
                             os.close(lock_fd)
                             lock_fd = None
+                            if stop_on_crash:
+                                break
                             continue
                     attempts = row["attempts"] + 1
                     try:
@@ -816,11 +833,30 @@ class TicketQueue:
         )
 
     def take_crashed(self) -> list[str]:
-        """Ticket ids that claim() just failed because the worker crash limit was reached."""
-        with self._crashed_lock:
-            items = list(self._crashed)
-            self._crashed.clear()
-            return items
+        """Ticket ids failed by the crash limit whose worktree still needs securing."""
+        with self._connect() as conn:
+            rows = conn.execute(
+                "SELECT ticket_id, kind FROM events "
+                "WHERE kind IN ('needs_secure', 'crash_secured') ORDER BY seq ASC",
+            ).fetchall()
+        pending: dict[str, bool] = {}
+        order: list[str] = []
+        for row in rows:
+            ticket_id = row["ticket_id"]
+            if ticket_id is None:
+                continue
+            if row["kind"] == "needs_secure":
+                if ticket_id not in pending:
+                    order.append(ticket_id)
+                pending[ticket_id] = True
+            else:
+                pending[ticket_id] = False
+        return [ticket_id for ticket_id in order if pending[ticket_id]]
+
+    def clear_crashed(self, ticket_id: str | Ticket) -> None:
+        ticket_id = _ticket_id(ticket_id)
+        with self._connect(immediate=True) as conn:
+            self._append_event(conn, ticket_id, "crash_secured")
 
     def add_warning(self, ticket_id: str | Ticket, warning: str) -> Ticket | None:
         """Add a warning to the ticket without changing its state: question context or error."""

@@ -627,7 +627,10 @@ def test_crash_limit_reports_crashed_ticket_for_worker_securing(tmp_path: Path) 
     assert failed is not None and failed.state == "failed"
     assert "crash limit" in (failed.error or "")
     assert again.take_crashed() == [ticket.id]
+    assert again.take_crashed() == [ticket.id]
+    again.clear_crashed(ticket.id)
     assert again.take_crashed() == []
+    assert TicketQueue(state, crash_claims=1).take_crashed() == []
 
 
 def test_add_warning_updates_error_or_question_without_changing_state(

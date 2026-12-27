@@ -186,7 +186,9 @@ hostile.
   merge driver (`merge.X.driver=false`), and each configured hook by its own name
   (`hook.<name>.enabled=false`). `prepare` refuses a repo whose tracked attributes use a `filter`
   (Git LFS and similar), deciding with `git check-attr --source=<tree> --stdin -z filter` over the
-  tree's paths (with global `core.attributesFile` disabled) and keeping the clear error message.
+  tree's paths (with `core.attributesFile` disabled, system attributes ignored and the check run
+  against an empty private git dir sharing only the repository's objects, so `.git/info/attributes`
+  cannot block a ticket) and keeping the clear error message naming the attribute file.
 - Every git child starts by exec with PDEATHSIG=KILL, so none outlives a killed worker. `prepare` removes
   a leftover `index.lock` in this ticket's own git dir (the caller holds the ticket lock).
 - Before any such call, `_assert_safe(ws)`: the worktree's root `.git` is a regular file with the exact
@@ -195,20 +197,24 @@ hostile.
   plant a nested repository whose config runs a program. A changed root `.git` raises `WorkspaceError`.
   The walk uses directory descriptors (`openat` with `O_NOFOLLOW | O_DIRECTORY`, `scandir(fd)`,
   `fchmod(fd)`, `renameat` with dir fds), so a swapped symlink is never followed and paths longer than
-  PATH_MAX work. Depth beyond 1000 directories moves that whole subtree to quarantine as one entry and
-  reports `WorktreeRepairable`, never leaving it unscanned. A nested `.git` is moved to
+  PATH_MAX work. Depth beyond `min(1000, soft_nofile_limit // 2)` directories moves that whole
+  subtree to quarantine as one entry and reports `WorktreeRepairable`, never leaving it unscanned.
+  A nested `.git` is moved to
   `<state>/quarantine/<ticket>/<call>/<entry>/entry` (`secure`; one numbered call folder per call,
   numbered entry folders inside, mode 000 on each entry folder, and `log` next to `entry`). The log line
   is written before the move; a missing log is a reported event, never a rollback. If quarantine or the
   move cannot be created, the `.git` entry is renamed in place to a neutral
-  `quarantined-entry-*` name (not `.git`), and the failure is visible. At most 2000 nested `.git` entries
-  are moved individually per call; past that containing folders are moved whole, keeping the walk
-  linear. Work continues: moved files then count as ordinary files and show in the diff.
+  `quarantined-entry-*` name (not `.git`), and the failure is visible. Every nested `.git` entry is
+  moved individually; a containing folder is never quarantined whole for that reason. Work continues:
+  moved files then count as ordinary files and show in the diff.
 - The worker calls `secure` whenever it stops working on a ticket, because the user may run git there.
   It also calls `Workspace.secure_ticket(ticket_id)` from the stored record (without `prepare`) when
-  `prepare` fails and for tickets whose crash limit `TicketQueue.claim()` just reached; good tickets are
-  reported by `TicketQueue.take_crashed()`. If securing fails, the ticket keeps its state but its error
-  (or its `question.context["warning"]`) gets the sentence
+  `prepare` fails and for tickets whose crash limit `TicketQueue.claim()` reached. A crash-limit
+  failure records a `needs_secure` event in the same transaction as `failed`; the worker secures those
+  tickets under their ticket lock before claiming another one and clears the marker with
+  `clear_crashed()` after securing, so the work survives a killed worker. `secure_ticket` validates the
+  root `.git` like `secure`, after moving nested entries. If securing fails, the ticket keeps its state
+  but its error (or its `question.context["warning"]`) gets the sentence
   `The worktree may not be safe for git: <reason>. Do not run git there.`
 - `diff`: merge-base(HEAD, integration tip) -> *snapshot tree*, so untracked files are included, with
   `--text --no-ext-diff --no-textconv --ignore-submodules=none --no-renames` (`-diff` attributes would
@@ -217,8 +223,10 @@ hostile.
 - `export`: temporary index + `--attr-source=<tree> checkout-index` into
   `<state>/exports/export-<id>` (with a sibling lock file held for the export's lifetime). Attributes
   come from the tree, never from (possibly ignored) files in the worktree. On exit owner access is
-  restored before deleting, and a deletion failure is reported. At worker start leftover export folders
-  are removed only when their lock can be acquired, so a live export is left alone.
+  restored before deleting; a deletion failure is logged and never replaces the check result or an
+  exception, and deep trees are removed without holding a descriptor per level. Locks are revalidated
+  against their path after `flock`, so cleanup cannot delete a live export. At worker start leftover
+  export folders are removed only when their lock can be acquired, so a live export is left alone.
 - `prepare`: branch `factory/<ticket_id>` and worktree `<state>/worktrees/<ticket_id>`, from the
   integration branch if it exists, else from the repo's default branch (origin/HEAD's local or remote
   branch, main, master, trunk, current HEAD). Existing and registered: return it unchanged. Half

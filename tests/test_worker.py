@@ -7,6 +7,7 @@ import os
 import signal
 import sqlite3
 import stat
+import subprocess
 import sys
 import time
 import types
@@ -34,6 +35,7 @@ from factory_graph.contracts import (
     WorkspaceError,
 )
 from factory_graph.fake_workspace import FakeWorkspace
+from factory_graph.gitflow import GitWorkspace
 from factory_graph.graph import initial_state, thread_config
 from factory_graph.harness.fake import FakeHarness
 from factory_graph.harness.fallback import FallbackHarness
@@ -1863,3 +1865,118 @@ def test_worker_cleans_export_leftovers_at_start(
     captured = capsys.readouterr().out
     assert "leftover export cleanup failed" in captured
     assert "stale export could not be removed" in captured
+
+
+def _make_git_repo(path: Path) -> Path:
+    path.mkdir(parents=True, exist_ok=True)
+    env = {
+        **os.environ,
+        "GIT_CONFIG_NOSYSTEM": "1",
+        "GIT_CONFIG_GLOBAL": "/dev/null",
+        "GIT_AUTHOR_NAME": "Test",
+        "GIT_AUTHOR_EMAIL": "test@example.test",
+        "GIT_COMMITTER_NAME": "Test",
+        "GIT_COMMITTER_EMAIL": "test@example.test",
+    }
+
+    def git(*args: str) -> None:
+        subprocess.run(["git", *args], cwd=path, env=env, check=True, capture_output=True)
+
+    git("init", "-q", "-b", "main")
+    (path / "a.txt").write_text("base\n")
+    git("add", "-A")
+    git("commit", "-qm", "init")
+    git("branch", "dev")
+    return path
+
+
+def _signal_in_secure_crashed_target(config_path: str, state_dir: str, sig: int) -> None:
+    real = GitWorkspace.secure_ticket
+
+    def secure(self, ticket_id: str) -> tuple[str, ...]:
+        os.kill(os.getpid(), sig)
+        return real(self, ticket_id)
+
+    GitWorkspace.secure_ticket = secure
+    config = load(config_path, os.environ)
+    Worker(
+        config, Path(state_dir), harness=FakeHarness(script={}),
+        workspace=GitWorkspace(state_dir, "dev"),
+    ).run("once")
+
+
+@pytest.mark.parametrize("sig", [signal.SIGTERM, signal.SIGKILL])
+def test_crashed_ticket_securing_survives_worker_stop(
+    tmp_path: Path, sig: int,
+) -> None:
+    config_path = tmp_path / "config.toml"
+    config_path.write_text(
+        '[sandbox]\nmode = "off"\n\n[limits]\ncrash_claims = 1\n',
+        encoding="utf-8",
+    )
+    config = load(config_path, _env(tmp_path))
+    state = tmp_path / "state"
+    repo = _make_git_repo(tmp_path / "repo")
+    queue = _queue(config, state)
+    crashed = queue.add("crashed", repo=str(repo))
+    innocent = queue.add("innocent", repo=str(repo))
+    gw = GitWorkspace(state, "dev")
+    info = gw.prepare(crashed.id, "x", repo)
+    nested = info.path / "s" / ".git"
+    nested.mkdir(parents=True)
+    _mark_ticket_running(state, crashed.id)
+    ctx = mp.get_context("spawn")
+    process = ctx.Process(
+        target=_signal_in_secure_crashed_target,
+        args=(str(config_path), str(state), sig),
+    )
+    process.start()
+    process.join(30)
+    if process.is_alive():
+        process.kill()
+        process.join(5)
+    assert process.exitcode is not None
+    after_stop = queue.get(innocent.id)
+    assert after_stop is not None
+    assert after_stop.state == "queued"
+    assert after_stop.crashes == 0
+
+    for _ in range(2):
+        worker = Worker(
+            config, state, harness=FakeHarness(script={}),
+            workspace=GitWorkspace(state, "dev"), queue=queue,
+        )
+        worker.run("once")
+    failed = queue.get(crashed.id)
+    assert failed is not None and failed.state == "failed"
+    assert "secured" in [event.kind for event in queue.events(crashed.id)]
+    assert not nested.exists()
+    other = queue.get(innocent.id)
+    assert other is not None
+    assert "worker crash limit exceeded" not in (other.error or "")
+
+
+def test_worker_warns_when_root_git_is_not_a_regular_file(tmp_path: Path) -> None:
+    config = _config(tmp_path)
+    state = tmp_path / "state"
+    repo = _make_git_repo(tmp_path / "repo")
+    queue = _queue(config, state)
+    ticket = queue.add("root git", repo=str(repo))
+    gw = GitWorkspace(state, "dev")
+    info = gw.prepare(ticket.id, "x", repo)
+    nested = info.path / "s" / ".git"
+    nested.mkdir(parents=True)
+    (info.path / ".git").unlink()
+    (info.path / ".git").mkdir()
+    worker = Worker(
+        config, state, harness=FakeHarness(script={}),
+        workspace=GitWorkspace(state, "dev"), queue=queue,
+    )
+    assert worker.run("once") == 0
+    failed = queue.get(ticket.id)
+    assert failed is not None and failed.state == "failed"
+    assert failed.error is not None
+    assert "not a regular file" in failed.error
+    assert "The worktree may not be safe for git:" in failed.error
+    assert "Do not run git there." in failed.error
+    assert not nested.exists()
