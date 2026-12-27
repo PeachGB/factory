@@ -7,6 +7,7 @@ import { Figure } from "../crew/Figure";
 import { CAPTAIN } from "../crew/look";
 import { PRIORITY, TEMPLATE, backendText, visible } from "../text/es";
 import { Icon } from "../ui/Icon";
+import { mergeChatMessages, rememberMessages } from "./chatHistory";
 import { Button, Tag, TextField } from "../ui/kit";
 import { ErrorNote, Loaded, Skeleton } from "../ui/kit-extra";
 import { ModelText } from "../ui/ModelText";
@@ -60,6 +61,7 @@ function Thread({ project, thread, text, setText, submit, sendBusy, sent }: {
   const query = useQuery("chat.messages", thread ? { thread_id: thread, limit: 100 } : null, (e) => (e.kind === "chat" && e.data.thread_id === thread) || e.kind === "job");
   const { reload } = query;
   const [older, setOlder] = useState<ChatMessage[]>([]);
+  const [seen, setSeen] = useState<ReadonlyMap<number, ChatMessage>>(() => new Map());
   const [noMore, setNoMore] = useState(false);
   const [loadingOlder, setLoadingOlder] = useState(false);
   const [olderError, setOlderError] = useState<ApiError | null>(null);
@@ -70,13 +72,12 @@ function Thread({ project, thread, text, setText, submit, sendBusy, sent }: {
   const alive = useRef(true);
   useEffect(() => { alive.current = true; return () => { alive.current = false; }; }, []);
   useEffect(() => { if (sent > 0 && thread) reload(); }, [sent, thread, reload]);
-  const page = query.data?.messages ?? [];
-  const messages = useMemo(() => {
-    const all = new Map<number, ChatMessage>();
-    for (const m of older) all.set(m.id, m);
-    for (const m of page) all.set(m.id, m);
-    return [...all.values()].sort((a, b) => a.id - b.id);
-  }, [older, page]);
+  const page = useMemo(() => query.data?.messages ?? [], [query.data]);
+  useEffect(() => {
+    if (!query.data) return;
+    setSeen((old) => rememberMessages(old, page));
+  }, [query.data, page]);
+  const messages = useMemo(() => mergeChatMessages([...seen.values()], older, page), [seen, older, page]);
   const job = query.data?.pending_job;
   const thinking = job?.state === "queued" || job?.state === "running";
   const lastUser = [...messages].reverse().find((m) => m.author === "user");

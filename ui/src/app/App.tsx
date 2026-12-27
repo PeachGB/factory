@@ -17,7 +17,7 @@ import { ErrorNote, Skeleton } from "../ui/kit-extra";
 import { Figure } from "../crew/Figure";
 import { CAPTAIN } from "../crew/look";
 import { Toasts, type Toast } from "./crew";
-import { format, go, useRoute, type Route } from "./route";
+import { format, go, recoverToStart, useRoute, type Route } from "./route";
 import { toggleTheme } from "./theme";
 
 export function App() {
@@ -49,7 +49,7 @@ class ErrorBoundary extends Component<{ children: ReactNode }, { failed: boolean
     if (!this.state.failed) return this.props.children;
     return (
       <main className="gate" role="alert">
-        <Empty title="Algo falló al mostrar esta pantalla" action={<Button kind="primary" onClick={() => location.reload()}>Recargar la ventana</Button>}>
+        <Empty title="Algo falló al mostrar esta pantalla" action={<Button kind="primary" onClick={() => recoverToStart(() => location.reload())}>Recargar la ventana</Button>}>
           <p>Podés recargar la ventana. Tus proyectos y tickets no se tocan.</p>
         </Empty>
       </main>

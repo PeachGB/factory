@@ -535,6 +535,28 @@ def test_config_path_must_be_a_regular_file_in_a_usable_directory(tmp_path: Path
             load(config, env)
     finally:
         shared.chmod(0o700)
+    sticky = tmp_path / "sticky"
+    sticky.mkdir()
+    sticky_config = sticky / "config.toml"
+    sticky_config.write_text("[limits]\nbuild_rounds = 2\n", encoding="utf-8")
+    sticky.chmod(0o1777)
+    try:
+        with pytest.raises(ConfigError, match="shared"):
+            load(sticky_config, env)
+    finally:
+        sticky.chmod(0o700)
+
+
+def test_owned_group_writable_config_dir_works_and_is_tightened(tmp_path: Path) -> None:
+    env = _env(tmp_path)
+    config_dir = tmp_path / "group-config"
+    config_dir.mkdir()
+    config = config_dir / "config.toml"
+    config.write_text("[limits]\nbuild_rounds = 4\n", encoding="utf-8")
+    config_dir.chmod(0o775)
+    loaded = load(config, env)
+    assert loaded.limits.build_rounds == 4
+    assert stat.S_IMODE(config_dir.stat().st_mode) == 0o700
 
 
 def test_missing_explicit_config_and_bad_toml_raise(tmp_path: Path) -> None:

@@ -59,7 +59,6 @@ function Edit({ id }: { id: string }) {
     if (!list.data) return;
     if (!ids) { setCrew({}); setFailed(null); return; }
     let live = true;
-    setCrew(null);
     setFailed(null);
     void Promise.all(ids.split(" ").map((a) => call("agent.get", { id: a }))).then(
       (all) => { if (live) setCrew(Object.fromEntries(all.map((a) => [a.doc.id, a.doc]))); },

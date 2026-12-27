@@ -80,7 +80,7 @@ function Live({ project, ticket, runs, cursor, reload }: { project: Project; tic
       {tab === "activity" && <Activity node={node} slot={slot} runs={current} ticket={ticket} cursor={cursor} />}
       {tab === "diff" && <DiffView ticket={ticket} />}
       {tab === "request" && <Request ticket={ticket} runs={current} />}
-      {tab === "usage" && <UsageView runs={current} name={(id) => slots.find((s) => s.id === id)?.label ?? PIECE[id] ?? id} />}
+      {tab === "usage" && <UsageView runs={runs} name={(id) => slots.find((s) => s.id === id)?.label ?? PIECE[id] ?? id} />}
       {changing && <ChangeDialog ticket={ticket} onClose={() => setChanging(false)} />}
     </>
   );
