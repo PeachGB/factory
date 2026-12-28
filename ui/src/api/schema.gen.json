@@ -2515,6 +2515,254 @@
       "title": "ExportGetResult",
       "type": "object"
     },
+    "ExternalChangeParams": {
+      "additionalProperties": false,
+      "properties": {
+        "id": {
+          "pattern": "^[a-z][a-z0-9-]{0,31}$",
+          "title": "Id",
+          "type": "string"
+        },
+        "text": {
+          "title": "Text",
+          "type": "string"
+        }
+      },
+      "required": [
+        "id",
+        "text"
+      ],
+      "title": "ExternalChangeParams",
+      "type": "object"
+    },
+    "ExternalCreateParams": {
+      "additionalProperties": false,
+      "properties": {
+        "fields": {
+          "additionalProperties": true,
+          "title": "Fields",
+          "type": "object"
+        },
+        "project_id": {
+          "pattern": "^[a-z][a-z0-9-]{0,31}$",
+          "title": "Project Id",
+          "type": "string"
+        },
+        "template": {
+          "enum": [
+            "feature",
+            "bug",
+            "refactor",
+            "research"
+          ],
+          "title": "Template",
+          "type": "string"
+        },
+        "title": {
+          "title": "Title",
+          "type": "string"
+        }
+      },
+      "required": [
+        "project_id",
+        "template",
+        "title",
+        "fields"
+      ],
+      "title": "ExternalCreateParams",
+      "type": "object"
+    },
+    "ExternalProject": {
+      "additionalProperties": false,
+      "properties": {
+        "id": {
+          "pattern": "^[a-z][a-z0-9-]{0,31}$",
+          "title": "Id",
+          "type": "string"
+        },
+        "name": {
+          "title": "Name",
+          "type": "string"
+        }
+      },
+      "required": [
+        "id",
+        "name"
+      ],
+      "title": "ExternalProject",
+      "type": "object"
+    },
+    "ExternalProjectsParams": {
+      "additionalProperties": false,
+      "properties": {},
+      "title": "ExternalProjectsParams",
+      "type": "object"
+    },
+    "ExternalProjectsResult": {
+      "additionalProperties": false,
+      "properties": {
+        "projects": {
+          "items": {
+            "$ref": "#/$defs/ExternalProject"
+          },
+          "title": "Projects",
+          "type": "array"
+        }
+      },
+      "required": [
+        "projects"
+      ],
+      "title": "ExternalProjectsResult",
+      "type": "object"
+    },
+    "ExternalStatus": {
+      "additionalProperties": false,
+      "properties": {
+        "kind": {
+          "anyOf": [
+            {
+              "enum": [
+                "ticket",
+                "change"
+              ],
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Kind"
+        },
+        "new_ticket_id": {
+          "anyOf": [
+            {
+              "pattern": "^[a-z][a-z0-9-]{0,31}$",
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "New Ticket Id"
+        },
+        "project_id": {
+          "pattern": "^[a-z][a-z0-9-]{0,31}$",
+          "title": "Project Id",
+          "type": "string"
+        },
+        "repeated": {
+          "title": "Repeated",
+          "type": "boolean"
+        },
+        "request_id": {
+          "anyOf": [
+            {
+              "pattern": "^[a-z][a-z0-9-]{0,31}$",
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Request Id"
+        },
+        "request_state": {
+          "anyOf": [
+            {
+              "enum": [
+                "pending",
+                "confirmed",
+                "discarded"
+              ],
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Request State"
+        },
+        "ticket_id": {
+          "anyOf": [
+            {
+              "pattern": "^[a-z][a-z0-9-]{0,31}$",
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Ticket Id"
+        },
+        "ticket_state": {
+          "anyOf": [
+            {
+              "enum": [
+                "queued",
+                "running",
+                "needs_you",
+                "failed",
+                "done",
+                "cancelled"
+              ],
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Ticket State"
+        },
+        "title": {
+          "title": "Title",
+          "type": "string"
+        },
+        "waiting_for": {
+          "anyOf": [
+            {
+              "enum": [
+                "approval",
+                "answer"
+              ],
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Waiting For"
+        }
+      },
+      "required": [
+        "project_id",
+        "title",
+        "repeated"
+      ],
+      "title": "ExternalStatus",
+      "type": "object"
+    },
+    "ExternalStatusParams": {
+      "additionalProperties": false,
+      "properties": {
+        "id": {
+          "pattern": "^[a-z][a-z0-9-]{0,31}$",
+          "title": "Id",
+          "type": "string"
+        }
+      },
+      "required": [
+        "id"
+      ],
+      "title": "ExternalStatusParams",
+      "type": "object"
+    },
     "GroupNode": {
       "additionalProperties": false,
       "properties": {
@@ -5348,6 +5596,10 @@
           "title": "Queued",
           "type": "integer"
         },
+        "requests": {
+          "title": "Requests",
+          "type": "integer"
+        },
         "running": {
           "title": "Running",
           "type": "integer"
@@ -5357,7 +5609,8 @@
         "queued",
         "running",
         "needs_you",
-        "failed"
+        "failed",
+        "requests"
       ],
       "title": "ProjectCounts",
       "type": "object"
@@ -6528,6 +6781,246 @@
       "title": "ReportNode",
       "type": "object"
     },
+    "Request": {
+      "additionalProperties": false,
+      "properties": {
+        "client": {
+          "title": "Client",
+          "type": "string"
+        },
+        "created_at": {
+          "pattern": "^\\d{4}-\\d{2}-\\d{2}T\\d{2}:\\d{2}:\\d{2}(?:\\.\\d{6})?(?:\\+00:00|Z)$",
+          "title": "Created At",
+          "type": "string"
+        },
+        "decided_at": {
+          "anyOf": [
+            {
+              "pattern": "^\\d{4}-\\d{2}-\\d{2}T\\d{2}:\\d{2}:\\d{2}(?:\\.\\d{6})?(?:\\+00:00|Z)$",
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Decided At"
+        },
+        "id": {
+          "pattern": "^[a-z][a-z0-9-]{0,31}$",
+          "title": "Id",
+          "type": "string"
+        },
+        "kind": {
+          "enum": [
+            "ticket",
+            "change"
+          ],
+          "title": "Kind",
+          "type": "string"
+        },
+        "outcome": {
+          "anyOf": [
+            {
+              "enum": [
+                "applied",
+                "on_retry",
+                "after_answer",
+                "after_approval",
+                "new_ticket",
+                "cancelled"
+              ],
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Outcome"
+        },
+        "project_id": {
+          "pattern": "^[a-z][a-z0-9-]{0,31}$",
+          "title": "Project Id",
+          "type": "string"
+        },
+        "state": {
+          "enum": [
+            "pending",
+            "confirmed",
+            "discarded"
+          ],
+          "title": "State",
+          "type": "string"
+        },
+        "template": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Template"
+        },
+        "text": {
+          "title": "Text",
+          "type": "string"
+        },
+        "ticket_id": {
+          "anyOf": [
+            {
+              "pattern": "^[a-z][a-z0-9-]{0,31}$",
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Ticket Id"
+        },
+        "title": {
+          "title": "Title",
+          "type": "string"
+        }
+      },
+      "required": [
+        "id",
+        "kind",
+        "state",
+        "project_id",
+        "title",
+        "text",
+        "client",
+        "created_at"
+      ],
+      "title": "Request",
+      "type": "object"
+    },
+    "RequestConfirmParams": {
+      "additionalProperties": false,
+      "properties": {
+        "id": {
+          "pattern": "^[a-z][a-z0-9-]{0,31}$",
+          "title": "Id",
+          "type": "string"
+        },
+        "start": {
+          "title": "Start",
+          "type": "boolean"
+        }
+      },
+      "required": [
+        "id",
+        "start"
+      ],
+      "title": "RequestConfirmParams",
+      "type": "object"
+    },
+    "RequestConfirmResult": {
+      "additionalProperties": false,
+      "properties": {
+        "ticket_id": {
+          "pattern": "^[a-z][a-z0-9-]{0,31}$",
+          "title": "Ticket Id",
+          "type": "string"
+        }
+      },
+      "required": [
+        "ticket_id"
+      ],
+      "title": "RequestConfirmResult",
+      "type": "object"
+    },
+    "RequestDiscardParams": {
+      "additionalProperties": false,
+      "properties": {
+        "id": {
+          "pattern": "^[a-z][a-z0-9-]{0,31}$",
+          "title": "Id",
+          "type": "string"
+        }
+      },
+      "required": [
+        "id"
+      ],
+      "title": "RequestDiscardParams",
+      "type": "object"
+    },
+    "RequestDiscardResult": {
+      "additionalProperties": false,
+      "properties": {},
+      "title": "RequestDiscardResult",
+      "type": "object"
+    },
+    "RequestListParams": {
+      "additionalProperties": false,
+      "properties": {
+        "project_id": {
+          "pattern": "^[a-z][a-z0-9-]{0,31}$",
+          "title": "Project Id",
+          "type": "string"
+        },
+        "states": {
+          "anyOf": [
+            {
+              "items": {
+                "enum": [
+                  "pending",
+                  "confirmed",
+                  "discarded"
+                ],
+                "type": "string"
+              },
+              "type": "array"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "States"
+        },
+        "ticket_id": {
+          "anyOf": [
+            {
+              "pattern": "^[a-z][a-z0-9-]{0,31}$",
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Ticket Id"
+        }
+      },
+      "required": [
+        "project_id"
+      ],
+      "title": "RequestListParams",
+      "type": "object"
+    },
+    "RequestListResult": {
+      "additionalProperties": false,
+      "properties": {
+        "requests": {
+          "items": {
+            "$ref": "#/$defs/Request"
+          },
+          "title": "Requests",
+          "type": "array"
+        }
+      },
+      "required": [
+        "requests"
+      ],
+      "title": "RequestListResult",
+      "type": "object"
+    },
     "Run": {
       "additionalProperties": false,
       "properties": {
@@ -7287,6 +7780,19 @@
         "client": {
           "title": "Client",
           "type": "string"
+        },
+        "external": {
+          "anyOf": [
+            {
+              "maxLength": 200,
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "External"
         },
         "notify": {
           "title": "Notify",
@@ -11086,6 +11592,57 @@
         "$ref": "#/$defs/ExportGetResult"
       }
     },
+    "external.change": {
+      "errors": [
+        "INVALID_PARAMS",
+        "NOT_FOUND",
+        "BAD_STATE",
+        "LIMIT"
+      ],
+      "mutates": true,
+      "params": {
+        "$ref": "#/$defs/ExternalChangeParams"
+      },
+      "result": {
+        "$ref": "#/$defs/ExternalStatus"
+      }
+    },
+    "external.create": {
+      "errors": [
+        "INVALID_PARAMS",
+        "NOT_FOUND",
+        "LIMIT"
+      ],
+      "mutates": true,
+      "params": {
+        "$ref": "#/$defs/ExternalCreateParams"
+      },
+      "result": {
+        "$ref": "#/$defs/ExternalStatus"
+      }
+    },
+    "external.projects": {
+      "errors": [],
+      "mutates": false,
+      "params": {
+        "$ref": "#/$defs/ExternalProjectsParams"
+      },
+      "result": {
+        "$ref": "#/$defs/ExternalProjectsResult"
+      }
+    },
+    "external.status": {
+      "errors": [
+        "NOT_FOUND"
+      ],
+      "mutates": false,
+      "params": {
+        "$ref": "#/$defs/ExternalStatusParams"
+      },
+      "result": {
+        "$ref": "#/$defs/ExternalStatus"
+      }
+    },
     "import.apply": {
       "errors": [
         "CONFLICT"
@@ -11421,6 +11978,45 @@
       },
       "result": {
         "$ref": "#/$defs/ProviderSaveResult"
+      }
+    },
+    "request.confirm": {
+      "errors": [
+        "NOT_FOUND",
+        "BAD_STATE",
+        "INVALID_PARAMS"
+      ],
+      "mutates": true,
+      "params": {
+        "$ref": "#/$defs/RequestConfirmParams"
+      },
+      "result": {
+        "$ref": "#/$defs/RequestConfirmResult"
+      }
+    },
+    "request.discard": {
+      "errors": [
+        "NOT_FOUND",
+        "BAD_STATE"
+      ],
+      "mutates": true,
+      "params": {
+        "$ref": "#/$defs/RequestDiscardParams"
+      },
+      "result": {
+        "$ref": "#/$defs/RequestDiscardResult"
+      }
+    },
+    "request.list": {
+      "errors": [
+        "NOT_FOUND"
+      ],
+      "mutates": false,
+      "params": {
+        "$ref": "#/$defs/RequestListParams"
+      },
+      "result": {
+        "$ref": "#/$defs/RequestListResult"
       }
     },
     "run.get": {

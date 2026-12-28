@@ -20,6 +20,7 @@ Every part below ended with an independent ACCEPT. Most were rejected at least o
 | Import preview | `sec-prerelease.md` | 1,600 random files: no change of route went unreported |
 | Arch package and service start | `rev-arch.md` | Clean `makepkg`; run at its real `/usr` paths in a sandbox |
 | Merge the user's own local branches, and the new merge step of every ticket | `merge-branches/sec-3.md`, `merge-branches/rev-3.md`, both round 7 | General and security reviews with reproductions; thousands of random merges compared with plain git; QA in Chromium with the demo harness |
+| MCP server for chats outside the app: requests that the user confirms | `mcp/sec-1.md`, `mcp/rev-1.md` | General and security reviews; QA with an installed copy, real Claude Code and Codex clients with throwaway configurations |
 
 QA clicked these for real in the native window: add project, "Probar", merge apply, import apply, save an agent, and more than 20
 desktop notifications (dunst). Its report is `~/.cache/factory-graph-qa/report.md`. Screens changed after c21b9ec (chat proposals,
@@ -40,6 +41,7 @@ OpenCode Go. Claude Code as builder was one single role call, not a ticket.
 - How a provider words a reached usage limit.
 - Heavy load, a dependency audit, git versions other than 2.56.1, and other file systems.
 - A branch merge with real models, or in the native window: only the demo harness and Chromium.
+- The MCP server with a real model that calls its tools, with OpenCode as the client, and its cards in the native window.
 
 ## Known limits, deferred on purpose
 
@@ -82,6 +84,16 @@ Merges, and merging the user's own branches. Nothing here loses work without not
 - A user's ref called exactly `refs/factory-graph`, `refs/factory-graph/pins` or `refs/factory-graph/merge` breaks creation or the result.
 - The user's own `merge.*` settings and merge drivers do not count.
 - Large merges are slower than before: 20,000 files took 2.5 s, against 0.9 s.
+
+Requests from outside chats (MCP). None of these starts anything without the user's confirm:
+- After a project is removed and added again, the same request within 24 hours is answered as discarded by the user, who never decided it.
+- A request filed at the moment its project is removed can stay pending for a later project with the same id.
+- The card of a change shows the title of its ticket, not its id: two tickets with one title look the same.
+- A field with only Unicode spaces passes and does not count for the 20,000 characters; the socket's 1 MiB line is the cap.
+- Text with Windows line endings shows `\u000d` at the end of each line in the card.
+- `claude mcp list` checks the server only in a folder that Claude Code trusts.
+- No test fails if one of these guards is removed: `now=False` when a change is confirmed, the card text made by `templates.render`,
+  a target cancelled before the confirm, `notify` forced to false, the owner check of the socket path. All five are in the code.
 
 App and service:
 - From `docs/UX.md`: Ctrl+Tab between projects, right-click menu on tickets, a warning about a similar ticket, and "Tenés cambios

@@ -11,6 +11,7 @@ import { Button, Dialog, Empty, Segments, Tag, TextArea } from "../ui/kit";
 import { Confirm, ErrorNote, Loaded, useNow } from "../ui/kit-extra";
 import { ModelText } from "../ui/ModelText";
 import { BranchMergeCard } from "./BranchMerge";
+import { TicketRequests } from "./Requests";
 import { DiffView } from "./ticket/Diff";
 import { NeedsYou } from "./ticket/NeedsYou";
 import { RunView } from "./ticket/RunView";
@@ -76,6 +77,7 @@ function Live({ project, ticket, runs, cursor, reload }: { project: Project; tic
       {ticket.state === "queued" && ticket.not_before && new Date(ticket.not_before) > new Date() && <div className="notice"><Icon name="clock" /><span className="grow">{t("ticketNoModelNotice", { when: ago(ticket.not_before) })}</span></div>}
       {ticket.state === "done" && branchKnown && !branchMerge && <Done ticket={ticket} project={project} />}
       {ticket.changes.filter((c) => c.state === "pending").map((c) => <div className="notice" key={c.id}><Icon name="edit" /><span className="grow wrap-anywhere">{t("ticketPendingChange", { text: c.text })}</span></div>)}
+      <TicketRequests project={project} ticket={ticket} />
       {ticket.state === "needs_you" && ticket.question && <NeedsYou ticket={ticket} project={project} runs={current} slot={slots.find((s) => s.id === ticket.question!.context.node)} onDiff={() => setTab("diff")} />}
       {branchMerge && <BranchMergeCard project={project} merge={branchMerge} ticketState={ticket.state} reload={refresh} />}
       {pipelineError && <ErrorNote error={pipelineError} retry={reloadPipeline} />}

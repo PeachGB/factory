@@ -6,7 +6,7 @@ import json
 import os
 import secrets
 import sqlite3
-from collections.abc import Iterable, Sequence
+from collections.abc import Callable, Iterable, Sequence
 from contextlib import AbstractContextManager, contextmanager
 from dataclasses import dataclass, field
 from datetime import datetime, timedelta, timezone
@@ -593,6 +593,7 @@ class TicketQueue:
         assumptions: Sequence[str] | None,
         start: str,
         client_key: str | None,
+        also: Callable[[sqlite3.Connection, str], None] | None = None,
     ) -> Ticket:
         if client_key is not None:
             existing = conn.execute(
@@ -629,6 +630,8 @@ class TicketQueue:
             conn, ticket_id, "created",
             {"priority": priority}, project_id=project_id,
         )
+        if also is not None:
+            also(conn, ticket_id)
         created = self._get_on(conn, ticket_id)
         assert created is not None
         return created
@@ -647,6 +650,7 @@ class TicketQueue:
         assumptions: Sequence[str] | None = None,
         start: str = "auto",
         client_key: str | None = None,
+        also: Callable[[sqlite3.Connection, str], None] | None = None,
     ) -> Ticket:
         if priority not in PRIORITIES:
             raise ValueError(f"unknown priority: {priority}")
@@ -675,6 +679,7 @@ class TicketQueue:
                 assumptions=assumptions,
                 start=start,
                 client_key=client_key,
+                also=also,
             )
 
     def add_followup(
@@ -1142,6 +1147,7 @@ class TicketQueue:
 
     def add_change(
         self, ticket_id: str | Ticket, text: str, *, now: bool = False,
+        also: Callable[[sqlite3.Connection, int], None] | None = None,
     ) -> Change:
         ticket_id = _ticket_id(ticket_id)
         with self._connect(immediate=True) as conn:
@@ -1163,6 +1169,8 @@ class TicketQueue:
                 conn, ticket_id, "change",
                 {"id": change_id, "state": "pending"},
             )
+            if also is not None:
+                also(conn, change_id)
             row = conn.execute(
                 "SELECT * FROM changes WHERE id = ?", (change_id,),
             ).fetchone()

@@ -425,6 +425,47 @@ export interface ExportGetResult {
   name: string;
 }
 
+export interface ExternalChangeParams {
+  id: string;
+  text: string;
+}
+
+export interface ExternalCreateParams {
+  fields: Record<string, unknown>;
+  project_id: string;
+  template: "feature" | "bug" | "refactor" | "research";
+  title: string;
+}
+
+export interface ExternalProject {
+  id: string;
+  name: string;
+}
+
+export interface ExternalProjectsParams {
+}
+
+export interface ExternalProjectsResult {
+  projects: ExternalProject[];
+}
+
+export interface ExternalStatus {
+  kind?: "ticket" | "change" | null;
+  new_ticket_id?: string | null;
+  project_id: string;
+  repeated: boolean;
+  request_id?: string | null;
+  request_state?: "pending" | "confirmed" | "discarded" | null;
+  ticket_id?: string | null;
+  ticket_state?: "queued" | "running" | "needs_you" | "failed" | "done" | "cancelled" | null;
+  title: string;
+  waiting_for?: "approval" | "answer" | null;
+}
+
+export interface ExternalStatusParams {
+  id: string;
+}
+
 export interface GroupNode {
   id: string;
   label: string;
@@ -922,6 +963,7 @@ export interface ProjectCounts {
   failed: number;
   needs_you: number;
   queued: number;
+  requests: number;
   running: number;
 }
 
@@ -1134,6 +1176,47 @@ export interface ReportNode {
   type: "report";
 }
 
+export interface Request {
+  client: string;
+  created_at: string;
+  decided_at?: string | null;
+  id: string;
+  kind: "ticket" | "change";
+  outcome?: "applied" | "on_retry" | "after_answer" | "after_approval" | "new_ticket" | "cancelled" | null;
+  project_id: string;
+  state: "pending" | "confirmed" | "discarded";
+  template?: string | null;
+  text: string;
+  ticket_id?: string | null;
+  title: string;
+}
+
+export interface RequestConfirmParams {
+  id: string;
+  start: boolean;
+}
+
+export interface RequestConfirmResult {
+  ticket_id: string;
+}
+
+export interface RequestDiscardParams {
+  id: string;
+}
+
+export interface RequestDiscardResult {
+}
+
+export interface RequestListParams {
+  project_id: string;
+  states?: ("pending" | "confirmed" | "discarded")[] | null;
+  ticket_id?: string | null;
+}
+
+export interface RequestListResult {
+  requests: Request[];
+}
+
 export interface Run {
   agent?: string | null;
   ended_at?: string | null;
@@ -1271,6 +1354,7 @@ export interface SystemDoctorResult {
 
 export interface SystemHelloParams {
   client: string;
+  external?: string | null;
   notify: boolean;
   version: string;
 }
@@ -1781,6 +1865,10 @@ export interface Methods {
   "event.subscribe": { params: EventSubscribeParams; result: EventSubscribeResult };
   "event.unsubscribe": { params: EventUnsubscribeParams; result: EventUnsubscribeResult };
   "export.get": { params: ExportGetParams; result: ExportGetResult };
+  "external.change": { params: ExternalChangeParams; result: ExternalStatus };
+  "external.create": { params: ExternalCreateParams; result: ExternalStatus };
+  "external.projects": { params: ExternalProjectsParams; result: ExternalProjectsResult };
+  "external.status": { params: ExternalStatusParams; result: ExternalStatus };
   "import.apply": { params: ImportApplyParams; result: ImportApplyResult };
   "import.preview": { params: ImportPreviewParams; result: ImportPreviewResult };
   "job.cancel": { params: JobCancelParams; result: JobCancelResult };
@@ -1810,6 +1898,9 @@ export interface Methods {
   "provider.list": { params: ProviderListParams; result: ProviderListResult };
   "provider.remove": { params: ProviderRemoveParams; result: ProviderRemoveResult };
   "provider.save": { params: ProviderSaveParams; result: ProviderSaveResult };
+  "request.confirm": { params: RequestConfirmParams; result: RequestConfirmResult };
+  "request.discard": { params: RequestDiscardParams; result: RequestDiscardResult };
+  "request.list": { params: RequestListParams; result: RequestListResult };
   "run.get": { params: RunGetParams; result: RunGetResult };
   "settings.get": { params: SettingsGetParams; result: SettingsResult };
   "settings.set": { params: SettingsSetParams; result: SettingsSetResult };

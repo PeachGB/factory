@@ -2,7 +2,7 @@
 from __future__ import annotations
 
 import json
-from collections.abc import Mapping, Sequence
+from collections.abc import Callable, Mapping, Sequence
 from typing import Any
 
 from .. import templates
@@ -164,8 +164,10 @@ def ticket_diff(ctx: RequestContext, params: s.TicketDiffParams) -> Any:
 
 # --- writing -----------------------------------------------------------------------
 
-@handler("ticket.create")
-def ticket_create(ctx: RequestContext, params: s.TicketCreateParams) -> Any:
+def create(
+    ctx: RequestContext, params: s.TicketCreateParams,
+    also: Callable[[Any, Any], None] | None = None,
+) -> Any:
     answers = [a.model_dump() for a in params.answers]
     _check(templates.validate(
         params.template, params.title, params.fields, assumptions=params.assumptions, answers=answers,
@@ -184,9 +186,15 @@ def ticket_create(ctx: RequestContext, params: s.TicketCreateParams) -> Any:
         assumptions=[a.strip() for a in params.assumptions if a.strip()],
         start="now" if params.start else "auto",
         client_key=params.client_key,
+        also=also,
     )
     ctx.context.scheduler.kick()
     return view(ctx.context.queue, ticket)
+
+
+@handler("ticket.create")
+def ticket_create(ctx: RequestContext, params: s.TicketCreateParams) -> Any:
+    return create(ctx, params)
 
 
 @handler("ticket.update")
@@ -256,14 +264,16 @@ def _predict(ctx: RequestContext, ticket: Ticket) -> str:
     return "reopened" if stages and stages[-1].data.get("round") else "added"
 
 
-@handler("ticket.change")
-def ticket_change(ctx: RequestContext, params: s.TicketChangeParams) -> Any:
+def change(
+    ctx: RequestContext, params: s.TicketChangeParams,
+    also: Callable[[Any, Any], None] | None = None,
+) -> Any:
     if not params.text.strip():
         _check([templates.issue("text", "required", "Falta decir qué cambia.")])
     queue = ctx.context.queue
     ticket = _ticket(ctx, params.id)
     predicted = _predict(ctx, ticket)
-    change = queue.add_change(ticket.id, params.text.strip(), now=params.now)
+    change = queue.add_change(ticket.id, params.text.strip(), now=params.now, also=also)
     current = queue.get(ticket.id) or ticket
     target = ticket.id
     if current.state == "done":
@@ -280,6 +290,11 @@ def ticket_change(ctx: RequestContext, params: s.TicketChangeParams) -> Any:
         "predicted": predicted,
         "ticket_id": target,
     }
+
+
+@handler("ticket.change")
+def ticket_change(ctx: RequestContext, params: s.TicketChangeParams) -> Any:
+    return change(ctx, params)
 
 
 @handler("ticket.answer")

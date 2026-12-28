@@ -60,6 +60,7 @@ JobKind = Literal["chat", "preflight"]
 JobState = Literal["queued", "running", "done", "failed", "cancelled"]
 MergeState = Literal["preparing", "ready", "merged", "stale", "discarded"]
 ProposalState = Literal["pending", "confirmed", "dismissed"]
+RequestState = Literal["pending", "confirmed", "discarded"]
 ProposalKind = Literal[
     "ticket.create", "ticket.change", "ticket.start", "ticket.cancel",
     "ticket.retry", "ticket.priority",
@@ -143,6 +144,7 @@ class ProjectCounts(_Strict):
     running: int
     needs_you: int
     failed: int
+    requests: int
 
 
 class Question(_Strict):
@@ -565,6 +567,7 @@ class SystemHelloParams(_Strict):
     client: str
     version: str
     notify: bool
+    external: str | None = Field(default=None, max_length=200)
 
 
 class SystemHelloResult(_Strict):
@@ -1544,6 +1547,94 @@ class BranchMergeDiscardResult(_Strict):
     pass
 
 
+# --- 3.13 external chats and requests ----------------------------------------
+
+class ExternalProject(_Strict):
+    id: Id
+    name: str
+
+
+class ExternalStatus(_Strict):
+    request_id: Id | None = None
+    request_state: RequestState | None = None
+    kind: Literal["ticket", "change"] | None = None
+    project_id: Id
+    title: str
+    ticket_id: Id | None = None
+    new_ticket_id: Id | None = None
+    ticket_state: TicketState | None = None
+    waiting_for: Literal["approval", "answer"] | None = None
+    repeated: bool
+
+
+class Request(_Strict):
+    id: Id
+    kind: Literal["ticket", "change"]
+    state: RequestState
+    project_id: Id
+    ticket_id: Id | None = None
+    title: str
+    template: str | None = None
+    text: str
+    client: str
+    created_at: Timestamp
+    decided_at: Timestamp | None = None
+    outcome: Literal[
+        "applied", "on_retry", "after_answer", "after_approval", "new_ticket", "cancelled"
+    ] | None = None
+
+
+class ExternalProjectsParams(_Strict):
+    pass
+
+
+class ExternalProjectsResult(_Strict):
+    projects: list[ExternalProject]
+
+
+class ExternalCreateParams(_Strict):
+    project_id: Id
+    template: Literal["feature", "bug", "refactor", "research"]
+    title: str
+    fields: dict[str, Any]
+
+
+class ExternalChangeParams(_Strict):
+    id: Id
+    text: str
+
+
+class ExternalStatusParams(_Strict):
+    id: Id
+
+
+class RequestListParams(_Strict):
+    project_id: Id
+    ticket_id: Id | None = None
+    states: list[RequestState] | None = None
+
+
+class RequestListResult(_Strict):
+    requests: list[Request]
+
+
+class RequestConfirmParams(_Strict):
+    id: Id
+    start: bool
+
+
+class RequestConfirmResult(_Strict):
+    ticket_id: Id
+
+
+class RequestDiscardParams(_Strict):
+    id: Id
+
+
+class RequestDiscardResult(_Strict):
+    pass
+
+
 # --- errors (3.2) ------------------------------------------------------------
 
 class EmptyErrorData(_Strict):
@@ -1977,6 +2068,28 @@ METHODS: dict[str, Method] = {
     ),
     "branch_merge.discard": Method(
         BranchMergeDiscardParams, BranchMergeDiscardResult, ("BAD_STATE",), True,
+    ),
+    "external.projects": Method(
+        ExternalProjectsParams, ExternalProjectsResult, (), False,
+    ),
+    "external.create": Method(
+        ExternalCreateParams, ExternalStatus,
+        ("INVALID_PARAMS", "NOT_FOUND", "LIMIT"), True,
+    ),
+    "external.change": Method(
+        ExternalChangeParams, ExternalStatus,
+        ("INVALID_PARAMS", "NOT_FOUND", "BAD_STATE", "LIMIT"), True,
+    ),
+    "external.status": Method(
+        ExternalStatusParams, ExternalStatus, ("NOT_FOUND",), False,
+    ),
+    "request.list": Method(RequestListParams, RequestListResult, ("NOT_FOUND",), False),
+    "request.confirm": Method(
+        RequestConfirmParams, RequestConfirmResult,
+        ("NOT_FOUND", "BAD_STATE", "INVALID_PARAMS"), True,
+    ),
+    "request.discard": Method(
+        RequestDiscardParams, RequestDiscardResult, ("NOT_FOUND", "BAD_STATE"), True,
     ),
 }
 

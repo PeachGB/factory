@@ -60,6 +60,7 @@ HANDLER_MODULES = (
     "h_providers",
     "h_merge",
     "h_branch_merge",
+    "h_external",
 )
 
 
@@ -120,6 +121,7 @@ class Connection:
     writer: asyncio.StreamWriter
     hello_done: bool = False
     notify: bool = False
+    external: str | None = None
     next_subscription: int = 1
     subscriptions: dict[int, asyncio.Task[None]] = field(default_factory=dict)
     in_flight: asyncio.Semaphore = field(
@@ -439,6 +441,12 @@ class RpcServer:
                     f"unknown method: {method}",
                 )
                 continue
+            if method != "system.hello" and method.startswith("external.") != (conn.external is not None):
+                await self._send_error(
+                    conn, req_id, "UNKNOWN_METHOD",
+                    f"unknown method: {method}",
+                )
+                continue
             spec = METHODS[method]
             try:
                 validated = spec.params.model_validate(params)
@@ -460,7 +468,10 @@ class RpcServer:
                 continue
             if method == "system.hello" and not conn.hello_done:
                 conn.hello_done = True
-                conn.notify = bool(getattr(validated, "notify", False))
+                conn.external = getattr(validated, "external", None)
+                conn.notify = False if conn.external is not None else bool(
+                    getattr(validated, "notify", False)
+                )
             await conn.in_flight.acquire()
             task = asyncio.create_task(
                 self._dispatch(conn, method, validated, req_id, has_id)

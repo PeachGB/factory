@@ -12,6 +12,7 @@ import { ErrorNote, Loaded, useNow } from "../ui/kit-extra";
 import { BranchMergeNotices } from "./BranchMerge";
 import { Chat } from "./Chat";
 import { MergeBranchesDialog } from "./MergeBranches";
+import { ProjectRequests } from "./Requests";
 
 const RANK = { high: 0, normal: 1, low: 2 };
 const CHANGES_ROWS = new Set(["created", "claimed", "needs_you", "answered", "released", "done", "failed", "cancelled", "cancel_requested", "new_generation", "stage", "change", "ticket", "retried", "priority", "started", "interrupted", "warning"]);
@@ -42,6 +43,7 @@ export function ProjectHome({ project }: { project: Project }) {
         {project.issues.map((i) => <div key={i.path + i.code} className={`notice ${i.severity === "error" ? "notice-bad" : ""}`}><Icon name="warn" /><span className="grow wrap-anywhere">{issueText(i)}</span></div>)}
         <MergeNotice project={project} />
         <BranchMergeNotices project={project} />
+        <ProjectRequests project={project} />
         <Loaded query={list} lines={6}>{({ tickets }) => <Queue project={project} tickets={tickets} manual={manual} />}</Loaded>
       </section>
       <Chat project={project} />

@@ -162,7 +162,7 @@ function TopBar({ route, projects, loading, waiting, onAdd }: { route: Route; pr
           {projects.map((p) => (
             <a key={p.doc.id} className="tab" href={format({ at: "project", project: p.doc.id })} aria-current={p.doc.id === current ? "page" : undefined}>
               <span className="truncate">{p.doc.name}</span>
-              {p.counts.needs_you > 0 ? <span className="dot dot-call" title={t("tabNeedsYou")} /> : p.counts.running > 0 ? <span className="dot dot-run" title={t("tabWorking")} /> : null}
+              {p.counts.needs_you + p.counts.requests > 0 ? <span className="dot dot-call" title={t("tabNeedsYou")} /> : p.counts.running > 0 ? <span className="dot dot-run" title={t("tabWorking")} /> : null}
             </a>
           ))}
           <Button kind="quiet" small icon="plus" onClick={onAdd}>{projects.length ? t("projectTabAdd") : t("projectTabAddFirst")}</Button>

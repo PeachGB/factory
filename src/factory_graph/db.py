@@ -338,6 +338,24 @@ def _ensure_branch_merges_table(conn: sqlite3.Connection) -> None:
     conn.execute(_BRANCH_MERGES_TABLE)
 
 
+def _ensure_requests_table(conn: sqlite3.Connection) -> None:
+    conn.execute("""CREATE TABLE IF NOT EXISTS requests (
+    id TEXT PRIMARY KEY,                 -- r- and 8 hex digits
+    kind TEXT NOT NULL CHECK (kind IN ('ticket', 'change')),
+    project_id TEXT NOT NULL,
+    ticket_id TEXT,                      -- change: its target. ticket: the ticket made by the confirm
+    change_id INTEGER,
+    title TEXT NOT NULL,                 -- change: title of the target when it was filed
+    body_json TEXT NOT NULL,             -- {"template", "fields"} or {"text"}
+    client TEXT NOT NULL,                -- self-declared name, display only
+    digest TEXT NOT NULL,
+    state TEXT NOT NULL DEFAULT 'pending' CHECK (state IN ('pending', 'confirmed', 'discarded')),
+    created_at TEXT NOT NULL,
+    decided_at TEXT
+) STRICT""")
+    conn.execute("CREATE INDEX IF NOT EXISTS idx_requests_project ON requests(project_id, state)")
+
+
 def _ensure_crash_index(conn: sqlite3.Connection) -> None:
     try:
         conn.execute(
@@ -387,6 +405,7 @@ def open(path: str | Path) -> sqlite3.Connection:
                 _ensure_retry_column(conn)
             _ensure_thread_model_column(conn)
             _ensure_branch_merges_table(conn)
+            _ensure_requests_table(conn)
             _ensure_crash_index(conn)
         finally:
             conn.close()

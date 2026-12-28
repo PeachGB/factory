@@ -157,6 +157,8 @@ def _build_parser() -> argparse.ArgumentParser:
     config_parser = subparsers.add_parser("config", help="print the effective config")
     _add_global_options(config_parser, suppress=True)
 
+    subparsers.add_parser("mcp", help="run the MCP server for external chats")
+
     return parser
 
 
@@ -667,6 +669,10 @@ def _dispatch(args: argparse.Namespace) -> int:
         return _cmd_serve(args)
     if args.command == "service":
         return _cmd_service(args)
+    if args.command == "mcp":
+        from .mcp_stdio import main as run_mcp
+
+        return run_mcp([])
     config = load(args.config, env)
     handlers = {
         "job": _cmd_job,

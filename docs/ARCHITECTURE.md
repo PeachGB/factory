@@ -324,6 +324,24 @@ PRAGMA user_version = 1;
         updated_at TEXT NOT NULL
     ) STRICT
 
+`_ensure_requests_table` creates `requests` on every open, just before `_ensure_crash_index`, also with `CREATE TABLE IF NOT EXISTS` and no version bump, plus `idx_requests_project`. An older version ignores the table, so pending requests stay after a rollback; a confirmed request is an ordinary ticket or change. No engine code reads `requests`.
+
+    CREATE TABLE IF NOT EXISTS requests (
+        id TEXT PRIMARY KEY,                 -- r- and 8 hex digits
+        kind TEXT NOT NULL CHECK (kind IN ('ticket', 'change')),
+        project_id TEXT NOT NULL,
+        ticket_id TEXT,                      -- change: its target. ticket: the ticket made by the confirm
+        change_id INTEGER,
+        title TEXT NOT NULL,                 -- change: title of the target when it was filed
+        body_json TEXT NOT NULL,             -- {"template", "fields"} or {"text"}
+        client TEXT NOT NULL,                -- self-declared name, display only
+        digest TEXT NOT NULL,
+        state TEXT NOT NULL DEFAULT 'pending' CHECK (state IN ('pending', 'confirmed', 'discarded')),
+        created_at TEXT NOT NULL,
+        decided_at TEXT
+    ) STRICT;
+    CREATE INDEX IF NOT EXISTS idx_requests_project ON requests(project_id, state)
+
 ## 2. Run records and events
 
 ### 2.1 How a harness reports progress
@@ -375,7 +393,7 @@ If the harness sent no `usage`, `run_finished` stores `RoleResult.usage`.
 | `tool`, `text`, `usage` | as 2.1 | yes |
 | `checks` | `{passed, exit_code, timed_out, commands, output}` | yes |
 | `change` | `{id, state, effect?, new_ticket_id?}` | |
-| `project`, `document`, `settings` | `{id?, action}`: tells clients to reload | |
+| `project`, `document`, `settings` | `{id?, action}`: tells clients to reload; external requests use the existing `project` kind with action `request` or `request_decided` | |
 | `job` | `{id, kind, state}` | |
 | `chat` | `{thread_id, message_id}` | |
 | `merge` | `{ticket_id, state}` | |
@@ -384,6 +402,8 @@ If the harness sent no `usage`, `run_finished` stores `RoleResult.usage`.
 
 **Caps** (after redaction, before insert): `text` 4 KiB; tool `args` 2 KiB, `result` 4 KiB head and tail; `checks.output` and `try.output` 16 KiB; any `data` 64 KiB, else `{"truncated": true}`.
 Per run 2000 `tool` + `text` events, then one `text` event "[log limit reached]". Session files keep the full history.
+
+External requests add no event kind: their `project` events use `{id: project_id, action: "request" | "request_decided"}`, which an older version accepts.
 
 **Redaction**: `SecretStore.redact_obj`, then `utf8_safe`, in the recorder, whatever the caller did.
 
@@ -405,6 +425,8 @@ For `done` tickets of that age also delete session files, handover records and t
 Unix stream socket; UTF-8 JSON-RPC 2.0, one object per line, no batches. Request line up to 1 MiB, else error and close. Response line up to 8 MiB. 16 connections, 32 requests in flight each.
 On accept: `SO_PEERCRED` uid must equal ours, else close without an answer. Requests run concurrently; answers may be out of order.
 First call must be `system.hello`; anything else gets `HELLO_REQUIRED`.
+
+`system.hello` accepts an optional `external` string (up to 200 characters). If present on the first hello, the connection is external for its whole life: `notify` is forced to false, only `system.hello` and the four `external.*` methods are accepted, and every other method answers `UNKNOWN_METHOD`; an app connection also gets `UNKNOWN_METHOD` for `external.*`. The check runs after the unknown-method check and before parameter validation, so a new method is closed to external chats by default. A later hello without `external` does not change the connection.
 
 `api/schema.py` is the **single source**: strict pydantic models and
 
@@ -641,6 +663,27 @@ Types: `BranchTip = {name, sha}`; `BranchRow = {name, sha?, date?, subject, ahea
 `notice` codes: `ticket_done`, `ticket_needs_you`, `ticket_failed`, `providers_unavailable`, `project_paused`, `merge_ready`; params are ids, the title and the project name.
 The bridge says `notify: true` in `hello` and shows them with `tauri-plugin-notification`. When no such client is connected the service runs `notify-send -a factory-graph -- TITLE BODY` if it exists. Off with `service.notify = false`.
 On desktop the plugin has no actions, so a click does not open the ticket.
+
+### 3.13 External chats and requests
+
+External chats (3.1) get the four `external.*` methods; the app gets the three `request.*` methods. A call from an external chat never makes a ticket or a change: it files a pending request (section 8.1).
+
+| Method | Params | Result | Errors |
+|---|---|---|---|
+| `external.projects` | `{}` | `{projects: ExternalProject[]}`, at most 200 | |
+| `external.create` | `{project_id, template: "feature"\|"bug"\|"refactor"\|"research", title, fields}` | `ExternalStatus` | `INVALID_PARAMS`, `NOT_FOUND`, `LIMIT` |
+| `external.change` | `{id, text}` | `ExternalStatus` | `INVALID_PARAMS`, `NOT_FOUND`, `BAD_STATE`, `LIMIT` |
+| `external.status` | `{id}` (`r-...` or `t-...`) | `ExternalStatus` | `NOT_FOUND` |
+| `request.list` | `{project_id, ticket_id?, states?}` | `{requests: Request[]}`, newest first, at most 100 | `NOT_FOUND` |
+| `request.confirm` | `{id, start}` | `{ticket_id}` (a moved change gives the new ticket) | `NOT_FOUND`, `BAD_STATE`, `INVALID_PARAMS` |
+| `request.discard` | `{id}` | `{}` | `NOT_FOUND`, `BAD_STATE` |
+
+`ExternalProject = {id, name}`; `RequestState = "pending"|"confirmed"|"discarded"`; `ExternalStatus = {request_id: Id|null, request_state: RequestState|null, kind: "ticket"|"change"|null, project_id: Id, title: str, ticket_id: Id|null, new_ticket_id: Id|null, ticket_state: TicketState|null, waiting_for: "approval"|"answer"|null, repeated: bool}`; `Request = {id, kind, state, project_id, ticket_id?, title, template?, text, client, created_at, decided_at?, outcome?}`, where `outcome` is `"applied"|"on_retry"|"after_answer"|"after_approval"|"new_ticket"|"cancelled"`. `ProjectCounts.requests` is the project's count of pending requests.
+
+- `external.create` checks the project exists, then `templates.validate`, invisible characters and blank runs on the title and every field, and 20,000 characters on `title` plus `templates.render(template, fields)`. Error codes are the template codes plus `invisible`, `blank` and `too_long`. Stored title is trimmed; `client` is `plain(hello.external, 80)` or `"unknown"`. `external.change` validates `text` the same way, refuses merge tickets of either kind, tickets without a project and tickets of a removed project (`NOT_FOUND`), and cancelled tickets (`BAD_STATE`, state `cancelled`).
+- `create` runs in one immediate transaction: delete discarded requests older than 30 days; compute the digest of `[kind, project_id, ticket_id, title if kind is ticket else "", body]`; return a row with the same digest that is pending or created in the last 24 hours (`repeated = true`); check 20 pending requests of the project (`LIMIT` with `what="pending"`, before the rate limit) and 30 new rows in the last hour across projects (`LIMIT` with `what="rate"`); insert `r-` + 8 hex digits and emit `project` `request`. A repeat bypasses both limits, including a repeat of a discarded request. The client is not in the digest.
+- `request.list` returns the stored text (`templates.render` for a ticket or the change text), the client and `outcome`; `outcome` is the table of 8.1 for changes and null for tickets. `external.status` reveals only project id, title `plain(title, 200)`, request/ticket ids, states, `waiting_for`, `new_ticket_id` (from the change row when a change became a ticket) and `repeated`; `request_id` is null when asked for a ticket not made by a request. `external.*` replies never include repository paths, ticket details, questions, errors, plans or diffs.
+- `request.confirm` on a ticket request calls `h_tickets.create` with priority `normal`, empty assumptions and answers, `client_key = None` and `start` from the param; on a change request it calls `h_tickets.change` with `now = false`. In the same transaction as the ticket or change insert, `also` calls `store.settle`: `UPDATE requests SET state = ?, ticket_id = COALESCE(?, ticket_id), change_id = ?, decided_at = ? WHERE id = ? AND state = 'pending'`; `rowcount != 1` raises `StateError` and rolls back, so eight concurrent confirms make one ticket. `settle` emits `project` `request_decided`. `request.discard` does the same with `discarded`. A second confirm, or confirm against discard, is `BAD_STATE`; `project.remove` discards the project's pending requests. Confirming a change on a done ticket still writes the change and the new ticket in two transactions, as `ticket.change` does.
 
 ## 4. Pipeline as data
 
@@ -1081,6 +1124,25 @@ if pending and node not in ("ask", "finish"):
 
 `now: true` on a running ticket also sets `start = 'now'` and interrupts. A new generation starts with all earlier changes in its initial state. When a graph finishes with pending rows, the worker spins them off before closing the claim.
 
+### 8.1 External requests and changes
+
+An external request is `pending`, then `confirmed` or `discarded`; both ends are final, and its text never changes, so what the user read is what gets created. `external.create` and `external.change` only insert pending rows; no engine code reads `requests`.
+
+`request.confirm` on a ticket request inserts the ticket and changes the request to `confirmed` with its `ticket_id` in one transaction; on a change request it inserts the change and changes the request to `confirmed` with its `change_id` in one transaction. The `start` param of `request.confirm` sets `start = 'now'` for a new ticket when true; otherwise the project mode decides. A change uses `now = false`. `request.discard` only changes a pending request to `discarded`. A lost race, a second confirm or a confirm against a discard is `BAD_STATE`; `project.remove` discards pending requests of the project.
+
+What the user sees before confirming a change (`outcome` in `request.list`):
+
+| Target when the user confirms | `outcome` | Effect after confirming |
+|---|---|---|
+| `queued`, `running` before integrate | `applied` | added to the plan, or back to the fixer |
+| `failed` | `on_retry` | stays pending until the user presses Retry; does not start |
+| `needs_you`, question | `after_answer` | applied after the answer |
+| `needs_you`, approval | `after_approval` | the approval on screen does not include it; if approved, the ticket takes it, is reopened and asks for approval again |
+| `done`, or `running` at integrate | `new_ticket` | new ticket; in automatic mode it starts by itself, and the UI says so before the click |
+| `cancelled` | `cancelled` | confirm refused with `BAD_STATE`; only discard |
+
+The app shows a pending request as a card with the heading, origin line (client marked not verified), title, template, the whole text as plain text (never Markdown), the outcome line and confirm/discard buttons; the ticket page shows provenance for a confirmed ticket request. `external.change` refuses `kind = 'merge'` of either kind, tickets without a project, tickets of a removed project (`NOT_FOUND`) and cancelled tickets (`BAD_STATE`).
+
 ## 9. Threat model of the new surfaces
 
 Same user, other programs: out of scope, as in the README (they can read our memory). What matters is content written by a model, a repository or a stranger.
@@ -1099,6 +1161,7 @@ Same user, other programs: out of scope, as in the README (they can read our mem
 | | a question that asks for a key or password | text of a model is always framed as from the agent; keys are only typed in Settings |
 | Webview taken over | calls the API as the user | CSP, no remote content, fixed command and method allowlists, no shell, file or HTTP plugin, paths resolved by the service from ids. Remaining risk: it could press the user's buttons |
 | Chat | a repository tells the chat to propose something | proposals do nothing until confirmed, the card shows the full params, decisions are not proposable |
+| External chat | a prompt-injected chat files work, reads other work, floods the service or pretends to be another client | external connections get only `external.projects/create/change/status`; every call files a pending request and nothing is created or started until the user confirms in the app; the card shows the full text as plain text, with hidden/control characters, a lone surrogate and blank runs refused; replies carry only project ids/names, request/ticket ids, one-line titles up to 200, states and `waiting_for`, never paths, details, questions, errors, plans or diffs; limits of 20 pending per project and 30 new per hour, 20,000 characters and an idempotency digest; the client name is self-declared, stored plain and shown as not verified; the allowlist guards mistakes and tool-only chats, not a shell of the same user |
 | Try command | new code runs before the user approves | sandbox, no network by default, time limit, copy without `.git`; clear warning for running by hand |
 | Merge click | git in the user's checkout runs code of the merge | safe helper, `filter=` refused in the merged tree, no hooks; never forces, stashes or resets |
 | Branches of the user | a hostile branch name, ref or commit makes git run code or stall the service, moves another ref or loses commits | listing refuses non-UTF-8, overlong, `HEAD`/`-`, aliases, non-commits, integration and ticket branches and lists a commit git cannot describe without date or subject; create checks destination and sources together (`branches` with name and reason), has 20 s for its git calls (`MERGE/failed` past them; ref writes are outside that limit and keep the general per-git-call limit), and pins each chosen sha under `refs/factory-graph/pins/<ticket_id>/<sha>` before the row (owner `new-<project_id>` while creating), with each project sweeping only its own pins and results; at most 3 branch reads use git at once, and at most 2 of one project: busier `branch_merge.*` reads answer from the stored row with `checked = false` instead of waiting for the project lock, and `branch.list` answers `LIMIT` with `what="branches"`; source refs are read-only and nothing is pushed; every git call overrides repository config, switching off hooks, filters, merge drivers, signature programs, default merge strategy and `branch.<name>.mergeOptions`; merges are computed apart with `git merge-tree` in a temporary git dir with no attributes and written with the result's `.gitattributes`, the staged tree is checked before anything is accepted, ignored files in the way are saved in the discarded ref, and submodules, filters, unrelated histories or a rewritten destination stop them; branch names and content are data in prompts and the UI; the destination moves only in `branch_merge.apply` with the checkout rules of 6.5. When the destination is checked out, the service reads HEAD of that checkout right before the fast-forward and again after it. If the user switches branch in the instant between the first read and git taking its lock, git moves the branch that is checked out then. The service reports it if the checkout is still on the other branch, and does not move that branch back; if the user already switched back, it is not noticed. Discard, merge and project removal sweep pins and proposal refs |
@@ -1161,6 +1224,10 @@ Chromium drives the real UI against a real service with `--harness demo`.
 | `agents.py`, `agents/builtin.json`, `skills.py`, `bundle.py`, `api/h_docs.py`, `api/h_providers.py` | WP22 | section 5, 3.8, 3.9 |
 | `ui/src/screens/agents/**`, import dialogs, provider screen | WP23 | |
 | `packaging/arch/**` | WP24 | |
+| `external.py` new, `api/h_external.py` new, `tests/test_external.py` new | MCP-A | service requests table use, 3.13, 8.1 |
+| `entry.py` new, `mcp_stdio.py` new, `cli.py` ext, `pyproject.toml` ext, `tests/test_mcp_stdio.py` new | MCP-B | stdio MCP process and tools |
+| `ui/src/screens/Requests.tsx` new, `Requests.test.ts` new, `App.tsx` ext, `ProjectHome.tsx` ext, `Ticket.tsx` ext, `ui/src/text/index.ts` ext, `ui/e2e/requests.mjs` new | MCP-C | request cards, texts and browser check |
+| `README.md` ext, `docs/ARCHITECTURE.md` ext, `docs/STATUS.md` ext | MCP-D | external chats documentation |
 
 Handlers register with `@handler("ticket.create")` in their own module; `server.py` imports the list. So no two packages edit one dispatch table. A change to a file of another owner is a request to that owner, not an edit.
 

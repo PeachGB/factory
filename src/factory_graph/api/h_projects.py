@@ -4,6 +4,7 @@ from __future__ import annotations
 from collections import Counter
 from typing import Any
 
+from ..external import ExternalStore
 from ..projects import StoredProject
 from . import schema as s
 from .server import RequestContext, RpcError, handler
@@ -25,9 +26,13 @@ def view(ctx: RequestContext, stored: StoredProject) -> dict[str, Any]:
             )
         )
         merge = {"ahead": 0, "behind": 0, "tickets": [], "current": None}
+    counts = queue.counts(stored.doc.id)
+    counts["requests"] = len(ExternalStore(queue).list(
+        stored.doc.id, states=("pending",), limit=100,
+    ))
     return {
         "doc": stored.doc, "hash": stored.hash, "paused": state.paused, "pause_reason": state.pause_reason,
-        "counts": queue.counts(stored.doc.id), "active_ticket": running[0].id if running else None,
+        "counts": counts, "active_ticket": running[0].id if running else None,
         "merge": merge, "issues": issues,
     }
 
@@ -103,6 +108,7 @@ def remove(ctx: RequestContext, params: s.ProjectRemoveParams) -> Any:
     if ctx.context.queue.list(project_id=params.id, states=("running",), limit=1):
         raise RpcError("BAD_STATE", "a ticket of this project is running", state="running", allowed=["idle"])
     ctx.context.projects.remove(params.id)
+    ExternalStore(ctx.context.queue).discard_project(params.id)
     ctx.context.branches.removed(stored.doc)
     ctx.context.integration.remove(stored.doc)
     _event(ctx, params.id, "removed")

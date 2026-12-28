@@ -13,7 +13,7 @@ dependencies = [
 ]
 
 [project.scripts]
-factory-graph = "factory_graph.cli:main"
+factory-graph = "factory_graph.entry:main"
 
 [dependency-groups]
 dev = [

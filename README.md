@@ -219,6 +219,57 @@ the remaining commits; **Discard** cancels the ticket and deletes its result. Th
 never modified. A project can have up to 5 open branch merges, and one merge can include up to 10
 branches.
 
+## Use it from other chats
+
+`factory-graph mcp` runs a small stdio MCP server for chats outside the app. Register it in your
+client; the service must be running.
+
+```sh
+claude mcp add --scope user factory-graph -- factory-graph mcp
+codex mcp add factory-graph -- factory-graph mcp
+opencode mcp add factory-graph --global -- factory-graph mcp
+```
+
+OpenCode was checked only in its documentation. Claude Code and Codex connected and listed the tools
+with throwaway configs; no model has called a tool yet.
+
+The tools are:
+
+- `list_projects`: project ids and names.
+- `create_ticket`: file a request for a new ticket from a template (`feature`, `bug`, `refactor` or
+  `research`), with a title and its fields.
+- `request_change`: file a change for an existing ticket id (`t-...`).
+- `ticket_status`: read the state of a request (`r-...`) or a ticket (`t-...`) by id.
+
+The tools only file a request. **Nothing is created and nothing runs until you confirm it in the
+factory-graph app.** The app shows each request as a card with its whole text; confirm creates the
+ticket or change (in manual mode you can also confirm and start), and discard throws it away. A change
+filed against a ticket follows the same rules as a change written in the app: it shows whether it will
+be applied now, after a question or approval, on retry, or as a new ticket, and a cancelled ticket
+cannot take a change. Confirmed text reaches the agents as your own request; the sandbox, reviews and
+approval still apply.
+
+Sending the same content again returns the same request, including from another chat, and is not
+counted twice. A discarded request cannot be filed again for 24 hours. Limits: 20 waiting requests per
+project, 30 new requests per hour across all projects, and 20,000 characters for the title plus the
+rendered ticket text, or for a change text. Invisible and control characters and long runs of blank
+lines or spaces are refused. The client name is whatever the chat says it is, is stored as plain text,
+shown as not verified, and is dropped from the request identity.
+
+Your chat's provider sees what the model sends and reads back: project ids and names, request and ticket
+ids, one-line titles up to 200 characters, states, whether a ticket waits for an answer or approval, and
+the fixed error texts. It does not get repository paths, ticket details, questions, errors, plans,
+reports, logs, diffs, commits, usage, settings or lists of tickets.
+
+The allowlist and request flow are a guard against mistakes and tool-only chats, not a boundary between
+programs of the same user. A chat that can run shell commands runs as you: it can open the service
+socket without declaring itself external, run `factory-graph add`, or edit `queue.db`. The request card
+is your chance to read what will be created; confirming without reading still runs the confirmed text,
+and visible text can still be misleading. Hidden characters are refused, not bad ideas.
+
+To unregister, run `claude mcp remove factory-graph` or `codex mcp remove factory-graph`, or delete the
+`factory-graph` entry from your OpenCode configuration.
+
 ## Configuration
 
 `src/factory_graph/defaults.toml` holds every setting. Override any of them in
