@@ -14,8 +14,7 @@ import { Icon } from "../ui/Icon";
 import { Button, Check, Dialog, Select, Tag, TextArea, TextField } from "../ui/kit";
 import { Confirm, ErrorNote, Loaded, Skeleton } from "../ui/kit-extra";
 import { ImportDialog } from "./ImportDialog";
-
-const toId = (name: string) => name.normalize("NFD").replace(/[\u0300-\u036f]/g, "").toLowerCase().replace(/[^a-z0-9]+/g, "-").replace(/^[^a-z]+|-+$/g, "").slice(0, 32) || "pipeline";
+import { isNameTaken, pipelineIdFor, starterPipeline, type PipelineKind } from "./creator";
 
 type EditorView = { selected: string | null; viewport: BoardViewport | null };
 const editorViews = new Map<string, EditorView>();
@@ -24,17 +23,77 @@ export function Pipelines({ id }: { id: string | undefined }) {
   const { t } = useText();
   const query = useQuery("pipeline.list", {}, (e) => e.kind === "document" || e.kind === "settings");
   const [importing, setImporting] = useState(false);
+  const [creating, setCreating] = useState(false);
   if (id) return <Edit key={id} id={id} />;
   return (
     <div className="pipe-list">
-      <header className="row"><h1 className="grow">{t("pipelinesTitle")}</h1><Button icon="import" onClick={() => setImporting(true)}>{t("importAction")}</Button></header>
-      <Loaded query={query}>{({ pipelines, defaults }) => (["work", "merge", "research"] as const).map((kind) => (
-        <section className="stack" key={kind}><h2>{t(kind === "work" ? "pipelinesWork" : kind === "merge" ? "pipelinesMerge" : "pipelinesResearch")}</h2>
-          {pipelines.filter((p) => p.kind === kind).map((p) => <Card key={p.id} p={p} isDefault={defaults[kind] === p.id} />)}
-        </section>
-      ))}</Loaded>
+      <header className="row">
+        <h1 className="grow">{t("pipelinesTitle")}</h1>
+        <Button icon="import" onClick={() => setImporting(true)}>{t("importAction")}</Button>
+        <Button kind="primary" icon="plus" onClick={() => setCreating(true)}>{t("newPipeline")}</Button>
+      </header>
+      <Loaded query={query}>{({ pipelines, defaults }) => <>
+        {(["work", "merge", "research"] as const).map((kind) => (
+          <section className="stack" key={kind}><h2>{t(kind === "work" ? "pipelinesWork" : kind === "merge" ? "pipelinesMerge" : "pipelinesResearch")}</h2>
+            {pipelines.filter((p) => p.kind === kind).map((p) => <Card key={p.id} p={p} isDefault={defaults[kind] === p.id} />)}
+          </section>
+        ))}
+        {creating && <NewPipelineDialog pipelines={pipelines} onClose={() => setCreating(false)} />}
+      </>}</Loaded>
       {importing && <ImportDialog onClose={() => setImporting(false)} />}
     </div>
+  );
+}
+
+function NewPipelineDialog({ pipelines, onClose }: { pipelines: PipelineRow[]; onClose: () => void }) {
+  const { t, pipelineName } = useText();
+  const toast = useToast();
+  const [name, setName] = useState("");
+  const [kind, setKind] = useState<PipelineKind>("work");
+  const [source, setSource] = useState("");
+  const [busy, setBusy] = useState(false);
+  const [error, setError] = useState<ApiError | null>(null);
+  const id = pipelineIdFor(name);
+  const taken = isNameTaken(error);
+  const help = kind === "work" ? "pipelineKindWorkHelp" : kind === "research" ? "pipelineKindResearchHelp" : "pipelineKindMergeHelp";
+  const sources = pipelines.filter((p) => p.kind === kind);
+  const create = () => void (async () => {
+    setBusy(true);
+    setError(null);
+    try {
+      const base = source ? (await call("pipeline.get", { id: source })).doc : starterPipeline(kind, id, name.trim());
+      const doc = { ...base, id, name: name.trim(), layout: {} };
+      await call("pipeline.save", { doc, base_hash: null });
+      clearDraft(id);
+      toast(t("pipelineSaved", { name: name.trim() }));
+      onClose();
+      go({ at: "pipelines", pipeline: id });
+    } catch (reason) {
+      setError(toApiError(reason));
+    } finally {
+      setBusy(false);
+    }
+  })();
+  return (
+    <Dialog title={t("newPipeline")} onClose={onClose} footer={<><Button onClick={onClose}>{t("back")}</Button><Button kind="primary" busy={busy} disabled={!name.trim()} onClick={create}>{t("create")}</Button></>}>
+      <TextField
+        label={t("nameLabel")} autoFocus maxLength={60} value={name}
+        onChange={(e) => { setName(e.target.value); if (taken) setError(null); }}
+        error={taken ? t("pipelineNameTaken") : undefined}
+        hint={name.trim() ? <>{t("newPipelineIdHintPre")}<code>{id}</code>{t("newPipelineIdHintPost")}</> : undefined}
+      />
+      <Select label={t("newPipelineKindLabel")} value={kind} onChange={(e) => { setKind(e.target.value as PipelineKind); setSource(""); if (error) setError(null); }}>
+        <option value="work">{t("pipelineKindWork")}</option>
+        <option value="research">{t("pipelineKindResearch")}</option>
+        <option value="merge">{t("pipelineKindMerge")}</option>
+      </Select>
+      <p className="small muted">{t(help)}</p>
+      <Select label={t("pipelineStartFrom")} value={source} onChange={(e) => { setSource(e.target.value); if (error) setError(null); }}>
+        <option value="">{t("pipelineBlank")}</option>
+        {sources.map((p) => <option key={p.id} value={p.id}>{pipelineName(p)}</option>)}
+      </Select>
+      {!taken && <ErrorNote error={error} />}
+    </Dialog>
   );
 }
 
@@ -100,11 +159,16 @@ function Editor({ got, agentDocs }: { got: PipelineGetResult; agentDocs: Record<
   const viewport = useRef<BoardViewport | null>(boot.view?.viewport ?? null);
   const act = useAction();
   const toast = useToast();
+  const listQuery = useQuery("pipeline.list", {}, (e) => e.kind === "document" || e.kind === "settings");
   const agents = useMemo(() => ({ ...got.agents, ...agentDocs }), [got.agents, agentDocs]);
   const setDoc = (next: PipelineDoc) => { setPast((p) => [...p.slice(-49), doc]); setDocNow(next); };
   const undo = () => { const last = past.at(-1); if (last) { setPast(past.slice(0, -1)); setDocNow(last); } };
   const changed = JSON.stringify(doc) !== JSON.stringify(base.doc);
   const errors = issues.filter((i) => i.severity === "error");
+  const defaults = listQuery.data?.defaults;
+  const isDefault = defaults !== undefined && defaults[base.doc.kind] === base.doc.id;
+  const defaultBlocked = changed || errors.length > 0;
+  const defaultBlockedReason = changed ? t("pipelineDefaultUnsaved") : errors.length > 0 ? t("pipelineDefaultErrors") : undefined;
   const shownName = base.builtin && doc.name === base.doc.name ? pipelineName({ id: base.doc.id, name: doc.name, builtin: true }) : doc.name;
   const node = doc.nodes.find((n) => n.id === selected);
   const removable = (n: Node) => n.type !== "integrate" && n.type !== "report" && n.type !== "merge";
@@ -179,16 +243,18 @@ function Editor({ got, agentDocs }: { got: PipelineGetResult; agentDocs: Record<
       <header className="row">
         <Button kind="quiet" small icon="left" onClick={() => go({ at: "pipelines" })}>{t("pipelinesTitle")}</Button>
         <h1 className="truncate">{shownName}</h1>{base.builtin && <Tag>{t("pipelineBuiltin")}</Tag>}
+        {isDefault && <Tag tone="ok" icon="check">{t("pipelineDefault")}</Tag>}
         <span className="grow" />
+        {defaults !== undefined && !isDefault && <Button small busy={act.busy} disabled={defaultBlocked} title={defaultBlockedReason ?? t("pipelineDefaultScope")} onClick={() => void act.run(() => call("pipeline.set_default", { kind: base.doc.kind, id: base.doc.id }))}>{t("pipelineUseDefault")}</Button>}
         <Button small onClick={undo} disabled={!past.length} title="Ctrl+Z">{t("pipelineUndo")}</Button>
         <Button small onClick={() => setDoc({ ...doc, layout: {} })} disabled={!Object.keys(doc.layout).length}>{t("pipelineArrange")}</Button>
         <Button small icon="export" onClick={() => void act.run(() => transport.saveExport("pipeline", base.doc.id, getLang()))}>{t("exportAction")}</Button>
         {!base.builtin && <Confirm small label={t("delete")} ask={t("pipelineDeleteAsk")} busy={act.busy} onYes={() => void act.run(async () => { await call("pipeline.delete", { id: base.doc.id }); clearDraft(got.doc.id); editorViews.delete(got.doc.id); go({ at: "pipelines" }); })} />}
-        <Button small onClick={() => setNaming(true)}>{base.builtin ? t("pipelineSaveCopy") : t("pipelineSaveAs")}</Button>
+        <Button small onClick={() => { act.clear(); setNaming(true); }}>{base.builtin ? t("pipelineSaveCopy") : t("pipelineSaveAs")}</Button>
         {!base.builtin && <Button small kind="primary" busy={act.busy} disabled={!changed || errors.length > 0} onClick={() => save()}>{t("save")}</Button>}
       </header>
       {restored && <div className="notice draft-notice"><Icon name="edit" /><span className="grow">{t("draftRestored")}</span><Button small onClick={discard}>{t("draftDiscard")}</Button></div>}
-      <ErrorNote error={act.error} />
+      {!naming && <ErrorNote error={act.error} />}
       <div className="pipe-body">
         <div className="board">
           <Board doc={doc} agents={agents} issues={issues} selected={selected} locked={false} onSelect={select}
@@ -202,17 +268,18 @@ function Editor({ got, agentDocs }: { got: PipelineGetResult; agentDocs: Record<
             {issues.map((i, n) => <button key={n} type="button" className={`issue-${i.severity}`} onClick={() => i.node_id && select(i.node_id)}><Icon name="warn" /><span className="wrap-anywhere">{issueText(i)}</span></button>)}</section>}
         </aside>
       </div>
-      {naming && <SaveAs name={base.builtin ? `${shownName} 2` : `${doc.name} 2`} busy={act.busy} blocked={errors.length > 0} error={<ErrorNote error={act.error} />} onClose={() => { setNaming(false); act.clear(); }} onSave={save} />}
+      {naming && <SaveAs name={base.builtin ? `${shownName} 2` : `${doc.name} 2`} busy={act.busy} blocked={errors.length > 0} error={act.error} onClearError={act.clear} onClose={() => { setNaming(false); act.clear(); }} onSave={save} />}
     </>
   );
 }
 
-function SaveAs({ name: first, busy, blocked, error, onClose, onSave }: { name: string; busy: boolean; blocked: boolean; error: React.ReactNode; onClose: () => void; onSave: (as: { id: string; name: string }) => void }) {
+function SaveAs({ name: first, busy, blocked, error, onClearError, onClose, onSave }: { name: string; busy: boolean; blocked: boolean; error: ApiError | null; onClearError: () => void; onClose: () => void; onSave: (as: { id: string; name: string }) => void }) {
   const { t } = useText();
   const [name, setName] = useState(first);
-  return <Dialog title={t("saveAsTitle")} onClose={onClose} footer={<><Button onClick={onClose}>{t("back")}</Button><Button kind="primary" busy={busy} disabled={!name.trim() || blocked} onClick={() => onSave({ id: toId(name), name: name.trim() })}>{t("save")}</Button></>}>
-    <TextField label={t("saveAsNameLabel")} autoFocus maxLength={60} value={name} onChange={(e) => setName(e.target.value)} hint={<>{t("saveAsHintPre")}<code>{toId(name)}</code>{t("saveAsHintPost")}</>} />
-    {blocked && <p className="field-error">{t("saveAsBlocked")}</p>}{error}
+  const taken = isNameTaken(error);
+  return <Dialog title={t("saveAsTitle")} onClose={onClose} footer={<><Button onClick={onClose}>{t("back")}</Button><Button kind="primary" busy={busy} disabled={!name.trim() || blocked} onClick={() => onSave({ id: pipelineIdFor(name), name: name.trim() })}>{t("save")}</Button></>}>
+    <TextField label={t("saveAsNameLabel")} autoFocus maxLength={60} value={name} onChange={(e) => { setName(e.target.value); if (taken) onClearError(); }} error={taken ? t("pipelineNameTaken") : undefined} hint={<>{t("saveAsHintPre")}<code>{pipelineIdFor(name)}</code>{t("saveAsHintPost")}</>} />
+    {blocked && <p className="field-error">{t("saveAsBlocked")}</p>}{!taken && <ErrorNote error={error} />}
   </Dialog>;
 }
 

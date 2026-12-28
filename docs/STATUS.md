@@ -22,6 +22,7 @@ Every part below ended with an independent ACCEPT. Most were rejected at least o
 | Merge the user's own local branches, and the new merge step of every ticket | `merge-branches/sec-3.md`, `merge-branches/rev-3.md`, both round 7 | General and security reviews with reproductions; thousands of random merges compared with plain git; QA in Chromium with the demo harness |
 | MCP server for chats outside the app: requests that the user confirms | `mcp/sec-1.md`, `mcp/rev-1.md` | General and security reviews; QA with an installed copy, real Claude Code and Codex clients with throwaway configurations |
 | Model lists from each provider, the agent panel, and the model under each agent's name | `models/sec-1.md`, `models/rev-1.md` | General and security reviews; browser scripts with fake providers (`ui/e2e/models.mjs`, `agent-panel.mjs`); real lists from OpenCode Go and Claude Code |
+| Create agents and pipelines from zero, and set the default from the editor | `creators/rev-1.md` | General review with the demo service in Chromium; `ui/e2e/creators.mjs`; the blank work and research pipelines ran to the end with the demo harness |
 
 QA clicked these for real in the native window: add project, "Probar", merge apply, import apply, save an agent, and more than 20
 desktop notifications (dunst). Its report is `~/.cache/factory-graph-qa/report.md`. Screens changed after c21b9ec (chat proposals,
@@ -114,6 +115,11 @@ App and service:
 - If two providers of one agent offer a model with the same name, the hover text can name the wrong one of the two.
 - What is typed for a ticket's question is kept until the window closes, not after. After cancel and retry, or in a
   repeated "no provider available" question, the old unsent text can show again; it is never sent by itself.
+- Ids are cut at 32 characters, so two long names can collide: the message says that the name is taken and does not show the id. Nothing
+  is overwritten. A pipeline named like a built-in one gets a longer, general message.
+- A new blank pipeline opens with about 20 notes, almost all about agents it does not use; the useful one is easy to miss.
+- Starting from an existing pipeline does not copy how its pieces were arranged.
+- A blank merge pipeline was run only without a conflict that needs solving: the demo agent does not solve one.
 - In the pipeline editor the red return lines are drawn over their own labels.
 - Claude Code reports `opus` and not a version, so an agent set to `opus` shows "Opus" without a number.
 - A model list request has no upper limit in time if the provider sends its answer very slowly, or endless "100 Continue" answers: then

@@ -3,7 +3,7 @@ import { call, useBridge, useQuery } from "../api/client";
 import { useServiceStart } from "../api/serviceStart";
 import type { Project, TicketRow } from "../api/types.gen";
 import { AddProject } from "../screens/AddProject";
-import { Agents } from "../screens/Agents";
+import { Agents, NewAgent } from "../screens/Agents";
 import { Merge } from "../screens/Merge";
 import { NewTicket } from "../screens/NewTicket";
 import { Pipelines } from "../screens/Pipelines";
@@ -126,6 +126,7 @@ function Screen({ route, projects, loading, onAdd, error }: { route: Route; proj
   switch (route.at) {
     case "pipelines": return <Pipelines id={route.pipeline} />;
     case "agents": return <Agents id={route.agent} />;
+    case "new-agent": return <NewAgent />;
     case "settings": return <Settings />;
     case "welcome":
       if (loading) return <Skeleton lines={8} />;
@@ -171,7 +172,7 @@ function TopBar({ route, projects, loading, waiting, onAdd }: { route: Route; pr
       <Inbox tickets={waiting} projects={projects} />
       <nav className="tools" aria-label={t("appName")}>
         <a className="tool" href="#/pipelines" aria-current={route.at === "pipelines" ? "page" : undefined}><Icon name="pipe" />{t("navPipelines")}</a>
-        <a className="tool" href="#/agentes" aria-current={route.at === "agents" ? "page" : undefined}><Icon name="agents" />{t("navAgents")}</a>
+        <a className="tool" href="#/agentes" aria-current={route.at === "agents" || route.at === "new-agent" ? "page" : undefined}><Icon name="agents" />{t("navAgents")}</a>
         <a className="tool" href="#/ajustes" aria-current={route.at === "settings" ? "page" : undefined}><Icon name="gear" />{t("navSettings")}</a>
         <Button kind="quiet" small icon="moon" aria-label={t("toggleThemeAria")} title={t("toggleThemeTitle")} onClick={toggleTheme} />
       </nav>

@@ -1,5 +1,5 @@
 import { afterEach, describe, expect, it, vi } from "vitest";
-import { parse, recoverToStart } from "./route";
+import { format, parse, recoverToStart } from "./route";
 
 afterEach(() => vi.unstubAllGlobals());
 
@@ -11,5 +11,11 @@ describe("render error recovery", () => {
     expect(location.hash).toBe("#/");
     expect(parse(location.hash)).toEqual({ at: "welcome" });
     expect(reload).toHaveBeenCalledOnce();
+  });
+
+  it("keeps the new-agent route separate from an agent id", () => {
+    expect(parse("#/nuevo-agente")).toEqual({ at: "new-agent" });
+    expect(format({ at: "new-agent" })).toBe("#/nuevo-agente");
+    expect(parse("#/agentes/nuevo")).toEqual({ at: "agents", agent: "nuevo" });
   });
 });

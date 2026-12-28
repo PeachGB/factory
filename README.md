@@ -163,6 +163,12 @@ Stage names in a ticket and agent names in the editor show a short model name un
 
 Going from a pipeline to **Editar en Agentes** / **Edit in Agents** and back keeps the unsaved draft, the selected node and the zoom; the back button returns to the pipeline or ticket. The draft is removed after saving or discarding it.
 
+### Creating agents and pipelines
+
+**Nuevo agente** / **New agent** in **Agents** opens the agent form empty. Choosing the role fills in its models, limits, permissions and instructions, taken from the built-in agent of that role; what you already edited stays. The role sets the most that an agent may do, and the form shows both that limit and what this agent will do. Nothing is saved until **Crear** / **Create**.
+
+**Nueva pipeline** / **New pipeline** in **Pipelines** asks for a name, what it is for (work tickets, research or branch merges) and where to start: **En blanco** / **Blank**, the smallest pipeline that is valid for that purpose, or a copy of an existing one. It is saved and opens in the editor, where you add, connect and remove pieces; problems are listed as you go and lead to the piece. A work or merge pipeline always needs checks and a review. The default pipeline is used in projects added later: existing projects keep theirs until you change it in their settings.
+
 ## Use
 
 ```sh

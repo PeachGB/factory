@@ -1,0 +1,60 @@
+{
+  "work": {
+    "schema": 1,
+    "kind": "work",
+    "fixer": "build",
+    "limits": {"build_rounds": 3, "conflict_rounds": 2},
+    "nodes": [
+      {"id": "plan", "type": "agent", "agent": "lead", "optional": false},
+      {"id": "build", "type": "agent", "agent": "build", "optional": false},
+      {"id": "checks", "type": "checks"},
+      {"id": "review", "type": "agent", "agent": "review", "optional": false},
+      {"id": "integrate", "type": "integrate"}
+    ],
+    "edges": [
+      {"from": "plan", "on": "ok", "to": "build"},
+      {"from": "build", "on": "ok", "to": "checks"},
+      {"from": "checks", "on": "pass", "to": "review"},
+      {"from": "checks", "on": "fail", "to": "build"},
+      {"from": "review", "on": "accept", "to": "integrate"},
+      {"from": "review", "on": "reject", "to": "build"},
+      {"from": "integrate", "on": "conflict", "to": "build"}
+    ]
+  },
+  "research": {
+    "schema": 1,
+    "kind": "research",
+    "fixer": null,
+    "limits": {"build_rounds": 1, "conflict_rounds": 0},
+    "nodes": [
+      {"id": "investigate", "type": "agent", "agent": "researcher", "optional": false},
+      {"id": "report", "type": "report"}
+    ],
+    "edges": [
+      {"from": "investigate", "on": "ok", "to": "report"}
+    ]
+  },
+  "merge": {
+    "schema": 1,
+    "kind": "merge",
+    "fixer": "resolver",
+    "limits": {"build_rounds": 3, "conflict_rounds": 2},
+    "nodes": [
+      {"id": "merge", "type": "merge"},
+      {"id": "resolver", "type": "agent", "agent": "resolver", "optional": false},
+      {"id": "checks", "type": "checks"},
+      {"id": "review", "type": "agent", "agent": "review", "optional": false},
+      {"id": "integrate", "type": "integrate"}
+    ],
+    "edges": [
+      {"from": "merge", "on": "clean", "to": "checks"},
+      {"from": "merge", "on": "conflict", "to": "resolver"},
+      {"from": "resolver", "on": "ok", "to": "checks"},
+      {"from": "checks", "on": "pass", "to": "review"},
+      {"from": "checks", "on": "fail", "to": "resolver"},
+      {"from": "review", "on": "accept", "to": "integrate"},
+      {"from": "review", "on": "reject", "to": "resolver"},
+      {"from": "integrate", "on": "conflict", "to": "resolver"}
+    ]
+  }
+}

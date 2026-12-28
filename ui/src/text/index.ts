@@ -89,6 +89,7 @@ const es = {
   // agents
   agentsTitle: "Agentes",
   agentsIntro: "Cada agente tiene su rol, sus modelos y sus instrucciones. Los usan las pipelines de todos los proyectos.",
+  newAgent: "Nuevo agente",
   importAction: "Importar",
   needsReview: "hay que revisarlo",
   agentsBack: "Agentes",
@@ -96,6 +97,11 @@ const es = {
   descriptionLabel: "Descripción",
   descriptionHint: "Una línea sobre qué hace. No cambia sus instrucciones.",
   roleSummary: "Rol: {role}. Define qué entrega y hasta dónde puede llegar.",
+  roleLabel: "Rol",
+  roleChoose: "Elegí un rol",
+  roleCeiling: "Este rol permite como máximo: {access}.",
+  roleThisAgent: "Permisos de este agente: {access}.",
+  agentNameTaken: "Ya hay un agente con ese nombre",
   modelsHeading: "Modelos",
   modelsOrderHint: "En orden: si uno no está disponible, se usa el siguiente",
   escalationLabel: "Refuerzo, para cuando le rechazan el trabajo",
@@ -147,6 +153,22 @@ const es = {
   pipelineDefault: "por defecto",
   pipelineUnusable: "no se puede usar",
   pipelineUseDefault: "Usar por defecto en proyectos nuevos",
+  pipelineDefaultScope: "La pipeline por defecto se usa en los proyectos que agregues después. Los que ya tenés conservan la suya: se cambia en los ajustes de cada uno.",
+  pipelineDefaultUnsaved: "Guardá los cambios antes de usarla por defecto.",
+  pipelineDefaultErrors: "Corregí los errores antes de usarla por defecto.",
+  newPipeline: "Nueva pipeline",
+  newPipelineKindLabel: "¿Para qué sirve?",
+  pipelineKindWork: "Tickets de trabajo",
+  pipelineKindResearch: "Investigación",
+  pipelineKindMerge: "Merges de ramas",
+  pipelineKindWorkHelp: "Planifica, construye, revisa e integra el trabajo de un ticket.",
+  pipelineKindResearchHelp: "Investiga el repositorio y entrega un informe.",
+  pipelineKindMergeHelp: "Une ramas, resuelve conflictos y revisa antes de integrar.",
+  pipelineStartFrom: "Empezar desde",
+  pipelineBlank: "En blanco",
+  newPipelineIdHintPre: "Se guarda como ",
+  newPipelineIdHintPost: ". Después podés usarla en los proyectos.",
+  pipelineNameTaken: "Ya hay una pipeline con ese nombre",
   pipelineStagesOf: "Etapas de {name}",
   pipelineUndo: "Deshacer",
   pipelineArrange: "Acomodar",
@@ -162,7 +184,7 @@ const es = {
   saveAsNameLabel: "Nombre",
   saveAsHint: "Se guarda como {id}. Elegila después en los ajustes de cada proyecto.",
   saveAsBlocked: "Primero corregí lo que está marcado en el dibujo.",
-  generalHint: "Tocá una pieza para cambiarla o para agregar otra al lado. También podés arrastrar desde sus puntos para conectarlas.",
+  generalHint: "Elegí una pieza para agregar otra después, en paralelo, o cambiar su agente. También podés arrastrar desde sus puntos para conectarlas.",
   fixerLabel: "Quién arregla",
   fixerHint: "Recibe los conflictos, tus rechazos y los cambios que pedís.",
   buildRoundsLabel: "Vueltas de construcción",
@@ -1068,6 +1090,7 @@ const en: Record<MessageKey, string> = {
   providerUrlPlaceholder: "https://api.example.com/v1",
   agentsTitle: "Agents",
   agentsIntro: "Each agent has its role, models and instructions. All project pipelines use them.",
+  newAgent: "New agent",
   importAction: "Import",
   needsReview: "needs review",
   agentsBack: "Agents",
@@ -1075,6 +1098,11 @@ const en: Record<MessageKey, string> = {
   descriptionLabel: "Description",
   descriptionHint: "One line about what it does. It does not change its instructions.",
   roleSummary: "Role: {role}. Defines what it delivers and how far it can go.",
+  roleLabel: "Role",
+  roleChoose: "Choose a role",
+  roleCeiling: "This role allows at most: {access}.",
+  roleThisAgent: "This agent's permissions: {access}.",
+  agentNameTaken: "An agent with that name already exists",
   modelsHeading: "Models",
   modelsOrderHint: "In order: if one is unavailable, the next one is used",
   escalationLabel: "Backup, for when the work is rejected",
@@ -1125,6 +1153,22 @@ const en: Record<MessageKey, string> = {
   pipelineDefault: "default",
   pipelineUnusable: "can't be used",
   pipelineUseDefault: "Use as default for new projects",
+  pipelineDefaultScope: "The default pipeline is used in projects you add later. The ones you already have keep theirs: change it in each project's settings.",
+  pipelineDefaultUnsaved: "Save changes before using it as default.",
+  pipelineDefaultErrors: "Fix the errors before using it as default.",
+  newPipeline: "New pipeline",
+  newPipelineKindLabel: "What is it for?",
+  pipelineKindWork: "Work tickets",
+  pipelineKindResearch: "Research",
+  pipelineKindMerge: "Branch merges",
+  pipelineKindWorkHelp: "Plans, builds, reviews and integrates a ticket's work.",
+  pipelineKindResearchHelp: "Researches the repository and delivers a report.",
+  pipelineKindMergeHelp: "Merges branches, resolves conflicts and reviews before integrating.",
+  pipelineStartFrom: "Start from",
+  pipelineBlank: "Blank",
+  newPipelineIdHintPre: "Saved as ",
+  newPipelineIdHintPost: ". Then you can use it in projects.",
+  pipelineNameTaken: "A pipeline with that name already exists",
   pipelineStagesOf: "Stages of {name}",
   pipelineUndo: "Undo",
   pipelineArrange: "Tidy up",
@@ -1140,7 +1184,7 @@ const en: Record<MessageKey, string> = {
   saveAsNameLabel: "Name",
   saveAsHint: "Saved as {id}. Then pick it in each project's settings.",
   saveAsBlocked: "First fix what is marked in the drawing.",
-  generalHint: "Click a piece to change it or add another beside it. You can also drag from its handles to connect them.",
+  generalHint: "Choose a piece to add another after it, in parallel, or change its agent. You can also drag from its handles to connect them.",
   fixerLabel: "Who fixes",
   fixerHint: "Receives conflicts, your rejections and the changes you request.",
   buildRoundsLabel: "Build rounds",
@@ -2396,6 +2440,10 @@ export function createText(lang: Lang) {
     }
     return doc.description;
   };
+  const roleDescription = (role: string): string => {
+    const table = BUILTIN_DESCRIPTIONS[lang] as Record<string, string>;
+    return table[role] ?? "";
+  };
   const pipelineName = (doc: { id: string; name: string; builtin?: boolean }): string => {
     if (!doc.builtin) return doc.name;
     const table = BUILTIN_PIPELINES[lang];
@@ -2508,7 +2556,7 @@ export function createText(lang: Lang) {
   return {
     lang, t, roles, access, priority, template, severity, plural, approvalReviews, ago, lasted, tokens, clock, dateTime,
     ticketState, runState, roleName, accessName, priorityName, templateName, severityView, ticketTitle, pieceName,
-    outcomeName, whenName, stageState, question, builtinDescription, pipelineName, pipelineNodeLabel, agentDescription,
+    outcomeName, whenName, stageState, question, builtinDescription, roleDescription, pipelineName, pipelineNodeLabel, agentDescription,
     issueText, mergeReason, branchReason, errorText, backendText, handoverText,
   };
 }
