@@ -64,6 +64,11 @@ RequestState = Literal["pending", "confirmed", "discarded"]
 ProposalKind = Literal[
     "ticket.create", "ticket.change", "ticket.start", "ticket.cancel",
     "ticket.retry", "ticket.priority",
+    "ticket.interrupt", "ticket.answer", "ticket.reject",
+    "branch_merge.create", "branch_merge.renew", "branch_merge.discard",
+    "merge.prepare", "merge.discard",
+    "project.update", "project.pause", "project.remove",
+    "chat.set_model", "open",
 ]
 PipelineKind = Literal["work", "research", "merge"]
 BaseRole = Literal[
@@ -2072,7 +2077,7 @@ METHODS: dict[str, Method] = {
     "job.cancel": Method(JobCancelParams, JobCancelResult, (), True),
     "proposal.confirm": Method(
         ProposalConfirmParams, ProposalConfirmResult,
-        ("BAD_STATE", "INVALID_PARAMS"), True,
+        ("BAD_STATE", "INVALID_PARAMS", "CONFLICT", "MERGE", "INVALID_DOCUMENT", "REPO", "NOT_FOUND"), True,
     ),
     "proposal.dismiss": Method(
         ProposalDismissParams, ProposalDismissResult, (), True,

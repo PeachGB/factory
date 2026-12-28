@@ -272,6 +272,11 @@ function Priority({ ticket, reload }: { ticket: TicketDoc; reload: () => void })
   </select>;
 }
 
+/** A change requested now becomes a new ticket when the target already finished or is integrating. */
+export function late(ticket: Pick<TicketDoc, "state" | "stage">): boolean {
+  return ticket.state === "done" || ["commit", "sync", "integrate"].includes(ticket.stage ?? "");
+}
+
 function ChangeDialog({ ticket, onClose }: { ticket: TicketDoc; onClose: () => void }) {
   const { t } = useText();
   const [text, setText] = useState("");
@@ -279,7 +284,7 @@ function ChangeDialog({ ticket, onClose }: { ticket: TicketDoc; onClose: () => v
   const [moved, setMoved] = useState<string | null>(null);
   const act = useAction();
   const running = ticket.state === "running";
-  const late = ticket.state === "done" || ["commit", "sync", "integrate"].includes(ticket.stage ?? "");
+  const isLate = late(ticket);
   const send = () => void act.run(async () => {
     const result = await call("ticket.change", { id: ticket.id, text: text.trim(), now: running && when === "now" });
     if (result.predicted === "new_ticket" && result.ticket_id !== ticket.id) setMoved(result.ticket_id); else onClose();
@@ -288,14 +293,14 @@ function ChangeDialog({ ticket, onClose }: { ticket: TicketDoc; onClose: () => v
   return (
     <Dialog title={t("ticketRequestChangeTitle")} onClose={onClose} footer={<><Button onClick={onClose}>{t("back")}</Button><Button kind="primary" disabled={!text.trim()} busy={act.busy} onClick={send}>{t("ticketRequestSubmit")}</Button></>}>
       <TextArea label={t("ticketRequestChangeLabel")} autoFocus value={text} maxLength={20000} onChange={(e) => setText(e.target.value)} />
-      {late ? <p className="well">{ticket.state === "done" ? t("ticketRequestDoneLate") : t("ticketRequestIntegratingLate")}</p>
+      {isLate ? <p className="well">{ticket.state === "done" ? t("ticketRequestDoneLate") : t("ticketRequestIntegratingLate")}</p>
         : ticket.state === "needs_you" ? <p className="well">{t("ticketRequestWaiting")}</p>
         : running && <div className="stack" style={{ gap: 6 }}>
           <span className="field-label">{t("ticketRequestWhenLabel")}</span>
           <Segments label={t("ticketRequestWhenAria")} value={when} onChange={setWhen} options={[["later", t("ticketRequestWhenLater")], ["now", t("ticketRequestWhenNow")]]} />
           <p className="field-hint">{when === "later" ? t("ticketRequestLaterHint") : t("ticketRequestNowHint")}</p>
         </div>}
-      {!late && <p className="muted small">{t("ticketRequestRebuildHint")}</p>}
+      {!isLate && <p className="muted small">{t("ticketRequestRebuildHint")}</p>}
       <ErrorNote error={act.error} />
     </Dialog>
   );

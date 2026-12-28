@@ -501,6 +501,7 @@ def make_deps(
     truncated=False,
     redact=None,
     state_dir=None,
+    app_read=None,
 ):
     state = Path(state_dir) if state_dir is not None else tmp_path / "state"
     calls = []
@@ -522,6 +523,7 @@ def make_deps(
         redact=redact or (lambda text: text),
         diff=diff,
         checks=Checks(),
+        app_read=app_read,
     )
     return deps, state, calls
 
@@ -1512,6 +1514,44 @@ def test_mcp_read_works_through_relay_and_server(tmp_path):
     call = mcp["calls"][0]["result"]
     assert call["isError"] is False
     assert "alpha-mcp-text" in call["content"][0]["text"]
+
+
+def test_mcp_app_read_is_offered_only_when_provided(tmp_path):
+    seen = []
+
+    def app_read(arguments):
+        seen.append(arguments)
+        return '{"ok": true}'
+
+    fake = FakeClaude(tmp_path)
+    deps, _, _ = make_deps(tmp_path, app_read=app_read)
+    harness = make_harness(tmp_path, fake, deps)
+    request = make_request(
+        tmp_path, session_id="mcp-app-read", role="chat", output=Output.REPLY,
+    )
+    spec = success_spec({"text": "ok", "proposals": []})
+    spec["mcp_calls"] = [{
+        "name": "app_read", "arguments": {"what": "ticket", "id": "t-12345678"},
+    }]
+    fake.set_run(spec)
+    result = harness.run(request)
+    assert result.status is Status.OK
+    event = fake.run_events()[0]
+    allowed = event["argv"][event["argv"].index("--allowedTools") + 1]
+    assert allowed.split(",") == [
+        "mcp__factory__read_file", "mcp__factory__list_dir",
+        "mcp__factory__search", "mcp__factory__git_diff",
+        "mcp__factory__app_read",
+    ]
+    assert "mcp__factory__app_read" in event["system_prompt"]
+    mcp = fake.mcp_events()[0]["result"]
+    assert [tool["name"] for tool in mcp["tools_list"]["result"]["tools"]] == [
+        "read_file", "list_dir", "search", "git_diff", "app_read",
+    ]
+    call = mcp["calls"][0]["result"]
+    assert call["isError"] is False
+    assert '"ok": true' in call["content"][0]["text"]
+    assert seen == [{"what": "ticket", "id": "t-12345678"}]
 
 
 def test_mcp_write_works_with_write_access(tmp_path):

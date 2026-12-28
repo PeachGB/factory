@@ -127,6 +127,7 @@ function Screen({ route, projects, loading, onAdd, error }: { route: Route; proj
     case "pipelines": return <Pipelines id={route.pipeline} />;
     case "agents": return <Agents id={route.agent} />;
     case "new-agent": return <NewAgent />;
+    case "new-pipeline": return <Pipelines creating />;
     case "settings": return <Settings />;
     case "welcome":
       if (loading) return <Skeleton lines={8} />;
@@ -145,7 +146,7 @@ function Screen({ route, projects, loading, onAdd, error }: { route: Route; proj
   if (!projects) return error;
   if (!project) return <Empty title={t("projectGoneTitle")} action={<Button onClick={() => go({ at: "welcome" })}>{t("seeOthers")}</Button>} />;
   switch (route.at) {
-    case "project": return <ProjectHome project={project} />;
+    case "project": return <ProjectHome project={project} onAdd={onAdd} />;
     case "new": return <NewTicket project={project} />;
     case "ticket": return <Ticket project={project} id={route.ticket} />;
     case "merge": return <Merge project={project} />;
@@ -171,7 +172,7 @@ function TopBar({ route, projects, loading, waiting, onAdd }: { route: Route; pr
       </nav>
       <Inbox tickets={waiting} projects={projects} />
       <nav className="tools" aria-label={t("appName")}>
-        <a className="tool" href="#/pipelines" aria-current={route.at === "pipelines" ? "page" : undefined}><Icon name="pipe" />{t("navPipelines")}</a>
+        <a className="tool" href="#/pipelines" aria-current={route.at === "pipelines" || route.at === "new-pipeline" ? "page" : undefined}><Icon name="pipe" />{t("navPipelines")}</a>
         <a className="tool" href="#/agentes" aria-current={route.at === "agents" || route.at === "new-agent" ? "page" : undefined}><Icon name="agents" />{t("navAgents")}</a>
         <a className="tool" href="#/ajustes" aria-current={route.at === "settings" ? "page" : undefined}><Icon name="gear" />{t("navSettings")}</a>
         <Button kind="quiet" small icon="moon" aria-label={t("toggleThemeAria")} title={t("toggleThemeTitle")} onClick={toggleTheme} />

@@ -10,10 +10,6 @@ from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from typing import Any
 
-from pydantic import ValidationError
-
-from . import templates
-from .api.schema import METHODS, Issue
 from .db import now
 from .queue import StateError, TicketQueue
 
@@ -314,7 +310,9 @@ class ChatStore:
     def decide(
         self, proposal_id: int, state: str, *, params: Mapping[str, Any] | None = None, result: Any = None,
     ) -> dict[str, Any]:
-        _, thread_id, project_id = self.proposal(proposal_id)
+        proposal, thread_id, project_id = self.proposal(proposal_id)
+        if proposal["kind"] == "open":
+            raise StateError("this proposal only opens a screen; it is never decided")
         if state == "dismissed" and proposal_id in CONFIRMING:
             raise StateError("this proposal is being confirmed")
         with self.queue.transaction() as conn:
@@ -330,49 +328,3 @@ class ChatStore:
                 raise StateError("this proposal was already decided")
             self._event(conn, project_id, thread_id)
         return self.proposal(proposal_id)[0]
-
-
-
-
-# --- what a model may propose --------------------------------------------------
-
-PROPOSABLE = ("ticket.create", "ticket.change", "ticket.start", "ticket.cancel", "ticket.retry", "ticket.priority")
-
-
-def check_proposal(
-    kind: str, params: Mapping[str, Any], *, project_id: str, queue: TicketQueue,
-) -> tuple[dict[str, Any], list[Issue]]:
-    """The full params of the API method, and what is wrong with them. Runs when the reply arrives and
-    again on confirm, because the ticket may have moved and the user may have edited them."""
-    if kind not in PROPOSABLE:
-        return {}, [Issue(path="kind", code="not_proposable", message="Eso no se puede proponer.", severity="error")]
-    if kind == "ticket.create":
-        filled = {
-            "template": "feature", "fields": {}, "priority": "normal", "assumptions": [], "answers": [],
-            "start": False, **params, "project_id": project_id,
-        }
-        filled["answers"] = []        # the model never speaks as the user
-        filled.pop("client_key", None)
-    elif kind == "ticket.change":
-        filled = {"now": False, **params}
-    else:
-        filled = dict(params)
-    try:
-        model = METHODS[kind].params.model_validate(filled)
-    except ValidationError as exc:
-        return filled, [
-            Issue(path=".".join(map(str, e["loc"])) or "$", code=e["type"], message=e["msg"], severity="error")
-            for e in exc.errors()
-        ]
-    filled = model.model_dump(mode="json", exclude_none=True)
-    if kind == "ticket.create":
-        return filled, templates.validate(
-            filled["template"], filled["title"], filled["fields"],
-            assumptions=filled["assumptions"], answers=filled["answers"],
-        )
-    ticket = queue.get(filled["id"])
-    if ticket is None or ticket.project_id != project_id:
-        return filled, [Issue(path="id", code="not_found", message="Ese ticket no es de este proyecto.", severity="error")]
-    if kind == "ticket.change" and not filled["text"].strip():
-        return filled, [Issue(path="text", code="required", message="Falta decir qué cambia.", severity="error")]
-    return filled, []

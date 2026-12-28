@@ -245,6 +245,30 @@ the remaining commits; **Discard** cancels the ticket and deletes its result. Th
 never modified. A project can have up to 5 open branch merges, and one merge can include up to 10
 branches.
 
+## Ask for it in the project's chat
+
+The chat on the project page can prepare almost everything the project page does. It only prepares: each action comes as a card that
+shows what will happen, and nothing runs until you press its button. One press confirms one card.
+
+- **Tickets:** create, start, pause, cancel, retry, change the priority, request a change, answer an agent's question, and return a result
+  with comments.
+- **Merges:** merge your own branches, prepare that merge again or discard it, and prepare or discard the factory's merge.
+- **Project:** its settings, pause and resume, remove it from the app, and the model of the chat.
+
+A card names the commits, shows each setting before and after, and warns when a change removes a control or opens something: automatic mode,
+checks, commands, network, extra folders, or a pipeline with fewer reviews or approvals. If the branches to merge, the agent's question, the
+result, a project setting on the card or the chat's model changed since the card was prepared, it does not run: ask again. The other cards show the state as it is now. After an answer arrives, the buttons wait one second, so that a click does not land on a card that just moved.
+
+Some things the chat only opens, and you decide on their own screen: approving a result or accepting a merge (with the full diff), and whatever
+affects all projects or the app: agents, pipelines, skills, limits, providers, notifications and language. Keys are typed only in **Ajustes** / **Settings**; do not
+write one in the chat, because messages go to the model's provider.
+
+To answer, the chat's model reads the repository and the app's state for that project: settings (including the extra folders), tickets with their plans, results
+and diffs, branch names and their last commit titles, and how agents, skills and pipelines are set up. That goes to the provider of the chat's
+model. If you chose no model for the chat, it uses the chat agent's list, and when the first one is not available the next one gets the conversation: by default
+that is another provider. It is not given keys, provider addresses, the text of outside requests that you have not confirmed, or other projects. Stored keys are hidden in what it
+reads, but a key saved inside the repository itself is not reliably hidden.
+
 ## Use it from other chats
 
 `factory-graph mcp` runs a small stdio MCP server for chats outside the app. Register it in your

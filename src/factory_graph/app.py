@@ -255,6 +255,7 @@ class App:
         clock: Callable[[], float] | None = None,
         key_stores: Sequence[KeyStore] = (),
         prompts: Mapping[str, str] | None = None,
+        app_read: Callable[[Mapping[str, Any]], str] | None = None,
     ) -> None:
         """`config.roles` is keyed by whatever the graph looks agents up by: the nine roles, or the nodes
         of a ticket's own pipeline (assignment.py), and then `prompts` has their instructions."""
@@ -299,6 +300,7 @@ class App:
             diff=self._harness_diff,
             checks=_RoutingChecks(self),
             progress=self._progress,
+            app_read=app_read,
         )
         self._filter_harness, filter_providers = self._filter_for_harness(harness)
         self._providers = filter_providers

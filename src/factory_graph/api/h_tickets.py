@@ -140,17 +140,21 @@ def run_get(ctx: RequestContext, params: s.RunGetParams) -> Any:
     return found[0]
 
 
+def diff_branch(queue: TicketQueue, projects: Any, ticket: Ticket) -> str:
+    """The branch a ticket's diff is shown against: its merge destination or the integration branch."""
+    merge = queue.get_merge(ticket.id)
+    branch_merge = queue.get_branch_merge(ticket.id)
+    if merge is not None:
+        return merge.target_branch
+    if branch_merge is not None:
+        return branch_merge.target_branch
+    return projects.get(str(ticket.project_id)).doc.integration_branch
+
+
 @handler("ticket.diff")
 def ticket_diff(ctx: RequestContext, params: s.TicketDiffParams) -> Any:
     ticket = _ticket(ctx, params.id)
-    merge = ctx.context.queue.get_merge(ticket.id)
-    branch_merge = ctx.context.queue.get_branch_merge(ticket.id)
-    if merge is not None:
-        branch = merge.target_branch
-    elif branch_merge is not None:
-        branch = branch_merge.target_branch
-    else:
-        branch = ctx.context.projects.get(str(ticket.project_id)).doc.integration_branch
+    branch = diff_branch(ctx.context.queue, ctx.context.projects, ticket)
     diff = ctx.context.integration.ticket_diff(ticket, branch, path=params.path, max_chars=MAX_LIVE_DIFF)
     if diff is None:
         raise RpcError("NOT_FOUND", f"ticket {ticket.id} has no changes to show", what="diff", id=ticket.id)

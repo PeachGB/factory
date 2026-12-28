@@ -16,6 +16,8 @@ describe("render error recovery", () => {
   it("keeps the new-agent route separate from an agent id", () => {
     expect(parse("#/nuevo-agente")).toEqual({ at: "new-agent" });
     expect(format({ at: "new-agent" })).toBe("#/nuevo-agente");
+    expect(parse("#/nueva-pipeline")).toEqual({ at: "new-pipeline" });
+    expect(format({ at: "new-pipeline" })).toBe("#/nueva-pipeline");
     expect(parse("#/agentes/nuevo")).toEqual({ at: "agents", agent: "nuevo" });
   });
 });

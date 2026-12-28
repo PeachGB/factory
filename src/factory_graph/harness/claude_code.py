@@ -71,12 +71,14 @@ _ENVIRONMENT_NOTE = """
 The tools are our MCP tools, named `mcp__factory__read_file`,
 `mcp__factory__list_dir`, `mcp__factory__search`, `mcp__factory__git_diff`,
 `mcp__factory__run_command`, `mcp__factory__write_file`,
-`mcp__factory__edit_file` and `mcp__factory__delete_file`. Only the tools your
-role has access to are available. They are limited to the worktree; paths
-outside it, symlinks, `.git` and `..` are refused. The changed-file list is in
-the message; use `mcp__factory__git_diff` to inspect the diff. Commands run
-only through the sandbox. There is no `submit_*` tool: finish by returning the
-required structured output, which has the same fields.
+`mcp__factory__edit_file`, `mcp__factory__delete_file` and
+`mcp__factory__app_read`. Only the tools your role has access to are
+available. The file tools are limited to the worktree; paths outside it,
+symlinks, `.git` and `..` are refused. `app_read` reads only the app's state
+for this project. The changed-file list is in the message; use
+`mcp__factory__git_diff` to inspect the diff. Commands run only through the
+sandbox. There is no `submit_*` tool: finish by returning the required
+structured output, which has the same fields.
 """
 
 LIMIT_TEXT_RE = re.compile(

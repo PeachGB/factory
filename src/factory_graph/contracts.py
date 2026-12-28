@@ -192,6 +192,11 @@ class Preflight(_Strict):
 ProposalKind = Literal[
     "ticket.create", "ticket.change", "ticket.start",
     "ticket.cancel", "ticket.retry", "ticket.priority",
+    "ticket.interrupt", "ticket.answer", "ticket.reject",
+    "branch_merge.create", "branch_merge.renew", "branch_merge.discard",
+    "merge.prepare", "merge.discard",
+    "project.update", "project.pause", "project.remove",
+    "chat.set_model", "open",
 ]
 
 
@@ -437,6 +442,7 @@ class HarnessDeps:
     diff: Callable[[Path, str | None], DiffResult]   # (worktree, optional path), computed on our side
     checks: Checks                           # the sandboxed command runner
     progress: Callable[[Progress], None] = _no_progress
+    app_read: Callable[[Mapping[str, Any]], str] | None = None   # only the chat has it: reads the app, never writes
 
 
 class HarnessFactory(Protocol):

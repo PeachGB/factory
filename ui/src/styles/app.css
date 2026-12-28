@@ -55,7 +55,28 @@
 .chat-hello { margin: auto; text-align: center; display: flex; flex-direction: column; align-items: center; gap: var(--s3); color: var(--ink-2); max-width: 300px; }
 .message-user { align-self: flex-end; max-width: 85%; background: var(--blue-wash); padding: 8px 12px; border-radius: 10px 10px 2px 10px; }
 .message-factory { display: flex; flex-direction: column; gap: var(--s3); }
-.proposal { display: flex; flex-direction: column; gap: var(--s2); padding: var(--s3); border: 1px solid var(--blue); border-radius: 8px; }
+.proposal { display: flex; flex-direction: column; gap: var(--s2); padding: var(--s3); border: 1px solid var(--blue); border-radius: 8px; min-width: 0; }
+.proposal h3 { overflow-wrap: anywhere; }
+.proposal-fact { display: flex; flex-direction: column; gap: 4px; min-width: 0; }
+.proposal-text { min-width: 0; }
+.proposal-chat { display: flex; flex-direction: column; gap: 6px; padding-top: 4px; border-top: 1px solid var(--line); min-width: 0; }
+.proposal-sha { word-break: break-all; }
+.proposal-fromto, .proposal-diff { min-width: 0; overflow-wrap: anywhere; }
+.proposal-fromto { display: block; }
+.proposal-arrow { color: var(--ink-2); }
+.proposal-diff { list-style: none; display: flex; flex-direction: column; gap: 2px; padding: 0; margin: 0; }
+/* A line break in a check starts another command: it has to be seen as one. */
+.proposal-diff code { font-size: 12.5px; white-space: pre-wrap; }
+.proposal-add { background: var(--add); border-radius: 4px; padding: 1px 6px; }
+.proposal-del { background: var(--del); border-radius: 4px; padding: 1px 6px; }
+.proposal-branches { list-style: none; display: flex; flex-direction: column; gap: var(--s2); padding: 0; margin: 0; min-width: 0; }
+.proposal-branches li { min-width: 0; }
+.proposal-warn { display: flex; align-items: flex-start; gap: var(--s2); padding: 8px 10px; border: 1px solid var(--call); border-radius: 6px; background: var(--call-wash); min-width: 0; }
+.proposal-warn > .icon { margin-top: 2px; }
+.proposal-warn-danger { border-color: var(--bad); background: var(--bad-wash); }
+.proposal-stale { padding: 8px 10px; border: 1px solid var(--call); border-radius: 6px; background: var(--call-wash); }
+.proposal-decided { flex-wrap: wrap; align-items: center; }
+.proposal-plain { border-color: var(--line-2); }
 .chat-form { display: flex; gap: var(--s2); align-items: flex-end; padding: var(--s3); border-top: 1px solid var(--line); }
 .chat-form .textarea { min-height: 52px; max-height: 200px; field-sizing: content; }
 

@@ -3,12 +3,13 @@ from __future__ import annotations
 
 import asyncio
 import inspect
+from collections.abc import Mapping
 from typing import Any
 
 from pydantic import BaseModel, ValidationError
 
-from .. import templates
-from ..chat import CONFIRMING, ChatStore, JobRecord, check_proposal
+from .. import proposals, templates
+from ..chat import CONFIRMING, ChatStore, JobRecord
 from ..queue import StateError
 from .schema import (
     METHODS, ChatArchiveParams, ChatCreateParams, ChatMessagesParams, ChatSendParams, ChatSetModelParams,
@@ -137,6 +138,29 @@ async def _call(ctx: RequestContext, method: str, params: BaseModel) -> Any:
     ).model_dump(mode="json", by_alias=True)
 
 
+def _proposal_context(ctx: RequestContext, project_id: str, thread_id: str) -> proposals.Context:
+    core = ctx.context
+    return proposals.Context(
+        queue=core.queue, projects=core.projects, branches=core.branches, docs=core.docs,
+        config=core.config, project_id=project_id, thread_id=thread_id,
+    )
+
+
+def _stored_result(kind: str, result: Any) -> dict[str, Any]:
+    """Only what links a decided proposal to its ticket; never a whole document or a conversation id."""
+    if not isinstance(result, Mapping):
+        return {}
+    if kind == "ticket.create":
+        return {"id": result["id"]} if result.get("id") else {}
+    if kind == "ticket.change":
+        return {"id": result["ticket_id"]} if result.get("ticket_id") else {}
+    if result.get("ticket_id"):
+        return {"ticket_id": result["ticket_id"]}
+    if kind.startswith("ticket.") and result.get("id"):
+        return {"ticket_id": result["id"]}
+    return {}
+
+
 @handler("proposal.confirm")
 async def confirm(ctx: RequestContext, params: ProposalConfirmParams) -> Any:
     """Does what the API method does, once, with the params the user saw or edited."""
@@ -145,25 +169,37 @@ async def confirm(ctx: RequestContext, params: ProposalConfirmParams) -> Any:
     _confirming.add(params.id)
     try:
         store = ChatStore(ctx.context.queue)
-        proposal, _, project_id = await asyncio.to_thread(store.proposal, params.id)
+        proposal, thread_id, project_id = await asyncio.to_thread(store.proposal, params.id)
         if proposal["state"] != "pending":
             raise RpcError(
                 "BAD_STATE", "this proposal was already decided", state=proposal["state"], allowed=["pending"],
             )
         kind = proposal["kind"]
-        wanted, issues = await asyncio.to_thread(
-            check_proposal, kind, proposal["params"] if params.params is None else params.params,
-            project_id=project_id, queue=ctx.context.queue,
-        )
+        if kind == "open":
+            raise RpcError(
+                "BAD_STATE", "this proposal only opens a screen", state="pending", allowed=[],
+            )
+        context = _proposal_context(ctx, project_id, thread_id)
+        try:
+            wanted, issues = await asyncio.to_thread(
+                proposals.ready, kind, proposal["params"], params.params, context,
+            )
+        except proposals.Stale as exc:
+            raise RpcError("CONFLICT", "this proposal changed since it was prepared") from exc
         if issues:
             raise _invalid(issues)
-        extra = {"client_key": f"proposal-{params.id}"} if kind == "ticket.create" else {}
+        extra = (
+            {"client_key": f"proposal-{params.id}"} if kind in ("ticket.create", "branch_merge.create") else {}
+        )
         try:
             model = METHODS[kind].params.model_validate({**wanted, **extra})
-        except ValidationError as exc:      # check_proposal accepted the same values
+        except ValidationError as exc:      # ready accepted the same values
             raise RpcError("INVALID_PARAMS", "invalid params", issues=[]) from exc
         result = await _call(ctx, kind, model)
-        decided = await asyncio.to_thread(store.decide, params.id, "confirmed", params=wanted, result=result)
+        stored = proposals.edited_params(kind, proposal["params"], params.params)
+        decided = await asyncio.to_thread(
+            store.decide, params.id, "confirmed", params=stored, result=_stored_result(kind, result),
+        )
         return {"proposal": decided, "result": result}
     finally:
         _confirming.discard(params.id)

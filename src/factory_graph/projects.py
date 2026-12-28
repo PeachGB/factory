@@ -497,6 +497,10 @@ class ProjectStore:
                 )
         return issues
 
+    def validate(self, doc: ProjectDoc, config: Config | None = None) -> list[Issue]:
+        """The project's own rules for a document, without writing anything."""
+        return self._validate_doc(doc, self.store.config() if config is None else config)
+
     def _raise_bad_branch(self, doc: ProjectDoc) -> None:
         for field_name in ("integration_branch", "target_branch"):
             branch = getattr(doc, field_name)

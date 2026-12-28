@@ -19,18 +19,17 @@ import { isNameTaken, pipelineIdFor, starterPipeline, type PipelineKind } from "
 type EditorView = { selected: string | null; viewport: BoardViewport | null };
 const editorViews = new Map<string, EditorView>();
 
-export function Pipelines({ id }: { id: string | undefined }) {
+export function Pipelines({ id, creating = false }: { id?: string; creating?: boolean }) {
   const { t } = useText();
   const query = useQuery("pipeline.list", {}, (e) => e.kind === "document" || e.kind === "settings");
   const [importing, setImporting] = useState(false);
-  const [creating, setCreating] = useState(false);
   if (id) return <Edit key={id} id={id} />;
   return (
     <div className="pipe-list">
       <header className="row">
         <h1 className="grow">{t("pipelinesTitle")}</h1>
         <Button icon="import" onClick={() => setImporting(true)}>{t("importAction")}</Button>
-        <Button kind="primary" icon="plus" onClick={() => setCreating(true)}>{t("newPipeline")}</Button>
+        <Button kind="primary" icon="plus" onClick={() => go({ at: "new-pipeline" })}>{t("newPipeline")}</Button>
       </header>
       <Loaded query={query}>{({ pipelines, defaults }) => <>
         {(["work", "merge", "research"] as const).map((kind) => (
@@ -38,7 +37,7 @@ export function Pipelines({ id }: { id: string | undefined }) {
             {pipelines.filter((p) => p.kind === kind).map((p) => <Card key={p.id} p={p} isDefault={defaults[kind] === p.id} />)}
           </section>
         ))}
-        {creating && <NewPipelineDialog pipelines={pipelines} onClose={() => setCreating(false)} />}
+        {creating && <NewPipelineDialog pipelines={pipelines} onClose={() => go({ at: "pipelines" })} />}
       </>}</Loaded>
       {importing && <ImportDialog onClose={() => setImporting(false)} />}
     </div>
@@ -66,7 +65,6 @@ function NewPipelineDialog({ pipelines, onClose }: { pipelines: PipelineRow[]; o
       await call("pipeline.save", { doc, base_hash: null });
       clearDraft(id);
       toast(t("pipelineSaved", { name: name.trim() }));
-      onClose();
       go({ at: "pipelines", pipeline: id });
     } catch (reason) {
       setError(toApiError(reason));

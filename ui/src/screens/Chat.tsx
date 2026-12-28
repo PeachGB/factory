@@ -2,18 +2,18 @@ import { useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import { call, useAction, useQuery } from "../api/client";
 import { toApiError, type ApiError } from "../api/transport";
 import type { ChatMessage, Project, Proposal } from "../api/types.gen";
-import { format } from "../app/route";
-import { useText, visible } from "../text";
+import { useText } from "../text";
 import { Icon } from "../ui/Icon";
 import { RoleIcon } from "../ui/RoleIcon";
 import { applyDecidedProposals, mergeChatMessages, rememberMessages } from "./chatHistory";
 import { ChatCoordinator, hasGenerating, modelForProvider } from "./chatSession";
-import { Button, Tag, TextField } from "../ui/kit";
+import { Button, Tag } from "../ui/kit";
 import { Confirm, ErrorNote, Loaded, Skeleton } from "../ui/kit-extra";
 import { ModelPicker } from "../ui/ModelPicker";
 import { splitModel } from "../ui/modelName";
 import { ModelText } from "../ui/ModelText";
 import { useStill } from "../ui/useStill";
+import { ProposalCard } from "./ProposalCard";
 
 export function modelPick(ref: string, currentProvider: string, defaultModel: string): { provider: string; model: string; save: boolean } {
   const next = splitModel(ref);
@@ -21,7 +21,7 @@ export function modelPick(ref: string, currentProvider: string, defaultModel: st
   return { provider: next.provider, model, save: model !== "" };
 }
 
-export function Chat({ project }: { project: Project }) {
+export function Chat({ project, onAdd }: { project: Project; onAdd: () => void }) {
   const { t, dateTime } = useText();
   const id = project.doc.id;
   const threads = useQuery("chat.threads", { project_id: id }, (e) => e.kind === "chat" || e.kind === "job");
@@ -142,14 +142,15 @@ export function Chat({ project }: { project: Project }) {
         <ErrorNote error={modelAct.error} />
       </div>
       <ErrorNote error={send.error} />
-      <Loaded query={threads}>{() => <Thread key={current ?? "new"} project={project} thread={current} text={text} setText={setText} submit={submit} sendBusy={send.busy} sent={sent} modelReady={!!modelName.trim()} />}</Loaded>
+      <Loaded query={threads}>{() => <Thread key={current ?? "new"} project={project} thread={current} text={text} setText={setText} submit={submit} sendBusy={send.busy} sent={sent} modelReady={!!modelName.trim()} onAdd={onAdd} defaultModel={defaultModel} />}</Loaded>
     </aside>
   );
 }
 
-function Thread({ project, thread, text, setText, submit, sendBusy, sent, modelReady }: {
+function Thread({ project, thread, text, setText, submit, sendBusy, sent, modelReady, onAdd, defaultModel }: {
   project: Project; thread: string | null; text: string; setText: (value: string) => void;
   submit: (value?: string) => void; sendBusy: boolean; sent: number; modelReady: boolean;
+  onAdd: () => void; defaultModel: string;
 }) {
   const { t, backendText } = useText();
   const query = useQuery("chat.messages", thread ? { thread_id: thread, limit: 100 } : null, (e) => (e.kind === "chat" && e.data.thread_id === thread) || e.kind === "job");
@@ -233,7 +234,7 @@ function Thread({ project, thread, text, setText, submit, sendBusy, sent, modelR
         {query.loading && !messages.length && <Skeleton lines={3} />}
         {loadingOlder && <p className="muted small" role="status">{t("chatLoadingOlder")}</p>}
         {olderError && <ErrorNote error={olderError} retry={loadOlder} />}
-        {messages.map((m) => <Message key={m.id} m={m} project={project} still={still} onDecided={rememberDecided} />)}
+        {messages.map((m) => <Message key={m.id} m={m} project={project} still={still} onDecided={rememberDecided} onAdd={onAdd} defaultModel={defaultModel} />)}
         {thinking && <p className="row muted small" role="status"><Icon name="spin" />{t("chatThinking")}<Button kind="quiet" small disabled={!still} onClick={() => stop(job!.id)}>{t("chatStop")}</Button></p>}
         {job?.state === "failed" && <div className="notice notice-bad"><Icon name="warn" /><span className="grow wrap-anywhere small">{t("chatFailed")} {backendText(job.error ?? "")}</span>{lastUser && <Button small busy={sendBusy} onClick={() => submit(lastUser.text)}>{t("retry")}</Button>}</div>}
         <ErrorNote error={act.error} />
@@ -248,75 +249,16 @@ function Thread({ project, thread, text, setText, submit, sendBusy, sent, modelR
   );
 }
 
-function Message({ m, project, still, onDecided }: { m: ChatMessage; project: Project; still: boolean; onDecided: (proposal: Proposal) => void }) {
+function Message({ m, project, still, onDecided, onAdd, defaultModel }: {
+  m: ChatMessage; project: Project; still: boolean; onDecided: (proposal: Proposal) => void;
+  onAdd: () => void; defaultModel: string;
+}) {
   const { t } = useText();
   return (
     <article className={`message message-${m.author}`}>
       <span className="sr-only">{m.author === "user" ? t("chatYou") : t("chatFactory")}</span>
       {m.author === "user" ? <p className="wrap-anywhere selectable" style={{ whiteSpace: "pre-wrap" }}>{m.text}</p> : <ModelText>{m.text}</ModelText>}
-      {m.proposals.map((p) => <ProposalCard key={p.id} p={p} project={project} still={still} onDecided={onDecided} />)}
+      {m.proposals.map((p) => <ProposalCard key={p.id} p={p} project={project} still={still} onDecided={onDecided} onAdd={onAdd} defaultModel={defaultModel} />)}
     </article>
-  );
-}
-
-function ProposalCard({ p, project, still, onDecided }: { p: Proposal; project: Project; still: boolean; onDecided: (proposal: Proposal) => void }) {
-  const { t, priorityName, templateName, ticketTitle } = useText();
-  const act = useAction();
-  const params = p.params as { title?: string; template?: string; priority?: string; fields?: Record<string, unknown>; assumptions?: string[]; text?: string; id?: string; start?: boolean; now?: boolean };
-  const [title, setTitle] = useState(params.title ?? "");
-  const pending = p.state === "pending";
-  const target = useQuery("ticket.get", params.id ? { id: params.id } : null);
-  const made = p.result as { id?: string; ticket_id?: string } | null | undefined;
-  const madeId = typeof made?.id === "string" ? made.id : typeof made?.ticket_id === "string" ? made.ticket_id : params.id;
-  const confirm = () => void act.run(async () => {
-    const answer = await call("proposal.confirm", { id: p.id, params: params.title !== undefined && title !== params.title ? { ...p.params, title } : null });
-    onDecided(answer.proposal);
-  });
-  const dismiss = () => void act.run(async () => {
-    onDecided(await call("proposal.dismiss", { id: p.id }));
-  });
-  const what = (kind: Proposal["kind"]): [string, string] => {
-    switch (kind) {
-      case "ticket.create": return [t("proposalCreate"), t("proposalCreateAction")];
-      case "ticket.change": return [t("proposalChange"), t("proposalChangeAction")];
-      case "ticket.start": return [t("proposalStart"), t("proposalStartAction")];
-      case "ticket.cancel": return [t("proposalCancel"), t("proposalCancelAction")];
-      case "ticket.retry": return [t("proposalRetry"), t("proposalRetryAction")];
-      case "ticket.priority": return [t("proposalPriority"), t("proposalPriorityAction")];
-    }
-  };
-  const fieldLabel = (key: string) => {
-    switch (key) {
-      case "description": return t("fieldDescription");
-      case "acceptance": return t("fieldAcceptance");
-      case "motivation": return t("fieldMotivation");
-      case "context": return t("fieldContext");
-      case "actual": return t("fieldActual");
-      case "expected": return t("fieldExpected");
-      case "steps": return t("fieldSteps");
-      case "target": return t("fieldTarget");
-      case "question": return t("fieldQuestion");
-      case "hypotheses": return t("fieldHypotheses");
-      case "scope": return t("fieldScope");
-      default: return key;
-    }
-  };
-  const stateText = [params.template && templateName(params.template), params.priority && t("proposalPrioritySummary", { priority: priorityName(params.priority) }), params.start && t("proposalStartNow"), params.now && t("proposalInterruptNow")].filter(Boolean).join(", ");
-  return (
-    <section className="proposal" aria-label={what(p.kind)[0]}>
-      <h3>{what(p.kind)[0]}</h3>
-      {params.id && <p className="wrap-anywhere">«{target.data ? visible(ticketTitle(target.data.ticket.title, target.data.ticket.kind)) : params.id}»</p>}
-      {params.title !== undefined && (pending ? <TextField label={t("proposalTitleLabel")} value={title} onChange={(e) => setTitle(e.target.value)} hint={visible(title) !== title ? <span className="wrap-anywhere">{visible(title)}</span> : undefined} /> : <p><strong className="wrap-anywhere">{visible(params.title)}</strong></p>)}
-      <p className="small muted">{stateText}</p>
-      {params.text && <p className="well wrap-anywhere">{visible(params.text)}</p>}
-      {Object.entries(params.fields ?? {}).map(([k, v]) => (Array.isArray(v) ? v.length > 0 : !!v) && (
-        <div key={k}><p className="field-label">{fieldLabel(k)}</p>{Array.isArray(v) ? <ul className="bullets">{v.map((x, i) => <li key={i} className="wrap-anywhere">{visible(String(x))}</li>)}</ul> : <p className="wrap-anywhere" style={{ whiteSpace: "pre-wrap" }}>{visible(String(v))}</p>}</div>
-      ))}
-      {!!params.assumptions?.length && <div><p className="field-label">{t("proposalAssumptions")}</p><ul className="bullets">{params.assumptions.map((a, i) => <li key={i} className="wrap-anywhere">{visible(a)}</li>)}</ul></div>}
-      {pending ? <div className="row"><Button small kind="primary" busy={act.busy} disabled={!still} onClick={confirm}>{what(p.kind)[1]}</Button><Button small kind="quiet" disabled={act.busy || !still} onClick={dismiss}>{t("proposalDismiss")}</Button></div>
-        : p.state === "confirmed" ? <p className="row"><Tag tone="ok" icon="check">{t("proposalDone")}</Tag>{madeId && <a href={format({ at: "ticket", project: project.doc.id, ticket: madeId })}>{t("viewTicket")}</a>}</p>
-        : <Tag icon="cross">{t("proposalDiscarded")}</Tag>}
-      <ErrorNote error={act.error} />
-    </section>
   );
 }

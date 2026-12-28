@@ -23,6 +23,7 @@ Every part below ended with an independent ACCEPT. Most were rejected at least o
 | MCP server for chats outside the app: requests that the user confirms | `mcp/sec-1.md`, `mcp/rev-1.md` | General and security reviews; QA with an installed copy, real Claude Code and Codex clients with throwaway configurations |
 | Model lists from each provider, the agent panel, and the model under each agent's name | `models/sec-1.md`, `models/rev-1.md` | General and security reviews; browser scripts with fake providers (`ui/e2e/models.mjs`, `agent-panel.mjs`); real lists from OpenCode Go and Claude Code |
 | Create agents and pipelines from zero, and set the default from the editor | `creators/rev-1.md` | General review with the demo service in Chromium; `ui/e2e/creators.mjs`; the blank work and research pipelines ran to the end with the demo harness |
+| More actions in the project's chat: cards with facts and warnings, and buttons that open a screen | `chat-all/sec-1.md`, `chat-all/sec-2.md`, `chat-all/rev-1.md` | General and security reviews; `ui/e2e/chat.mjs`; every kind went from a real proposal to its effect in Chromium with the demo service |
 
 QA clicked these for real in the native window: add project, "Probar", merge apply, import apply, save an agent, and more than 20
 desktop notifications (dunst). Its report is `~/.cache/factory-graph-qa/report.md`. Screens changed after c21b9ec (chat proposals,
@@ -44,7 +45,9 @@ OpenCode Go. Claude Code as builder was one single role call, not a ticket.
 - Heavy load, a dependency audit, git versions other than 2.56.1, and other file systems.
 - A branch merge with real models, or in the native window: only the demo harness and Chromium.
 - The project chat was tested with real models (glm-5.3 and Claude Haiku, 28 Dec 2026) up to a ticket created and a change requested
-  from its buttons, in Chromium. Not tested: what the agents then do with them, and the native window.
+  from its buttons, in Chromium. With glm-5.3, nine more requests, by the service's API: pause, merge two branches, change the
+  settings and remove the project (all confirmed), four that only open a screen, and a file that tries to steer it, which it refused. Not
+  tested: what the agents then do with them, the new cards with a real model in the window, the other new actions, and the native window.
 - The model list of the Anthropic API with a real key, and the model list and agent panel in the native window.
 - The model shown under an agent when a real provider reaches its limit: only with the demo harness.
 - The MCP server with a real model that calls its tools, with OpenCode as the client, and its cards in the native window.
@@ -127,7 +130,19 @@ App and service:
 - Smaller points of the model lists (`models/sec-1.md`): if a provider's address and key are both replaced within the instant between
   reading one and the other, the new key goes to the old address; the HTTP library would log a provider's status line at log level
   INFO, which the service does not use; a very long list (270,000 names) costs a few seconds of processor before it is cut at 2,000.
-- The one-second wait of the chat's buttons has no automatic test; it was measured by hand in Chromium.
+- Chat: with more than 500 branches it can say that an older one does not exist; some git errors show its model the folder of the
+  repository; a badly malformed proposal loses the whole answer.
+- The reviews and approvals that a new pipeline loses are read when the card is prepared: if you edit that pipeline before pressing the
+  button, the card does not show the new loss. Removing a project with a running ticket, or changing the integration branch with tickets half
+  done, is refused with a general message.
+- Text being written in the chat box is lost when leaving the project page.
+- With two windows open, a card decided in one shows in the other the text edited there, not the one that was sent.
+- Chat cards: a project name with line breaks can look like one more row; two names in Hebrew or Arabic are drawn in the opposite order;
+  letters that look alike are not marked (nor in the rest of the app); a change to a merge ticket does not say that it makes a new one.
+- `read_file` cuts a file into pages before hiding stored keys, so part of a key saved in the repository can reach a model's provider. The
+  ticket texts in each chat message are cut at 1,500 characters before hiding keys, with the same effect for a key right at the cut.
+- The card that takes the chat back to its default model names only the first model of the chat agent, not the next one, which can be from
+  another provider.
 - If a change confirmed in the chat ends up in a new ticket, the chat still names the old one; the new one is in its ticket list.
 - The chat reads every change that a ticket has waiting, with no limit on how many.
 - Some texts from the service are still in English ("abandoned by user").

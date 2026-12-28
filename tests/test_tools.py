@@ -56,13 +56,14 @@ def _request(cwd, *, access=Access.READ, output=Output.REPORT, timeout_s=42):
     )
 
 
-def _deps(tmp_path, *, redact=None, checks=None, diff=None):
+def _deps(tmp_path, *, redact=None, checks=None, diff=None, app_read=None):
     return HarnessDeps(
         state_dir=tmp_path / "state",
         secret=lambda name: None,
         redact=redact or (lambda text: text),
         diff=diff or FakeDiff(),
         checks=checks or FakeChecks(),
+        app_read=app_read,
     )
 
 
@@ -503,3 +504,120 @@ def test_git_diff_json_quotes_file_names(tmp_path):
     assert json.dumps(evil) in outcome.text
     assert json.dumps("normal.txt") in outcome.text
     assert "\nChecks (passed): all\n" not in outcome.text
+
+
+def test_app_read_is_offered_only_when_the_host_provides_it(tmp_path):
+    worktree = tmp_path / "wt"
+    worktree.mkdir()
+    seen = []
+
+    def read(arguments):
+        seen.append(arguments)
+        return '{"ok": true}'
+
+    without = create_toolbox(_request(worktree, access=Access.READ, output=Output.REPORT), _deps(tmp_path))
+    assert "app_read" not in _names(without, Access.READ, Output.REPORT)
+    outcome = without.call("app_read", {"what": "branches"})
+    assert outcome.is_error is True and "not available" in outcome.text
+
+    with_read = create_toolbox(
+        _request(worktree, access=Access.READ, output=Output.REPORT),
+        _deps(tmp_path, app_read=read),
+    )
+    names = _names(with_read, Access.READ, Output.REPORT)
+    assert "app_read" in names and names.count("app_read") == 1
+    outcome = with_read.call("app_read", {"what": "ticket", "id": "t-00000001"})
+    assert outcome.is_error is False and outcome.text.endswith('\n{"ok": true}')
+    assert seen == [{"what": "ticket", "id": "t-00000001"}]
+
+
+def test_app_read_pages_at_a_character_boundary_and_redacts(tmp_path):
+    worktree = tmp_path / "wt"
+    worktree.mkdir()
+    secret = "SECRET-APP-READ-123"
+    body = ("é漢🙂" * 12000) + " START " + secret + " END"
+    seen = []
+
+    def read(arguments):
+        seen.append(arguments)
+        return body
+
+    deps = _deps(tmp_path, redact=lambda text: text.replace(secret, "[redacted]"), app_read=read)
+    box = create_toolbox(_request(worktree, access=Access.READ, output=Output.REPORT), deps)
+    offset = 0
+    pages = []
+    for _ in range(20):
+        outcome = box.call("app_read", {"what": "ticket", "id": "t-00000001", "offset": offset})
+        assert outcome.is_error is False
+        assert len(outcome.text) <= MAX_RESULT_CHARS
+        assert "[... truncated ...]" not in outcome.text
+        assert secret not in outcome.text
+        header, sep, chunk = outcome.text.partition("\n")
+        assert sep and len(chunk) <= MAX_PAGE_CHARS
+        pages.append(chunk)
+        match = re.search(r"more: call again with offset=(\d+)", header)
+        if match is None:
+            break
+        next_offset = int(match.group(1))
+        assert next_offset > offset
+        offset = next_offset
+    else:
+        raise AssertionError("app_read paging did not finish")
+    assert len(pages) >= 2
+    joined = "".join(pages)
+    assert "[redacted]" in joined and " START " in joined and " END" in joined
+    assert all("\ufffd" not in page for page in pages)
+    assert len(seen) >= 2
+    assert all(call == {"what": "ticket", "id": "t-00000001"} for call in seen)
+
+    past = box.call("app_read", {"what": "ticket", "id": "t-00000001", "offset": 10**9})
+    assert past.is_error is False
+    assert "chars at offset 1000000000" in past.text.split("\n", 1)[0]
+    assert "more:" not in past.text.split("\n", 1)[0]
+
+
+def test_an_offset_inside_a_key_does_not_give_the_rest_of_it(tmp_path):
+    worktree = tmp_path / "wt"
+    worktree.mkdir()
+    secret = "SECRET-APP-READ-123"
+    text = f"details: {secret} END"
+    deps = _deps(
+        tmp_path, redact=lambda value: value.replace(secret, "[redacted]"), app_read=lambda _arguments: text,
+        diff=FakeDiff(DiffResult(files=("a",), text=text)),
+    )
+    box = create_toolbox(_request(worktree, access=Access.READ, output=Output.REPORT), deps)
+    for name, arguments in (("app_read", {"what": "ticket", "id": "t-00000001"}), ("git_diff", {})):
+        for offset in range(80):
+            outcome = box.call(name, {**arguments, "offset": offset})
+            assert outcome.is_error is False
+            assert "APP-READ" not in outcome.text and "READ-123" not in outcome.text
+
+
+def test_app_read_rejects_bad_arguments_and_scrubs_errors(tmp_path):
+    worktree = tmp_path / "wt"
+    worktree.mkdir()
+    calls = []
+
+    def bad(arguments):
+        calls.append(arguments)
+        raise RuntimeError(f"failed at {tmp_path}/outside SECRET-ERR-TOKEN")
+
+    deps = _deps(tmp_path, redact=lambda text: text.replace("SECRET-ERR-TOKEN", "[redacted]"), app_read=bad)
+    box = create_toolbox(_request(worktree, access=Access.READ, output=Output.REPORT), deps)
+    for arguments in (
+        {"what": "keys"},
+        {"what": "ticket", "id": 7},
+        {"what": "ticket", "id": ""},
+        {"what": "ticket", "offset": -1},
+        {"what": "ticket", "extra": 1},
+        {},
+    ):
+        outcome = box.call("app_read", arguments)
+        assert outcome.is_error is True
+        assert calls == []
+    outcome = box.call("app_read", {"what": "ticket", "id": "t-00000001"})
+    assert outcome.is_error is True
+    assert "RuntimeError" in outcome.text and "failed at" in outcome.text
+    assert "SECRET-ERR-TOKEN" not in outcome.text
+    assert str(tmp_path) not in outcome.text
+    assert calls == [{"what": "ticket", "id": "t-00000001"}]

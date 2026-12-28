@@ -1083,7 +1083,7 @@ export interface PromptText {
 
 export interface Proposal {
   id: number;
-  kind: "ticket.create" | "ticket.change" | "ticket.start" | "ticket.cancel" | "ticket.retry" | "ticket.priority";
+  kind: "ticket.create" | "ticket.change" | "ticket.start" | "ticket.cancel" | "ticket.retry" | "ticket.priority" | "ticket.interrupt" | "ticket.answer" | "ticket.reject" | "branch_merge.create" | "branch_merge.renew" | "branch_merge.discard" | "merge.prepare" | "merge.discard" | "project.update" | "project.pause" | "project.remove" | "chat.set_model" | "open";
   params: Record<string, unknown>;
   result?: unknown | null;
   state: "pending" | "confirmed" | "dismissed";
@@ -1105,7 +1105,7 @@ export interface ProposalDismissParams {
 
 export interface ProposalDismissResult {
   id: number;
-  kind: "ticket.create" | "ticket.change" | "ticket.start" | "ticket.cancel" | "ticket.retry" | "ticket.priority";
+  kind: "ticket.create" | "ticket.change" | "ticket.start" | "ticket.cancel" | "ticket.retry" | "ticket.priority" | "ticket.interrupt" | "ticket.answer" | "ticket.reject" | "branch_merge.create" | "branch_merge.renew" | "branch_merge.discard" | "merge.prepare" | "merge.discard" | "project.update" | "project.pause" | "project.remove" | "chat.set_model" | "open";
   params: Record<string, unknown>;
   result?: unknown | null;
   state: "pending" | "confirmed" | "dismissed";

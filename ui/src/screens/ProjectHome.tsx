@@ -17,7 +17,7 @@ import { ProjectRequests } from "./Requests";
 const RANK = { high: 0, normal: 1, low: 2 };
 const CHANGES_ROWS = new Set(["created", "claimed", "needs_you", "answered", "released", "done", "failed", "cancelled", "cancel_requested", "new_generation", "stage", "change", "ticket", "retried", "priority", "started", "interrupted", "warning"]);
 
-export function ProjectHome({ project }: { project: Project }) {
+export function ProjectHome({ project, onAdd }: { project: Project; onAdd: () => void }) {
   const { t, errorText, issueText } = useText();
   const id = project.doc.id;
   const list = useQuery("ticket.list", { project_id: id, limit: 200 }, (e) => CHANGES_ROWS.has(e.kind));
@@ -46,7 +46,7 @@ export function ProjectHome({ project }: { project: Project }) {
         <ProjectRequests project={project} />
         <Loaded query={list} lines={6}>{({ tickets }) => <Queue project={project} tickets={tickets} manual={manual} />}</Loaded>
       </section>
-      <Chat project={project} />
+      <Chat project={project} onAdd={onAdd} />
       {merging && <MergeBranchesDialog project={project} onClose={() => setMerging(false)} />}
     </div>
   );

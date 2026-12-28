@@ -144,6 +144,15 @@ def _control_kinds(
     return result
 
 
+def lost_control_kinds(
+    old_doc: PipelineDoc, new_doc: PipelineDoc, agents: dict[str, AgentDoc],
+) -> list[str]:
+    """The kinds of control (approval, review, qa, security) the old pipeline required and the new one does not."""
+    before = set(_required_controls(old_doc, agents).values())
+    after = set(_required_controls(new_doc, agents).values())
+    return [kind for kind in ("approval", "review", "qa", "security") if kind in before and kind not in after]
+
+
 def _lost_controls(
     pipeline: str, old_doc: PipelineDoc, new_doc: PipelineDoc,
     old_agents: dict[str, AgentDoc], new_agents: dict[str, AgentDoc],

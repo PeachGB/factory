@@ -9,13 +9,13 @@ from typing import Any
 
 import pytest
 
-from factory_graph import chat, jobs
+from factory_graph import chat, jobs, proposals
 from factory_graph.api import h_chat, server
-from factory_graph.api.schema import METHODS
+from factory_graph.api.schema import METHODS, ProjectDoc
 from factory_graph.api.server import HANDLERS, RpcError
 from factory_graph import docstore
 from factory_graph.api.errors import translate
-from factory_graph.chat import ChatStore, UnknownError, check_proposal
+from factory_graph.chat import ChatStore, UnknownError
 from factory_graph.queue import StateError, TicketQueue
 
 TICKET = {"template": "feature", "title": "Exportar CSV", "fields": {"description": "Botón de exportar"}}
@@ -92,9 +92,19 @@ def test_archived_and_foreign_threads(store: ChatStore) -> None:
         store.messages("c-nope")
 
 
+def proposal_context(queue: TicketQueue, **more: Any) -> proposals.Context:
+    return proposals.Context(
+        queue=queue, projects=more.get("projects"), branches=more.get("branches"),
+        docs=more.get("docs"), config=more.get("config", types.SimpleNamespace(providers={})),
+        project_id=more.get("project_id", "web"), thread_id=more.get("thread_id", "c-00000000"),
+    )
+
+
 def test_check_proposal_fills_defaults_and_refuses_everything_else(queue: TicketQueue) -> None:
+    context = proposal_context(queue)
+
     def check(kind: str, params: dict) -> tuple[dict, set[str]]:
-        filled, issues = check_proposal(kind, params, project_id="web", queue=queue)
+        filled, issues = proposals.prepare(kind, params, context)
         return filled, {i.path for i in issues}
 
     filled, issues = check("ticket.create", {**TICKET, "project_id": "other", "client_key": "x"})
@@ -105,7 +115,7 @@ def test_check_proposal_fills_defaults_and_refuses_everything_else(queue: Ticket
     assert not issues and filled["answers"] == []
     assert check("ticket.create", {"title": "x"})[1] == {"fields.description"}
     assert check("ticket.create", {**TICKET, "checks": ["rm -rf /"]})[1] == {"checks"}
-    for kind in ("ticket.approve", "ticket.answer", "merge.apply", "key.set", "project.update"):
+    for kind in ("ticket.approve", "ticket.update", "merge.apply", "key.set", "open-url"):
         assert check(kind, {})[1] == {"kind"}
     mine = queue.add("A", project_id="web")
     foreign = queue.add("B", project_id="api")
@@ -127,6 +137,7 @@ class Api:
         projects = types.SimpleNamespace(get=self._project)
         context = types.SimpleNamespace(
             queue=queue, scheduler=scheduler, projects=projects,
+            branches=types.SimpleNamespace(), docs=types.SimpleNamespace(),
             config=types.SimpleNamespace(providers={"opencode-go": object(), "claude-code": object()}),
         )
         self.ctx = server.RequestContext(server=None, connection=None, context=context)  # type: ignore[arg-type]
@@ -251,7 +262,7 @@ def test_confirm_checks_edited_params_and_a_failure_leaves_it_pending(
 
     monkeypatch.setitem(HANDLERS, "ticket.create", create)
     thread = store.create_thread("web")["id"]
-    params, _ = check_proposal("ticket.create", TICKET, project_id="web", queue=queue)
+    params, _ = proposals.prepare("ticket.create", TICKET, proposal_context(queue))
     answered(store, thread, "Exportá", [("ticket.create", params)])
     proposal = store.messages(thread)[-1]["proposals"][0]["id"]
     with pytest.raises(RpcError) as error:
@@ -320,14 +331,17 @@ def test_archiving_a_generating_thread_cancels_its_job(api: Api, store: ChatStor
 
 def test_dropped_proposal_note_follows_language(tmp_path: Path) -> None:
     queue = TicketQueue(tmp_path / "state")
+    context = proposal_context(queue)
     output = {"text": "Hola", "proposals": [{"kind": "nope", "params_json": "{}"}]}
-    es, _ = jobs._chat_reply(output, queue, "web", "es")
-    en, _ = jobs._chat_reply(output, queue, "web", "en")
-    assert es.endswith("(Descarté una propuesta que no se podía aplicar.)")
-    assert en.endswith("(Dropped a proposal that could not be applied.)")
+    es, _ = jobs._chat_reply(output, queue, "web", "es", context=context)
+    en, _ = jobs._chat_reply(output, queue, "web", "en", context=context)
+    assert es.endswith("(Descarté una propuesta que no se podía aplicar: esa acción no se puede proponer.)")
+    assert en.endswith("(Dropped a proposal that could not be applied: that action cannot be proposed.)")
 
 
-def test_the_model_reads_what_became_of_its_proposals(store: ChatStore, queue: TicketQueue) -> None:
+def test_the_model_reads_what_became_of_its_proposals(
+    store: ChatStore, queue: TicketQueue, tmp_path: Path,
+) -> None:
     thread = store.create_thread("web")["id"]
     made = queue.add("Exportar CSV", project_id="web").id
     answered(store, thread, "Creá un ticket", [("ticket.create", TICKET)])
@@ -341,8 +355,35 @@ def test_the_model_reads_what_became_of_its_proposals(store: ChatStore, queue: T
     store.decide(change["id"], "confirmed", result={"ticket_id": made})
     store.decide(priority["id"], "dismissed")
     _, job_id = store.send(thread, "¿Cómo está?")
-    project = types.SimpleNamespace(id="web", name="Web", mode="manual", checks=[])
-    task = jobs.chat_task(store, queue, store.job(job_id), project)
+    project = ProjectDoc(
+        schema=1, id="web", name="Web", repo="/tmp/web", mode="manual", checks=[],
+        extra_ro_paths=[], integration_branch="factory/integration",
+        pipeline="default", research_pipeline="research", devops_pipeline="merge", try_network=False,
+    )
+    from factory_graph import config as config_module
+    from factory_graph.branchdesk import BranchDesk
+    from factory_graph.docstore import DocStore
+    from factory_graph.integration import Integration
+    from factory_graph.projects import ProjectStore
+
+    env = {
+        "HOME": str(tmp_path / "home"), "XDG_CONFIG_HOME": str(tmp_path / "config"),
+        "XDG_STATE_HOME": str(tmp_path / "state"), "XDG_RUNTIME_DIR": str(tmp_path / "run"),
+        "PATH": "/usr/bin:/bin", "LANG": "C.UTF-8",
+    }
+    for name in ("home", "config", "run"):
+        (tmp_path / name).mkdir(exist_ok=True)
+    (tmp_path / "run").chmod(0o700)
+    config = config_module.load(None, env)
+    config_dir = tmp_path / "config" / "factory-graph"
+    config_dir.mkdir(exist_ok=True)
+    docs = DocStore(config_dir, lambda: config)
+    integration = Integration(tmp_path / "state")
+    context = proposals.Context(
+        queue=queue, projects=ProjectStore(docs, queue), branches=BranchDesk(queue, integration),
+        docs=docs, config=config, project_id="web", thread_id=thread,
+    )
+    task = jobs.chat_task(store, queue, store.job(job_id), project, context=context)
 
     def section(title: str) -> Any:
         return json.loads(task.split(f"## {title}\n\n")[1].split("\n\n## ")[0])

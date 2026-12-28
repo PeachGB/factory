@@ -634,17 +634,24 @@ Changing the `base_url` of a provider that has a key also clears the key, so a s
 | `chat.messages` | `{thread_id, before?, limit<=100}` | `{messages:{id,author,text,created_at,proposals:Proposal[]}[], pending_job?, cursor}` | |
 | `chat.send` | `{thread_id, text}` (up to 32 KiB) | `{message_id, job_id}` | `BAD_STATE` while a job of the thread runs |
 
-Threads and their chosen model live in `threads` (migrated with a nullable `model` column), so history, archive state and model choice survive service and app restarts. The chat job runs with the thread's chosen model if set, otherwise the chat agent's primary model, always under the chat role's `read` access and `REPLY` output.
+Threads and their chosen model live in `threads` (migrated with a nullable `model` column), so history, archive state and model choice survive service and app restarts. The chat job runs with the thread's chosen model if set, otherwise the chat agent's models in order (the next one, which can be from another provider, only if the one before is not available), always under the chat role's `read` access and `REPLY` output.
 | `job.get` / `job.cancel` | `{id}` | `Job` | |
-| `proposal.confirm` | `{id, params?}` (edited by the user) | `{proposal, result}` | `BAD_STATE`, and those of the target method |
+| `proposal.confirm` | `{id, params?}` (only the text the user edited) | `{proposal, result}` | `BAD_STATE`, `CONFLICT` or `MERGE` if a pinned fact changed, and those of the target method |
 | `proposal.dismiss` | `{id}` | `Proposal` | |
 
-`Proposal = {id, kind, params, state, result?}`. `kind` is one of `ticket.create`, `ticket.change`, `ticket.start`, `ticket.cancel`, `ticket.retry`, `ticket.priority`, and `params` are that method's params,
-validated when the reply arrives and again on confirm. Invalid ones are dropped with a line in the message. `confirm` calls the same handler as the API method.
-Answering, approving, merging, keys, settings and documents are **not** proposable: they are decisions, and the user takes them on their own screen.
+`Proposal = {id, kind, params, state, result?}`. `kind` is one of `ticket.create|change|start|cancel|retry|priority|interrupt|answer|reject`, `branch_merge.create|renew|discard`,
+`merge.prepare|discard`, `project.update|pause|remove`, `chat.set_model`, or `open`. `proposals.py` has two steps:
+- `prepare`, when the reply arrives: validates what the model sent, drops any fact it made up, and stores the facts that the service reads: branch commits, the question's
+  `interrupt_id`, the result's `tree`, the current value of each project field (`from`), and under `seen` what the card shows. A proposal that is not valid is dropped, with the reason in the message.
+- `ready`, on confirm: takes only the stored params and the one editable text (`title`, `text` or `feedback`), compares the pinned facts, and fails without writing if one changed. Then `confirm` calls the same handler as the API method.
+
+`open` carries a screen from a fixed list and an id that exists. It changes nothing, and it cannot be confirmed or dismissed. Approving a result, accepting a merge, and everything that affects all projects or the app
+(documents, limits, providers, keys, notifications, language, outside requests) are **not** proposable: the chat can only open their screen.
 
 **Jobs** (`jobs.py`): `factory-graph job --id J --supervised`, at most 2 at a time, 600 s, 40 turns. One role run through the agent's `FallbackHarness`, no LangGraph. cwd is the project's integration worktree, access READ, empty diff.
-Input for `chat`: the last 30 messages (up to 60 000 characters), the project's open tickets and the last 10 finished ones as JSON, all marked as data.
+Input for `chat`: the last 30 messages (up to 60 000 characters), the project's open tickets and the last 10 finished ones as JSON, plus a summary of the app's state for the project (`chatview.py`), all marked as data.
+The chat job also gets one read-only tool, `app_read {what, id?, offset?}`: `branches`, `pipeline`, `agent`, `skill`, `ticket` or `diff`. No other role has it. Neither gives keys, provider addresses, the text of outside
+requests or other projects; stored keys are hidden before the text is cut into pages.
 Outputs: `Output.REPLY` = `{text, proposals:{kind, params_json:str}[0..5]}` with `submit_reply`; `Output.PREFLIGHT` with `submit_preflight`. A failed job is shown with "retry"; there is no automatic resume.
 
 ### 3.11 Merges
@@ -1174,7 +1181,7 @@ Same user, other programs: out of scope, as in the README (they can read our mem
 | | links | only `http`/`https`, no credentials in the URL; the UI shows the full address before `open_link` |
 | | a question that asks for a key or password | text of a model is always framed as from the agent; keys are only typed in Settings |
 | Webview taken over | calls the API as the user | CSP, no remote content, fixed command and method allowlists, no shell, file or HTTP plugin, paths resolved by the service from ids. Remaining risk: it could press the user's buttons |
-| Chat | a repository tells the chat to propose something | proposals do nothing until confirmed, the card shows the full params, decisions are not proposable |
+| Chat | a repository tells the chat to propose something | proposals do nothing until confirmed, one press per card; the service, not the model, writes the facts on the card and compares them on confirm; warnings for changes that weaken a project; approving, accepting and whole-app changes are not proposable; buttons wait one second after the list moves |
 | External chat | a prompt-injected chat files work, reads other work, floods the service or pretends to be another client | external connections get only `external.projects/create/change/status`; every call files a pending request and nothing is created or started until the user confirms in the app; the card shows the full text as plain text, with hidden/control characters, a lone surrogate and blank runs refused; replies carry only project ids/names, request/ticket ids, one-line titles up to 200, states and `waiting_for`, never paths, details, questions, errors, plans or diffs; limits of 20 pending per project and 30 new per hour, 20,000 characters and an idempotency digest; the client name is self-declared, stored plain and shown as not verified; the allowlist guards mistakes and tool-only chats, not a shell of the same user |
 | Try command | new code runs before the user approves | sandbox, no network by default, time limit, copy without `.git`; clear warning for running by hand |
 | Merge click | git in the user's checkout runs code of the merge | safe helper, `filter=` refused in the merged tree, no hooks; never forces, stashes or resets |

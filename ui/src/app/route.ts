@@ -10,6 +10,7 @@ export type Route =
   | { at: "pipelines"; pipeline?: string }
   | { at: "agents"; agent?: string }
   | { at: "new-agent" }
+  | { at: "new-pipeline" }
   | { at: "settings" };
 
 export function parse(hash: string): Route {
@@ -24,6 +25,7 @@ export function parse(hash: string): Route {
   if (head === "pipelines") return { at: "pipelines", pipeline: a };
   if (head === "agentes") return { at: "agents", agent: a };
   if (head === "nuevo-agente") return { at: "new-agent" };
+  if (head === "nueva-pipeline") return { at: "new-pipeline" };
   if (head === "ajustes") return { at: "settings" };
   return { at: "welcome" };
 }
@@ -40,6 +42,7 @@ export function format(route: Route): string {
     case "pipelines": return join("pipelines", route.pipeline);
     case "agents": return join("agentes", route.agent);
     case "new-agent": return "#/nuevo-agente";
+    case "new-pipeline": return "#/nueva-pipeline";
     case "settings": return "#/ajustes";
   }
 }

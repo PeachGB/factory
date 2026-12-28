@@ -6236,7 +6236,20 @@
             "ticket.start",
             "ticket.cancel",
             "ticket.retry",
-            "ticket.priority"
+            "ticket.priority",
+            "ticket.interrupt",
+            "ticket.answer",
+            "ticket.reject",
+            "branch_merge.create",
+            "branch_merge.renew",
+            "branch_merge.discard",
+            "merge.prepare",
+            "merge.discard",
+            "project.update",
+            "project.pause",
+            "project.remove",
+            "chat.set_model",
+            "open"
           ],
           "title": "Kind",
           "type": "string"
@@ -6347,7 +6360,20 @@
             "ticket.start",
             "ticket.cancel",
             "ticket.retry",
-            "ticket.priority"
+            "ticket.priority",
+            "ticket.interrupt",
+            "ticket.answer",
+            "ticket.reject",
+            "branch_merge.create",
+            "branch_merge.renew",
+            "branch_merge.discard",
+            "merge.prepare",
+            "merge.discard",
+            "project.update",
+            "project.pause",
+            "project.remove",
+            "chat.set_model",
+            "open"
           ],
           "title": "Kind",
           "type": "string"
@@ -12108,7 +12134,12 @@
     "proposal.confirm": {
       "errors": [
         "BAD_STATE",
-        "INVALID_PARAMS"
+        "INVALID_PARAMS",
+        "CONFLICT",
+        "MERGE",
+        "INVALID_DOCUMENT",
+        "REPO",
+        "NOT_FOUND"
       ],
       "mutates": true,
       "params": {

@@ -3,7 +3,7 @@ from __future__ import annotations
 
 import json
 import time
-from typing import Any, Callable
+from typing import Any, Callable, Literal
 
 from pydantic import BaseModel, ConfigDict, Field, ValidationError
 
@@ -58,6 +58,12 @@ class SearchArgs(_Args):
 
 class GitDiffArgs(_Args):
     path: str | None = Field(default=None, min_length=1)
+    offset: int = Field(default=0, ge=0)
+
+
+class AppReadArgs(_Args):
+    what: Literal["branches", "pipeline", "agent", "skill", "ticket", "diff"]
+    id: str | None = Field(default=None, min_length=1)
     offset: int = Field(default=0, ge=0)
 
 
@@ -153,6 +159,15 @@ _DESCRIPTIONS: dict[str, tuple[str, type[BaseModel]]] = {
         "commands because git does not work inside run_command.",
         GitDiffArgs,
     ),
+    "app_read": (
+        "Read the app's own state for this project: branches (optional id is the destination "
+        "branch), pipeline/agent/skill by id, ticket or ticket diff by id. Returns JSON "
+        "text. Supports offset paging like git_diff; when the header says "
+        "'more: call again with offset=N', call app_read again with that offset. Never "
+        "returns keys, provider addresses, outside requests, other projects or host paths. "
+        "Use it before naming a branch or reading a ticket's plan, stages, question or diff.",
+        AppReadArgs,
+    ),
     "run_command": (
         "Run a command with /bin/sh -c in the worktree under the sandbox. The environment is "
         "limited to PATH, HOME, LANG, TERM, CI and PYTHONDONTWRITEBYTECODE. git does not work "
@@ -223,6 +238,8 @@ class _ToolBox:
 
     def _allowed_names(self, access: Access) -> list[str]:
         names = ["read_file", "list_dir", "search", "git_diff"]
+        if self._deps.app_read is not None:
+            names.append("app_read")
         if access in (Access.VERIFY, Access.WRITE):
             names.append("run_command")
         if access is Access.WRITE:
@@ -375,6 +392,27 @@ class _ToolBox:
             lines.append("[more matches truncated]")
         return self._result("\n".join(lines))
 
+    def _handle_app_read(self, args: AppReadArgs) -> ToolOutcome:
+        app_read = self._deps.app_read
+        if app_read is None:
+            return self._error("app_read is not available for this role")
+        payload: dict[str, Any] = {"what": args.what}
+        if args.id is not None:
+            payload["id"] = args.id
+        body = app_read(payload)
+        # Hidden before cutting: the model picks the offset, and half a key no longer matches.
+        body = self._deps.redact(body if isinstance(body, str) else str(body))
+        total = len(body)
+        offset = args.offset
+        chunk = body[offset:offset + MAX_PAGE_CHARS] if offset < total else ""
+        next_offset = offset + len(chunk)
+        more = next_offset < total
+        label = args.what if args.id is None else f"{args.what} {args.id}"
+        header = f"{label}: {len(chunk)} chars at offset {offset} of {total} chars"
+        if more:
+            header += f" [more: call again with offset={next_offset}]"
+        return self._result(f"{header}\n{chunk}", cap_mode="end")
+
     def _handle_git_diff(self, args: GitDiffArgs) -> ToolOutcome:
         diff = self._deps.diff(self._request.cwd, args.path)
         files = list(diff.files)
@@ -387,7 +425,7 @@ class _ToolBox:
             lines.append("Diff text is truncated; the changed-file list above is complete.")
         lines.append("Diff:")
         lines.append(diff.text if diff.text else "(empty)")
-        body = "\n".join(lines)
+        body = self._deps.redact("\n".join(lines))      # before cutting, as in app_read
         total = len(body)
         offset = args.offset
         chunk = body[offset:offset + MAX_PAGE_CHARS] if offset < total else ""
