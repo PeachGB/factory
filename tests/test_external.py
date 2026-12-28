@@ -92,7 +92,7 @@ def test_external_allowlist_and_second_hello(api: Api, tmp_path: Path) -> None:
             with pytest.raises(RpcError) as caught:
                 ext.call(method, {})
             assert caught.value.kind == "UNKNOWN_METHOD", method
-        for method in ("provider.models", "agent.instructions"):
+        for method in ("provider.models", "provider.usage", "agent.instructions"):
             with pytest.raises(RpcError) as caught:
                 ext.call(method, {})
             assert caught.value.kind == "UNKNOWN_METHOD", method

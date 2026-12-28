@@ -55,6 +55,7 @@
   "provider.models",
   "provider.remove",
   "provider.save",
+  "provider.usage",
   "request.confirm",
   "request.discard",
   "request.list",

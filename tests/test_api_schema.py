@@ -30,7 +30,7 @@ EXPECTED_METHODS = {
     "agent.list", "agent.get", "agent.instructions", "agent.save", "agent.delete",
     "skill.list", "skill.get", "skill.delete", "export.get",
     "import.preview", "import.apply",
-    "provider.list", "provider.models", "provider.save", "provider.remove", "key.set", "key.clear",
+    "provider.list", "provider.models", "provider.usage", "provider.save", "provider.remove", "key.set", "key.clear",
     "chat.threads", "chat.create", "chat.archive", "chat.set_model", "chat.messages", "chat.send",
     "job.get", "job.cancel", "proposal.confirm", "proposal.dismiss",
     "merge.status", "merge.prepare", "merge.apply", "merge.discard",

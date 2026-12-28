@@ -1329,6 +1329,26 @@ class ProviderModelsResult(_Strict):
     ] | None = None
 
 
+class ProviderUsageMeter(_Strict):
+    name: Literal["session", "weekly", "monthly"]
+    percent: float = Field(ge=0, le=100, allow_inf_nan=False)
+    resets_at: Timestamp | None = None
+    limited: bool
+
+
+class ProviderUsageParams(_Strict):
+    id: Id
+    refresh: bool = False
+
+
+class ProviderUsageResult(_Strict):
+    meters: list[ProviderUsageMeter]
+    fetched_at: Timestamp | None = None
+    problem: Literal[
+        "not_offered", "no_key", "refused", "unreachable", "timeout", "bad_reply",
+    ] | None = None
+
+
 class ProviderSaveParams(_Strict):
     id: Id
     kind: Literal["openai", "anthropic"]
@@ -2058,6 +2078,9 @@ METHODS: dict[str, Method] = {
     "provider.list": Method(ProviderListParams, ProviderListResult, (), False),
     "provider.models": Method(
         ProviderModelsParams, ProviderModelsResult, ("NOT_FOUND",), False,
+    ),
+    "provider.usage": Method(
+        ProviderUsageParams, ProviderUsageResult, ("NOT_FOUND",), False,
     ),
     "provider.save": Method(
         ProviderSaveParams, ProviderSaveResult, ("PINNED", "INVALID_DOCUMENT"), True,

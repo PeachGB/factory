@@ -1,39 +1,35 @@
 """Model lists for configured providers, fetched on demand and kept in memory."""
 from __future__ import annotations
 
-import asyncio
-import json
-import logging
-import os
-import shutil
-import threading
-import time
-from collections.abc import Callable, Mapping
-from dataclasses import dataclass, field
-from datetime import datetime, timezone
+from collections.abc import Mapping
 from pathlib import Path
-from typing import Any
+from typing import Any, Callable
 
-import httpx2
+import httpx2  # noqa: F401  (tests replace httpx2.Client on this module)
 
-from . import __version__, external, proc
+from . import external
 from .config import ProviderConfig
-from .keys import KeyStoreError, KeyValidationError, KeyRing
+from .keys import KeyRing
 from .secrets import SecretStore
+from .providerfetch import (
+    CACHE_S,
+    CLI_MODELS_ARGV,
+    CLI_OUTPUT,
+    CLI_TIMEOUT_S,
+    CONNECT_S,
+    MAX_BYTES,
+    TOTAL_S,
+    WAIT_S,
+    Fetcher,
+    Problem as _Problem,
+    http_json,
+    now_iso as _now,
+    run_cli,
+)
 
-logger = logging.getLogger(__name__)
-_MONOTONIC = time.monotonic
-
-CACHE_S = 600.0
-CONNECT_S = 5.0
-TOTAL_S = 10.0
-WAIT_S = 12.0
-MAX_BYTES = 4 * 1024 * 1024
 MAX_MODELS = 2000
 MAX_ID = 200
 MAX_DETAIL = 120
-CLI_TIMEOUT_S = 10.0
-CLI_OUTPUT = 1024 * 1024
 
 FIXED_CLAUDE_MODELS = (
     "opus", "sonnet", "haiku", "fable",
@@ -42,41 +38,11 @@ FIXED_CLAUDE_MODELS = (
 _NON_TEXT_TYPES = frozenset({
     "embedding", "image", "video", "transcription", "speech", "decision",
 })
-_CLI_ARGV = (
-    "-p", "--input-format", "stream-json", "--output-format", "stream-json",
-    "--verbose", "--restricted", "--strict-mcp-config", "--tools", "",
-    "--no-session-persistence", "--disable-slash-commands", "--no-chrome",
-)
+_CLI_ARGV = CLI_MODELS_ARGV
 _CLI_INPUT = (
     b'{"type":"control_request","request_id":"1",'
     b'"request":{"subtype":"initialize"}}\n'
 )
-
-
-class _Problem(Exception):
-    def __init__(self, problem: str) -> None:
-        super().__init__(problem)
-        self.problem = problem
-
-
-@dataclass
-class _Job:
-    provider_id: str
-    provider: ProviderConfig
-    generation: int
-    event: threading.Event = field(default_factory=threading.Event)
-    result: dict[str, Any] | None = None
-    abandoned: bool = False
-
-
-@dataclass(frozen=True)
-class _Cached:
-    result: dict[str, Any]
-    expires_at: float
-
-
-def _now() -> str:
-    return datetime.now(timezone.utc).isoformat(timespec="microseconds")
 
 
 def _fixed_models() -> list[dict[str, Any]]:
@@ -202,7 +168,10 @@ def _models_from_cli(items: list[Any]) -> tuple[list[dict[str, Any]], bool]:
     return models[:MAX_MODELS], truncated
 
 
-class ModelList:
+class ModelList(Fetcher):
+    _kind = "models"
+    _thread_prefix = "modellist"
+
     def __init__(
         self,
         providers: Callable[[], Mapping[str, ProviderConfig]],
@@ -213,35 +182,23 @@ class ModelList:
         clock: Callable[[], float] | None = None,
         wall_clock: Callable[[], str] | None = None,
     ) -> None:
-        self._providers = providers
-        self._keys = keys
-        self._state_dir = Path(state_dir)
-        self._env = env
-        self._clock = clock or (lambda: time.monotonic())
-        self._wall = wall_clock or _now
-        self._lock = threading.RLock()
-        self._cache: dict[str, _Cached] = {}
-        self._jobs: dict[str, _Job] = {}
-        self.generation = 0
+        super().__init__(
+            providers, keys, state_dir,
+            env=env, clock=clock, wall_clock=wall_clock,
+        )
 
-    def invalidate(self) -> None:
-        with self._lock:
-            self.generation += 1
-            self._cache.clear()
-            self._jobs.clear()
+    def _cache_seconds(self) -> float:
+        return CACHE_S
 
-    def _cached(self, provider_id: str) -> dict[str, Any] | None:
-        with self._lock:
-            entry = self._cache.get(provider_id)
-            return None if entry is None else _copy_result(entry.result)
+    def _wait_seconds(self) -> float:
+        return WAIT_S
 
-    def _failure_result(
-        self, provider_id: str, provider: ProviderConfig, problem: str,
+    def _copy_result(self, result: Mapping[str, Any]) -> dict[str, Any]:
+        return _copy_result(result)
+
+    def _empty_failure(
+        self, provider: ProviderConfig, problem: str,
     ) -> dict[str, Any]:
-        cached = self._cached(provider_id)
-        if cached is not None:
-            cached["problem"] = problem
-            return cached
         if provider.harness == "claude-code":
             return {
                 "models": _fixed_models(), "source": "fixed", "fetched_at": None,
@@ -252,84 +209,13 @@ class ModelList:
             "truncated": False, "problem": problem,
         }
 
-    def _key_for(self, provider: ProviderConfig) -> str | None:
-        keys = self._keys() if callable(self._keys) else self._keys
-        if keys is None:
-            return None
-        names: tuple[str | None, ...]
-        if provider.kind == "anthropic" and provider.credentials == "sdk":
-            names = ("ANTHROPIC_API_KEY", "ANTHROPIC_AUTH_TOKEN")
-        else:
-            names = (provider.api_key_env,)
-        for name in names:
-            if not name:
-                continue
-            try:
-                value = keys.get(name)
-            except (KeyValidationError, KeyStoreError):
-                continue
-            if value:
-                return value
-        return None
-
     def _http_models(
         self, provider: ProviderConfig, key: str, url: str,
     ) -> tuple[list[dict[str, Any]], bool]:
-        headers = {
-            "Authorization": f"Bearer {key}",
-            "Accept": "application/json",
-            "Accept-Encoding": "identity",
-            "User-Agent": f"factory-graph/{__version__}",
-        }
-        if provider.kind == "anthropic":
-            headers["anthropic-version"] = "2026-10-21"
-        timeout = httpx2.Timeout(
-            connect=CONNECT_S, read=TOTAL_S, write=TOTAL_S, pool=CONNECT_S,
+        data = http_json(
+            provider, key, url,
+            connect_s=CONNECT_S, total_s=TOTAL_S, max_bytes=MAX_BYTES,
         )
-        deadline = _MONOTONIC() + TOTAL_S
-        body = bytearray()
-        try:
-            with httpx2.Client(
-                follow_redirects=False, timeout=timeout, trust_env=False,
-            ) as client:
-                with client.stream("GET", url, headers=headers) as response:
-                    status = response.status_code
-                    if 300 <= status < 400:
-                        raise _Problem("bad_reply")
-                    if status in (401, 403):
-                        raise _Problem("refused")
-                    if status in (404, 405):
-                        raise _Problem("not_offered")
-                    if status == 429 or status >= 500:
-                        raise _Problem("unreachable")
-                    if not 200 <= status < 300:
-                        raise _Problem("bad_reply")
-                    if "content-encoding" in response.headers:
-                        raise _Problem("bad_reply")
-                    for chunk in response.iter_raw():
-                        if _MONOTONIC() > deadline:
-                            raise _Problem("timeout")
-                        if len(body) + len(chunk) > MAX_BYTES:
-                            raise _Problem("bad_reply")
-                        body.extend(chunk)
-                    if _MONOTONIC() > deadline:
-                        raise _Problem("timeout")
-        except _Problem:
-            raise
-        except (httpx2.TimeoutException, TimeoutError):
-            raise _Problem("timeout") from None
-        except (httpx2.InvalidURL, ValueError):
-            raise _Problem("address") from None
-        except (httpx2.TransportError, OSError):
-            raise _Problem("unreachable") from None
-        try:
-            text = bytes(body).decode("utf-8")
-        except UnicodeDecodeError:
-            raise _Problem("bad_reply") from None
-        try:
-            data = json.loads(text)
-        except (ValueError, RecursionError):
-            raise _Problem("bad_reply") from None
         if not isinstance(data, dict) or not isinstance(data.get("data"), list):
             raise _Problem("bad_reply")
         truncated = provider.kind == "anthropic" and data.get("has_more") is True
@@ -343,150 +229,39 @@ class ModelList:
             claude_code._filtered_env(self._env)
             if self._env is not None else claude_code._filtered_env()
         )
-        binary = provider.binary or "claude"
-        if os.path.isabs(binary):
-            path = binary
-        else:
-            path = shutil.which(binary, path=env.get("PATH"))
-        if not path or not os.path.isfile(path) or not os.access(path, os.X_OK):
-            raise _Problem("unreachable")
-        try:
-            result = proc.run(
-                [str(path), *_CLI_ARGV],
-                env=env, cwd=self._state_dir, timeout_s=CLI_TIMEOUT_S,
-                max_output=CLI_OUTPUT, stdin=_CLI_INPUT,
-            )
-        except OSError:
-            raise _Problem("unreachable") from None
-        if result.timed_out:
-            raise _Problem("timeout")
-        if result.exit_code != 0 or result.truncated:
-            raise _Problem("bad_reply")
-        try:
-            text = result.stdout.decode("utf-8")
-        except UnicodeDecodeError:
-            raise _Problem("bad_reply") from None
+        events = run_cli(
+            provider,
+            env=env, cwd=self._state_dir, argv=_CLI_ARGV,
+            timeout_s=CLI_TIMEOUT_S, max_output=CLI_OUTPUT, stdin=_CLI_INPUT,
+        )
         found: list[Any] | None = None
-        for line in text.splitlines():
-            if not line.strip():
-                continue
-            try:
-                parsed = json.loads(line)
-            except (ValueError, RecursionError):
-                raise _Problem("bad_reply") from None
-            if not isinstance(parsed, dict):
-                raise _Problem("bad_reply")
+        for parsed in events:
             if found is None:
                 found = _find_cli_models(parsed)
         if found is None:
             raise _Problem("bad_reply")
         return _models_from_cli(found)
 
-    def _provider_or_raise(self, provider_id: str) -> ProviderConfig:
-        provider = self._providers().get(provider_id)
-        if provider is None:
-            raise KeyError(provider_id)
-        return provider
-
-    def _fetch(
+    def _load(
         self, provider_id: str, provider: ProviderConfig,
     ) -> tuple[dict[str, Any], bool]:
-        try:
-            if provider.harness == "claude-code":
-                models, truncated = self._claude_models(provider)
+        if provider.harness == "claude-code":
+            models, truncated = self._claude_models(provider)
+        else:
+            if provider.harness != "native" or provider.kind not in ("openai", "anthropic"):
+                raise _Problem("not_offered")
+            key = self._key_for(provider)
+            if key is None:
+                raise _Problem("no_key")
+            if provider.kind == "openai":
+                base = provider.base_url or "https://api.openai.com/v1"
+                suffix = "/models"
             else:
-                if provider.harness != "native" or provider.kind not in ("openai", "anthropic"):
-                    raise _Problem("not_offered")
-                key = self._key_for(provider)
-                if key is None:
-                    raise _Problem("no_key")
-                if provider.kind == "openai":
-                    base = provider.base_url or "https://api.openai.com/v1"
-                    suffix = "/models"
-                else:
-                    base = provider.base_url or "https://api.anthropic.com"
-                    suffix = "/v1/models?limit=1000"
-                from .api.h_providers import _safe_url
-                if not _safe_url(base):
-                    raise _Problem("address")
-                url = base.rstrip("/") + suffix
-                models, truncated = self._http_models(provider, key, url)
-        except _Problem as exc:
-            return self._failure_result(provider_id, provider, exc.problem), False
+                base = provider.base_url or "https://api.anthropic.com"
+                suffix = "/v1/models?limit=1000"
+            from .api.h_providers import _safe_url
+            if not _safe_url(base):
+                raise _Problem("address")
+            url = base.rstrip("/") + suffix
+            models, truncated = self._http_models(provider, key, url)
         return _live_result(models, truncated, self._wall()), True
-
-    def _worker(self, job: _Job) -> None:
-        result: dict[str, Any] | None = None
-        cacheable = False
-        try:
-            result, cacheable = self._fetch(job.provider_id, job.provider)
-        except Exception as exc:
-            logger.debug(
-                "provider %s models failed (%s)", job.provider_id, type(exc).__name__,
-            )
-            result = self._failure_result(job.provider_id, job.provider, "bad_reply")
-            cacheable = False
-        with self._lock:
-            job.result = result
-            if (
-                cacheable and result is not None and not job.abandoned
-                and job.generation == self.generation
-            ):
-                self._cache[job.provider_id] = _Cached(
-                    result=result, expires_at=self._clock() + CACHE_S,
-                )
-            if self._jobs.get(job.provider_id) is job:
-                del self._jobs[job.provider_id]
-            job.event.set()
-
-    def _submit(
-        self, provider_id: str, refresh: bool,
-    ) -> tuple[_Job | None, dict[str, Any] | None]:
-        provider = self._provider_or_raise(provider_id)
-        now = self._clock()
-        with self._lock:
-            cached = self._cache.get(provider_id)
-            if not refresh and cached is not None and now < cached.expires_at:
-                return None, _copy_result(cached.result)
-            job = self._jobs.get(provider_id)
-            if job is None:
-                job = _Job(provider_id=provider_id, provider=provider, generation=self.generation)
-                self._jobs[provider_id] = job
-                threading.Thread(
-                    target=self._worker, args=(job,), daemon=True,
-                    name=f"modellist-{provider_id}",
-                ).start()
-            return job, None
-
-    def get(self, provider_id: str, refresh: bool = False) -> dict[str, Any]:
-        job, ready = self._submit(provider_id, refresh)
-        if ready is not None:
-            return ready
-        assert job is not None
-        if job.event.wait(WAIT_S):
-            with self._lock:
-                return _copy_result(job.result or self._failure_result(
-                    provider_id, job.provider, "timeout",
-                ))
-        with self._lock:
-            job.abandoned = True
-            return _copy_result(self._failure_result(provider_id, job.provider, "timeout"))
-
-    async def get_async(self, provider_id: str, refresh: bool = False) -> dict[str, Any]:
-        job, ready = self._submit(provider_id, refresh)
-        if ready is not None:
-            return ready
-        assert job is not None
-        deadline = _MONOTONIC() + WAIT_S
-        while not job.event.is_set():
-            if _MONOTONIC() >= deadline:
-                with self._lock:
-                    job.abandoned = True
-                    return _copy_result(self._failure_result(
-                        provider_id, job.provider, "timeout",
-                    ))
-            await asyncio.sleep(0.01)
-        with self._lock:
-            return _copy_result(job.result or self._failure_result(
-                provider_id, job.provider, "timeout",
-            ))

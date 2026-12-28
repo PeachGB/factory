@@ -6829,6 +6829,120 @@
       "title": "ProviderSaveResult",
       "type": "object"
     },
+    "ProviderUsageMeter": {
+      "additionalProperties": false,
+      "properties": {
+        "limited": {
+          "title": "Limited",
+          "type": "boolean"
+        },
+        "name": {
+          "enum": [
+            "session",
+            "weekly",
+            "monthly"
+          ],
+          "title": "Name",
+          "type": "string"
+        },
+        "percent": {
+          "maximum": 100,
+          "minimum": 0,
+          "title": "Percent",
+          "type": "number"
+        },
+        "resets_at": {
+          "anyOf": [
+            {
+              "pattern": "^\\d{4}-\\d{2}-\\d{2}T\\d{2}:\\d{2}:\\d{2}(?:\\.\\d{6})?(?:\\+00:00|Z)$",
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Resets At"
+        }
+      },
+      "required": [
+        "name",
+        "percent",
+        "limited"
+      ],
+      "title": "ProviderUsageMeter",
+      "type": "object"
+    },
+    "ProviderUsageParams": {
+      "additionalProperties": false,
+      "properties": {
+        "id": {
+          "pattern": "^[a-z][a-z0-9-]{0,31}$",
+          "title": "Id",
+          "type": "string"
+        },
+        "refresh": {
+          "default": false,
+          "title": "Refresh",
+          "type": "boolean"
+        }
+      },
+      "required": [
+        "id"
+      ],
+      "title": "ProviderUsageParams",
+      "type": "object"
+    },
+    "ProviderUsageResult": {
+      "additionalProperties": false,
+      "properties": {
+        "fetched_at": {
+          "anyOf": [
+            {
+              "pattern": "^\\d{4}-\\d{2}-\\d{2}T\\d{2}:\\d{2}:\\d{2}(?:\\.\\d{6})?(?:\\+00:00|Z)$",
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Fetched At"
+        },
+        "meters": {
+          "items": {
+            "$ref": "#/$defs/ProviderUsageMeter"
+          },
+          "title": "Meters",
+          "type": "array"
+        },
+        "problem": {
+          "anyOf": [
+            {
+              "enum": [
+                "not_offered",
+                "no_key",
+                "refused",
+                "unreachable",
+                "timeout",
+                "bad_reply"
+              ],
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Problem"
+        }
+      },
+      "required": [
+        "meters"
+      ],
+      "title": "ProviderUsageResult",
+      "type": "object"
+    },
     "Question": {
       "additionalProperties": false,
       "properties": {
@@ -12205,6 +12319,18 @@
       },
       "result": {
         "$ref": "#/$defs/ProviderSaveResult"
+      }
+    },
+    "provider.usage": {
+      "errors": [
+        "NOT_FOUND"
+      ],
+      "mutates": false,
+      "params": {
+        "$ref": "#/$defs/ProviderUsageParams"
+      },
+      "result": {
+        "$ref": "#/$defs/ProviderUsageResult"
       }
     },
     "request.confirm": {

@@ -155,6 +155,14 @@ For Claude Code, if the CLI fails or is not installed, the picker shows a fixed 
 
 To use a model that is not in the list, choose the provider and type its id in the search box (non-empty, no spaces). When the text is valid and not already listed, the last row is **Usar "…"** / **Use "…"**; choose it with a click or by moving to it and pressing Enter. A saved model missing from the provider's list stays selected in the first row and is never replaced on its own. Changing the provider empties the model; in Chat, going back to the chat agent's own provider selects its model again. In Agents, **Guardar** / **Save** stays disabled until every model row is complete.
 
+### What is left of the account
+
+A ticket's **Consumo** / **Usage** tab shows, for each provider its agents used, how much of the account's limits is used and when they reset. It works for
+OpenCode Go (5 hours, week and month) and for a Claude subscription through the installed `claude` command (5 hours and week); other
+providers say that it is not available. The limits belong to the account, not to the ticket. Opening the tab asks the provider; an answer
+is kept for 10 minutes unless you press **Actualizar** / **Refresh**, and a failure is not kept. The app does not read Claude's login. Claude's report is experimental: if an
+update changes it, the tab says that it is not available.
+
 ### Agent details and the model under each name
 
 Selecting an agent in the pipeline editor, or a stage in a ticket, opens the agent panel. It shows the agent's icon and role, description, models in order (from the second one, "si no está disponible" / "if the previous one is unavailable"), escalation for write agents, effort, permissions with the role ceiling, skills (a missing skill keeps its id and says it no longer exists), the last run state, model, duration and output in a ticket, and a link to edit the agent or see its activity. Instructions are fetched only when you open **Instrucciones que recibe** / **Instructions it receives**. For a claimed ticket, models and effort are the agent's current values, while permissions, instructions and skills are the copies frozen when the ticket started; the panel says so.

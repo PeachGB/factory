@@ -151,6 +151,20 @@ summary { cursor: pointer; font-weight: 600; font-size: 13px; }
 .usage thead th { color: var(--ink-2); font-size: 12.5px; border-bottom: 1px solid var(--line-2); }
 .usage tbody th { font-weight: 620; }
 .usage tfoot th, .usage tfoot td { border-top: 1px solid var(--line-2); font-weight: 700; }
+.account-usage { width: 100%; max-width: 900px; }
+.account-usage h2 { margin: 0; }
+.account-provider { padding: var(--s4); display: flex; flex-direction: column; gap: var(--s3); }
+.account-provider-head { display: flex; align-items: center; justify-content: space-between; gap: var(--s3); }
+.account-provider-head h3 { margin: 0; font-weight: 620; overflow-wrap: anywhere; }
+.account-meters { list-style: none; margin: 0; padding: 0; display: flex; flex-direction: column; gap: var(--s3); }
+.account-meter { display: grid; grid-template-columns: 88px minmax(120px, 1fr) 52px; gap: 4px var(--s3); align-items: center; }
+.account-meter-name { font-weight: 620; }
+.account-meter-bar { height: 8px; border-radius: 4px; background: var(--sheet-2); border: 1px solid var(--line); overflow: hidden; }
+.account-meter-bar > span { display: block; height: 100%; background: var(--blue); }
+.account-meter[data-limited="true"] .account-meter-bar > span { background: var(--bad); }
+.account-meter-percent { text-align: right; font-variant-numeric: tabular-nums; }
+.account-meter-reset { grid-column: 2 / -1; }
+.account-meter-limit { grid-column: 2 / -1; }
 
 /* Forms */
 .form-page { max-width: 760px; margin: 0 auto; padding: var(--s4) var(--s5) var(--s7); display: flex; flex-direction: column; gap: var(--s5); }

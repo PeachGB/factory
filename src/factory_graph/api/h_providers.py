@@ -18,6 +18,11 @@ def _event(ctx: RequestContext, provider_id: str | None, action: str) -> None:
         )
 
 
+def _invalidate_provider_data(ctx: RequestContext) -> None:
+    ctx.context.models.invalidate()
+    ctx.context.usage.invalidate()
+
+
 def _pinned(ctx: RequestContext) -> set[str]:
     """Providers that config.toml mentions."""
     return {path.split(".")[1] for path in ctx.context.settings()["pinned"] if path.startswith("providers.")}
@@ -46,6 +51,16 @@ def provider_list(ctx: RequestContext, _params: s.ProviderListParams) -> Any:
 async def provider_models(ctx: RequestContext, params: s.ProviderModelsParams) -> Any:
     try:
         return await ctx.context.models.get_async(params.id, refresh=params.refresh)
+    except KeyError:
+        raise RpcError(
+            "NOT_FOUND", "unknown provider", what="provider", id=params.id,
+        ) from None
+
+
+@handler("provider.usage")
+async def provider_usage(ctx: RequestContext, params: s.ProviderUsageParams) -> Any:
+    try:
+        return await ctx.context.usage.get_async(params.id, refresh=params.refresh)
     except KeyError:
         raise RpcError(
             "NOT_FOUND", "unknown provider", what="provider", id=params.id,
@@ -115,7 +130,7 @@ def provider_save(ctx: RequestContext, params: s.ProviderSaveParams) -> Any:
         # Before the write: if that one fails, asking for the key again is the safe mistake.
         core.keys.clear_key(params.api_key_env)
     core.change_settings({f"providers.{params.id}": entry})
-    core.models.invalidate()
+    _invalidate_provider_data(ctx)
     _event(ctx, params.id, "provider.saved")
     return view(ctx, params.id, set())
 
@@ -142,7 +157,7 @@ def provider_remove(ctx: RequestContext, params: s.ProviderRemoveParams) -> Any:
     ) and core.keys.present(current.api_key_env):
         core.keys.clear_key(current.api_key_env)
     core.change_settings({f"providers.{params.id}": None})
-    core.models.invalidate()
+    _invalidate_provider_data(ctx)
     _event(ctx, params.id, "provider.removed")
     return {}
 
@@ -163,7 +178,7 @@ def key_set(ctx: RequestContext, params: s.KeySetParams) -> Any:
         raise RpcError("KEYS", "the key was not accepted", reason=exc.reason) from None
     except KeyStoreError:
         raise RpcError("KEYS", "the key could not be stored", reason="store_failed") from None
-    ctx.context.models.invalidate()
+    _invalidate_provider_data(ctx)
     _event(ctx, None, "key.set")
     return {"name": params.name, "store": store}
 
@@ -175,6 +190,6 @@ def key_clear(ctx: RequestContext, params: s.KeyClearParams) -> Any:
         ctx.context.keys.clear_key(params.name)
     except KeyStoreError:
         raise RpcError("KEYS", "the key could not be cleared", reason="store_failed") from None
-    ctx.context.models.invalidate()
+    _invalidate_provider_data(ctx)
     _event(ctx, None, "key.cleared")
     return {}

@@ -1176,6 +1176,24 @@ export interface ProviderSaveResult {
   pinned: boolean;
 }
 
+export interface ProviderUsageMeter {
+  limited: boolean;
+  name: "session" | "weekly" | "monthly";
+  percent: number;
+  resets_at?: string | null;
+}
+
+export interface ProviderUsageParams {
+  id: string;
+  refresh?: boolean;
+}
+
+export interface ProviderUsageResult {
+  fetched_at?: string | null;
+  meters: ProviderUsageMeter[];
+  problem?: "not_offered" | "no_key" | "refused" | "unreachable" | "timeout" | "bad_reply" | null;
+}
+
 export interface Question {
   context: Record<string, unknown>;
   interrupt_id?: string | null;
@@ -1931,6 +1949,7 @@ export interface Methods {
   "provider.models": { params: ProviderModelsParams; result: ProviderModelsResult };
   "provider.remove": { params: ProviderRemoveParams; result: ProviderRemoveResult };
   "provider.save": { params: ProviderSaveParams; result: ProviderSaveResult };
+  "provider.usage": { params: ProviderUsageParams; result: ProviderUsageResult };
   "request.confirm": { params: RequestConfirmParams; result: RequestConfirmResult };
   "request.discard": { params: RequestDiscardParams; result: RequestDiscardResult };
   "request.list": { params: RequestListParams; result: RequestListResult };

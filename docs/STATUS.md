@@ -24,6 +24,7 @@ Every part below ended with an independent ACCEPT. Most were rejected at least o
 | Model lists from each provider, the agent panel, and the model under each agent's name | `models/sec-1.md`, `models/rev-1.md` | General and security reviews; browser scripts with fake providers (`ui/e2e/models.mjs`, `agent-panel.mjs`); real lists from OpenCode Go and Claude Code |
 | Create agents and pipelines from zero, and set the default from the editor | `creators/rev-1.md` | General review with the demo service in Chromium; `ui/e2e/creators.mjs`; the blank work and research pipelines ran to the end with the demo harness |
 | More actions in the project's chat: cards with facts and warnings, and buttons that open a screen | `chat-all/sec-1.md`, `chat-all/sec-2.md`, `chat-all/rev-1.md` | General and security reviews; `ui/e2e/chat.mjs`; every kind went from a real proposal to its effect in Chromium with the demo service |
+| Remaining usage of the account in the Usage tab (OpenCode Go and Claude) | `quota/sec-1.md`, `quota/rev-1.md` | General and security reviews with a fake server and a fake `claude`; `ui/e2e/quota.mjs`; one real read of each report by the service |
 
 QA clicked these for real in the native window: add project, "Probar", merge apply, import apply, save an agent, and more than 20
 desktop notifications (dunst). Its report is `~/.cache/factory-graph-qa/report.md`. Screens changed after c21b9ec (chat proposals,
@@ -49,6 +50,9 @@ OpenCode Go. Claude Code as builder was one single role call, not a ticket.
   settings and remove the project (all confirmed), four that only open a screen, and a file that tries to steer it, which it refused. Not
   tested: what the agents then do with them, the new cards with a real model in the window, the other new actions, and the native window.
 - The model list of the Anthropic API with a real key, and the model list and agent panel in the native window.
+- Account usage in the window with a real account: the service read both real reports once (OpenCode Go and Claude Code 2.1.358, 28 Dec 2026,
+  no model called), the window only fakes. Claude's report is experimental and may break with an update of its command; then the app shows
+  "No disponible para este proveedor".
 - The model shown under an agent when a real provider reaches its limit: only with the demo harness.
 - The MCP server with a real model that calls its tools, with OpenCode as the client, and its cards in the native window.
 
@@ -123,6 +127,8 @@ App and service:
 - A new blank pipeline opens with about 20 notes, almost all about agents it does not use; the useful one is easy to miss.
 - Starting from an existing pipeline does not copy how its pieces were arranged.
 - A blank merge pipeline was run only without a conflict that needs solving: the demo agent does not solve one.
+- Account usage: after a failed read, the earlier numbers stay with their reading time, however old. A personal Claude skill named "usage"
+  might replace the built-in report and spend some of the account; not tried.
 - In the pipeline editor the red return lines are drawn over their own labels.
 - Claude Code reports `opus` and not a version, so an agent set to `opus` shows "Opus" without a number.
 - A model list request has no upper limit in time if the provider sends its answer very slowly, or endless "100 Continue" answers: then
@@ -158,6 +164,8 @@ App and service:
 
 - Suite: `uv run --frozen pytest -q`. The package runs on the system Python 3.14, so run it there too:
   `uv run --frozen --no-managed-python --python /usr/bin/python3.14 pytest -q`, with its own `UV_PROJECT_ENVIRONMENT`.
+- `tests/test_flow.py` waits 40 s for each step, which is tight when several suites run at once: one of its tests timed out that way and passed
+  in three runs after it.
 - UI checks: `tsc`, `vitest`, `vite build`, and the scripts in `ui/e2e` (see ARCHITECTURE). `chat.mjs` is the only check that notices
   if a decided chat proposal gets its buttons back, and nothing runs it automatically.
 - After a schema change: `python -m factory_graph.api.schema --gen ui`.
