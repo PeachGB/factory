@@ -34,9 +34,13 @@ With real models, on an early version of the engine and from the command line: o
 on Haiku, build on deepseek-v4.1-flash), and one small call each to deepseek-v4.1-flash, glm-5.3, qwen3.7-plus and step-5 through
 OpenCode Go. Claude Code as builder was one single role call, not a ticket.
 
+One branch merge with real models, by the user on their own project (28 Dec 2026): two branches into `main`, from start to merged. Every
+step ended well: the resolver (deepseek-v4.1-flash through OpenCode Go) ran twice, then checks, tester, reviewer and the merge. Nobody here
+reviewed how good its resolution was.
+
 ## Never tested
 
-- A ticket with real models on the current engine, service and app: they all ran with the demo harness. Start with a small ticket
+- A work ticket with real models on the current engine, service and app: they all ran with the demo harness. Start with a small ticket
   in a throwaway repository.
 - The release build of the app beyond the welcome screen, connecting and the start button.
 - `pacman` install, upgrade, removal and rollback.
@@ -44,7 +48,8 @@ OpenCode Go. Claude Code as builder was one single role call, not a ticket.
 - A real Secret Service keyring.
 - How a provider words a reached usage limit.
 - Heavy load, a dependency audit, git versions other than 2.56.1, and other file systems.
-- A branch merge with real models, or in the native window: only the demo harness and Chromium.
+- More than that one branch merge with real models, and the quality of a conflict they resolve. Our own tests of it used the demo harness and
+  Chromium, not the native window.
 - The project chat was tested with real models (glm-5.3 and Claude Haiku, 28 Dec 2026) up to a ticket created and a change requested
   from its buttons, in Chromium. With glm-5.3, nine more requests, by the service's API: pause, merge two branches, change the
   settings and remove the project (all confirmed), four that only open a screen, and a file that tries to steer it, which it refused. Not
