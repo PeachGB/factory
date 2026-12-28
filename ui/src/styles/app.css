@@ -134,3 +134,17 @@ summary { cursor: pointer; font-weight: 600; font-size: 13px; }
 .agent-top { display: flex; gap: var(--s5); align-items: flex-start; }
 .gate-icon { display: grid; place-items: center; width: 76px; height: 76px; border: 1px solid var(--line-2); border-radius: 14px; background: var(--sheet); color: var(--ink-2); }
 .gate-icon-off { opacity: 0.55; }
+
+/* Branch merges */
+.branch-card.sheet { padding: var(--s4) var(--s5); }
+.branch-list { max-height: 320px; overflow: auto; }
+.branch-row { padding: 10px var(--s4); }
+.branch-row + .branch-row { border-top: 1px solid var(--line); }
+.branch-row .check > span { flex: 1; min-width: 0; }
+.branch-row-main { display: flex; flex-direction: column; gap: 4px; min-width: 0; }
+.branch-row-main > code { display: block; }
+.branch-meta { flex-wrap: wrap; }
+.branch-row .tag, .branch-card .tag { white-space: normal; overflow-wrap: anywhere; text-align: left; max-width: 100%; min-width: 0; }
+.branch-order-row { padding: 8px var(--s4); }
+.branch-order-row + .branch-order-row { border-top: 1px solid var(--line); }
+.btn-wrap { white-space: normal; overflow-wrap: anywhere; text-align: left; padding-top: 6px; padding-bottom: 6px; max-width: 100%; }

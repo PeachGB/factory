@@ -3,6 +3,7 @@ from __future__ import annotations
 import os
 import stat
 import subprocess
+import sys
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
@@ -491,3 +492,18 @@ def test_probe_and_add_expand_tilde_subpath_and_reject_other_users(env: Env) -> 
     with pytest.raises(RepoError) as exc:
         env.projects.probe("~other/inside")
     assert exc.value.reason == "not_git"
+
+
+def test_a_pipe_as_the_attributes_of_a_repository_is_refused(env: Env) -> None:
+    info = env.repo / ".git" / "info"
+    info.mkdir(exist_ok=True)
+    (info / "attributes").unlink(missing_ok=True)
+    os.mkfifo(info / "attributes")
+    script = (
+        "import sys\nfrom pathlib import Path\nfrom factory_graph import projects\n"
+        "projects._info_attributes_has_filter(Path(sys.argv[1]), [])\n"
+    )
+    done = subprocess.run(
+        [sys.executable, "-c", script, str(env.repo)], capture_output=True, text=True, timeout=30,
+    )
+    assert done.returncode == 1 and "could not inspect repository attributes safely" in done.stderr

@@ -144,8 +144,11 @@ def run_get(ctx: RequestContext, params: s.RunGetParams) -> Any:
 def ticket_diff(ctx: RequestContext, params: s.TicketDiffParams) -> Any:
     ticket = _ticket(ctx, params.id)
     merge = ctx.context.queue.get_merge(ticket.id)
+    branch_merge = ctx.context.queue.get_branch_merge(ticket.id)
     if merge is not None:
         branch = merge.target_branch
+    elif branch_merge is not None:
+        branch = branch_merge.target_branch
     else:
         branch = ctx.context.projects.get(str(ticket.project_id)).doc.integration_branch
     diff = ctx.context.integration.ticket_diff(ticket, branch, path=params.path, max_chars=MAX_LIVE_DIFF)
@@ -230,8 +233,11 @@ def ticket_retry(ctx: RequestContext, params: s.TicketRetryParams) -> Any:
     ticket = _ticket(ctx, params.id, "failed", "cancelled")
     if ticket.kind == "merge":
         merge = ctx.context.queue.get_merge(ticket.id)
-        if merge is None or merge.state != "preparing":
-            state = merge.state if merge is not None else "missing"
+        branch_merge = ctx.context.queue.get_branch_merge(ticket.id)
+        state = merge.state if merge is not None else (
+            branch_merge.state if branch_merge is not None else "missing"
+        )
+        if state != "preparing":
             raise RpcError("BAD_STATE", "the merge is not preparing any more", state=state, allowed=["preparing"])
     return _changed(ctx, ctx.context.queue.retry(params.id))
 

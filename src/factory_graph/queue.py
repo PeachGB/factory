@@ -162,6 +162,26 @@ class Merge:
     updated_at: str
 
 
+@dataclass(frozen=True)
+class Source:
+    name: str
+    sha: str
+    inside: str | None = None       # the earlier branch of the list that already contains this one
+
+
+@dataclass(frozen=True)
+class BranchMerge:
+    ticket_id: str
+    project_id: str
+    target_branch: str
+    target_sha: str
+    start_sha: str
+    sources: tuple[Source, ...]
+    merge_sha: str | None
+    state: str
+    updated_at: str
+
+
 def _dumps(value: Any) -> str:
     return json.dumps(value, separators=(",", ":"))
 
@@ -287,6 +307,23 @@ class TicketQueue:
             target_branch=row["target_branch"],
             target_sha=row["target_sha"],
             integration_sha=row["integration_sha"],
+            merge_sha=row["merge_sha"],
+            state=row["state"],
+            updated_at=row["updated_at"],
+        )
+
+    def _row_to_branch_merge(self, row: sqlite3.Row) -> BranchMerge:
+        sources = tuple(
+            Source(name=item["name"], sha=item["sha"], inside=item.get("inside"))
+            for item in json.loads(row["sources_json"])
+        )
+        return BranchMerge(
+            ticket_id=row["ticket_id"],
+            project_id=row["project_id"],
+            target_branch=row["target_branch"],
+            target_sha=row["target_sha"],
+            start_sha=row["start_sha"],
+            sources=sources,
             merge_sha=row["merge_sha"],
             state=row["state"],
             updated_at=row["updated_at"],
@@ -540,6 +577,62 @@ class TicketQueue:
                 os.close(lock_fd)
             raise
 
+    def _insert_ticket(
+        self,
+        conn: sqlite3.Connection,
+        *,
+        title: str,
+        details: str,
+        repo: str | None,
+        priority: str,
+        checks: Sequence[str] | None,
+        project_id: str | None,
+        kind: str,
+        template: str,
+        fields: dict[str, Any] | None,
+        assumptions: Sequence[str] | None,
+        start: str,
+        client_key: str | None,
+    ) -> Ticket:
+        if client_key is not None:
+            existing = conn.execute(
+                "SELECT * FROM tickets WHERE client_key = ?", (client_key,),
+            ).fetchone()
+            if existing is not None:
+                return self._row_to_ticket(existing)
+        checks_list = list(checks or [])
+        fields_dict = dict(fields or {})
+        assumptions_list = list(assumptions or [])
+        now = _now()
+        ticket_id = self._new_id(conn)
+        conn.execute(
+            """
+            INSERT INTO tickets(
+                id, title, details, repo, project_id, priority, state,
+                start, kind, template, fields_json, assumptions_json,
+                checks_json, parent_id, depth, dedupe_key, client_key,
+                created_at, updated_at, attempts, cancel_requested,
+                question_json, answer_json, error, result_json,
+                generation, crashes, waits, not_before, retry_requested,
+                pipeline_hash, stage
+            ) VALUES (?, ?, ?, ?, ?, ?, 'queued', ?, ?, ?, ?, ?, ?, NULL,
+                      0, NULL, ?, ?, ?, 0, 0, NULL, NULL, NULL, NULL,
+                      0, 0, 0, NULL, 0, NULL, NULL)
+            """,
+            (
+                ticket_id, title, details, repo, project_id, priority, start,
+                kind, template, _dumps(fields_dict), _dumps(assumptions_list),
+                _dumps(checks_list), client_key, now, now,
+            ),
+        )
+        self._append_event(
+            conn, ticket_id, "created",
+            {"priority": priority}, project_id=project_id,
+        )
+        created = self._get_on(conn, ticket_id)
+        assert created is not None
+        return created
+
     def add(
         self,
         title: str,
@@ -567,45 +660,22 @@ class TicketQueue:
             repo = str(repo)
         if project_id is not None:
             project_id = str(project_id)
-        now = _now()
-        checks_list = list(checks or [])
-        fields_dict = dict(fields or {})
-        assumptions_list = list(assumptions or [])
         with self._connect(immediate=True) as conn:
-            if client_key is not None:
-                existing = conn.execute(
-                    "SELECT * FROM tickets WHERE client_key = ?", (client_key,),
-                ).fetchone()
-                if existing is not None:
-                    return self._row_to_ticket(existing)
-            ticket_id = self._new_id(conn)
-            conn.execute(
-                """
-                INSERT INTO tickets(
-                    id, title, details, repo, project_id, priority, state,
-                    start, kind, template, fields_json, assumptions_json,
-                    checks_json, parent_id, depth, dedupe_key, client_key,
-                    created_at, updated_at, attempts, cancel_requested,
-                    question_json, answer_json, error, result_json,
-                    generation, crashes, waits, not_before, retry_requested,
-                    pipeline_hash, stage
-                ) VALUES (?, ?, ?, ?, ?, ?, 'queued', ?, ?, ?, ?, ?, ?, NULL,
-                          0, NULL, ?, ?, ?, 0, 0, NULL, NULL, NULL, NULL,
-                          0, 0, 0, NULL, 0, NULL, NULL)
-                """,
-                (
-                    ticket_id, title, details, repo, project_id, priority, start,
-                    kind, template, _dumps(fields_dict), _dumps(assumptions_list),
-                    _dumps(checks_list), client_key, now, now,
-                ),
+            return self._insert_ticket(
+                conn,
+                title=title,
+                details=details,
+                repo=repo,
+                priority=priority,
+                checks=checks,
+                project_id=project_id,
+                kind=kind,
+                template=template,
+                fields=fields,
+                assumptions=assumptions,
+                start=start,
+                client_key=client_key,
             )
-            self._append_event(
-                conn, ticket_id, "created",
-                {"priority": priority}, project_id=project_id,
-            )
-            created = self._get_on(conn, ticket_id)
-        assert created is not None
-        return created
 
     def add_followup(
         self, parent: str | Ticket, key: str, title: str, details: str = "",
@@ -1379,6 +1449,153 @@ class TicketQueue:
                 "SELECT * FROM merges WHERE ticket_id = ?", (ticket_id,),
             ).fetchone()
         return self._row_to_merge(row)
+
+    def ticket_by_client_key(self, client_key: str) -> Ticket | None:
+        with self._connect() as conn:
+            row = conn.execute(
+                "SELECT * FROM tickets WHERE client_key = ?", (client_key,),
+            ).fetchone()
+        return None if row is None else self._row_to_ticket(row)
+
+    def _get_branch_merge_on(
+        self, conn: sqlite3.Connection, ticket_id: str,
+    ) -> BranchMerge | None:
+        row = conn.execute(
+            "SELECT * FROM branch_merges WHERE ticket_id = ?", (ticket_id,),
+        ).fetchone()
+        return None if row is None else self._row_to_branch_merge(row)
+
+    def get_branch_merge(self, ticket_id: str | Ticket) -> BranchMerge | None:
+        ticket_id = _ticket_id(ticket_id)
+        with self._connect() as conn:
+            return self._get_branch_merge_on(conn, ticket_id)
+
+    def branch_merges(self, project_id: str) -> list[BranchMerge]:
+        with self._connect() as conn:
+            rows = conn.execute(
+                "SELECT * FROM branch_merges WHERE project_id = ? "
+                "ORDER BY updated_at DESC, rowid DESC",
+                (project_id,),
+            ).fetchall()
+            return [self._row_to_branch_merge(row) for row in rows]
+
+    def _insert_branch_merge_row(
+        self,
+        conn: sqlite3.Connection,
+        ticket_id: str,
+        *,
+        project_id: str,
+        target_branch: str,
+        target_sha: str,
+        start_sha: str,
+        sources: Sequence[Source],
+        updated_at: str,
+    ) -> BranchMerge:
+        payload = [{"name": source.name, "sha": source.sha, "inside": source.inside} for source in sources]
+        conn.execute(
+            "INSERT INTO branch_merges(ticket_id, project_id, target_branch, "
+            "target_sha, start_sha, sources_json, merge_sha, state, updated_at) "
+            "VALUES (?, ?, ?, ?, ?, ?, NULL, 'preparing', ?)",
+            (
+                ticket_id, project_id, target_branch, target_sha, start_sha,
+                _dumps(payload), updated_at,
+            ),
+        )
+        result = self._get_branch_merge_on(conn, ticket_id)
+        assert result is not None
+        return result
+
+    def add_branch_merge(
+        self,
+        *,
+        title: str,
+        details: str,
+        repo: str,
+        project_id: str,
+        target_branch: str,
+        target_sha: str,
+        start_sha: str,
+        sources: Sequence[Source],
+        client_key: str,
+        replaces: str | None = None,
+    ) -> BranchMerge:
+        project_id = str(project_id)
+        repo = str(repo)
+        with self._connect(immediate=True) as conn:
+            existing = conn.execute(
+                "SELECT * FROM tickets WHERE client_key = ?", (client_key,),
+            ).fetchone()
+            if existing is not None:
+                branch = self._get_branch_merge_on(conn, existing["id"])
+                if branch is not None and branch.project_id == project_id:
+                    return branch
+                raise ConflictError(f"client key already used: {client_key}")
+            now = _now()
+            if replaces is not None:
+                replaced_id = _ticket_id(replaces)
+                cursor = conn.execute(
+                    "UPDATE branch_merges SET state = 'discarded', updated_at = ? "
+                    "WHERE ticket_id = ?",
+                    (now, replaced_id),
+                )
+                if cursor.rowcount != 1:
+                    raise StateError(f"merge not found: {replaced_id}")
+            ticket = self._insert_ticket(
+                conn,
+                title=title,
+                details=details,
+                repo=repo,
+                priority="high",
+                checks=None,
+                project_id=project_id,
+                kind="merge",
+                template="free",
+                fields=None,
+                assumptions=None,
+                start="now",
+                client_key=client_key,
+            )
+            return self._insert_branch_merge_row(
+                conn,
+                ticket.id,
+                project_id=project_id,
+                target_branch=target_branch,
+                target_sha=target_sha,
+                start_sha=start_sha,
+                sources=sources,
+                updated_at=now,
+            )
+
+    _BRANCH_MERGE_FIELDS = {"target_sha", "merge_sha", "state"}
+
+    def update_branch_merge(
+        self, ticket_id: str | Ticket, **fields: Any,
+    ) -> BranchMerge:
+        ticket_id = _ticket_id(ticket_id)
+        for key in fields:
+            if key not in self._BRANCH_MERGE_FIELDS:
+                raise ValueError(f"unknown branch merge field: {key}")
+        if "state" in fields and fields["state"] not in MERGE_STATES:
+            raise ValueError(f"unknown merge state: {fields['state']}")
+        assignments = ["updated_at = ?"]
+        values: list[Any] = [_now()]
+        for key, value in fields.items():
+            assignments.append(f"{key} = ?")
+            values.append(value)
+        values.append(ticket_id)
+        with self._connect(immediate=True) as conn:
+            if conn.execute(
+                "SELECT 1 FROM branch_merges WHERE ticket_id = ?", (ticket_id,),
+            ).fetchone() is None:
+                raise StateError(f"merge not found: {ticket_id}")
+            conn.execute(
+                f"UPDATE branch_merges SET {', '.join(assignments)} "
+                "WHERE ticket_id = ?",
+                values,
+            )
+            result = self._get_branch_merge_on(conn, ticket_id)
+        assert result is not None
+        return result
 
     def _select_events(
         self,

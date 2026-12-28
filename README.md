@@ -183,12 +183,41 @@ run one `git merge --ff-only` command instead of moving the branch under you.
 Each ticket gets a `factory/...` branch in your repository and a worktree in the state directory. Both are
 removed when the ticket is done, and kept when it fails or waits, so you can look at the work. Prefer to
 let the factory change it: before it merges, it resets unfinished edits there. What it discards is saved as a
-commit under `refs/factory-graph/discarded/`; a `retry` that drops a pending merge does the same. These refs hold unreviewed work,
-appear in `git log --all` and would go along with `git push --mirror`. To delete them all:
+commit under `refs/factory-graph/discarded/`; a `retry` that drops a pending merge does the same. They can also hold ignored files,
+such as a `.env` or build output, that were in the ticket worktree where the merge had to write; the merge says how many and under
+which ref. These refs hold unreviewed work, appear in `git log --all` and would go along with `git push --mirror`. To delete them all:
 
 ```sh
 git for-each-ref --format='delete %(refname)' refs/factory-graph/discarded | git update-ref --stdin
 ```
+
+Branch merges keep their result under `refs/factory-graph/merge/<ticket_id>` and their pinned commits under
+`refs/factory-graph/pins/<ticket_id>/<sha>`; the service deletes pins it no longer needs. These refs also appear in
+`git log --all` and would go along with `git push --mirror`. An open merge needs them: finish or discard every
+merge first, then delete what is left:
+
+```sh
+git for-each-ref --format='delete %(refname)' refs/factory-graph/merge | git update-ref --stdin
+git for-each-ref --format='delete %(refname)' refs/factory-graph/pins | git update-ref --stdin
+```
+
+## Merge your own branches
+
+On the project page, **Merge branches** opens a dialog. Choose a destination branch and 1 to 10 local
+branches; the default destination is the project's target branch. Search for branches, then put the chosen
+ones in the order you want. Branches that cannot be used are disabled with the reason, and branches with
+uncommitted changes are marked: only committed work is merged. Click **Create ticket**; the ticket runs at
+high priority, merges the branches one at a time in a separate copy, resolves conflicts, runs the project
+checks and reviews each branch. The destination and the source branches are not touched while it runs,
+and nothing is pushed.
+
+When all branches are merged, the ticket shows **Merge to <destination>**. Clicking it moves the
+destination to that exact result, with the same rules as the project merge: fast-forward only, and it
+reports dirty files, untracked files or a git operation in progress if the destination is checked out. If
+the destination moved in the meantime, the merge is stale and **Prepare again** starts a new ticket with
+the remaining commits; **Discard** cancels the ticket and deletes its result. The source branches are
+never modified. A project can have up to 5 open branch merges, and one merge can include up to 10
+branches.
 
 ## Configuration
 
@@ -320,6 +349,8 @@ What this does **not** protect you from:
 - `git` does not work inside commands and checks: the main repository is hidden from them.
 - If you add a `filter=` attribute to the integration branch while a ticket is in progress, build is told to
   remove it. Look for that in the ticket's diff.
+- A factory merge into a branch of the user that has a file stored with CRLF and marked as text gets ready, but
+  apply says that there are changes without a commit, because git shows that file as changed.
 - `cancel` takes effect between steps, not in the middle of one.
 - With Claude Code, the account's e-mail address is in the model's context; with
   `sandbox.network = true` a hostile repository or command could try to exfiltrate it, one more reason to

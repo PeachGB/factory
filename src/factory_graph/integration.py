@@ -29,8 +29,10 @@ class Tips:
 class ProjectGit(GitWorkspace):
     """The safe git of gitflow.py, on the repository of one project."""
 
-    def __init__(self, state_dir: Path, project: ProjectDoc) -> None:
+    def __init__(self, state_dir: Path, project: ProjectDoc, until: float | None = None) -> None:
+        """`until`: when every git call of this object must have ended, by time.monotonic."""
         super().__init__(state_dir, project.integration_branch)
+        self._deadline = until
         self.project = project
         root, git_dir, common = self._discover(Path(project.repo))
         self.repo = _Ctx(cwd=root, git_dir=common)
@@ -139,8 +141,8 @@ class Integration:
     def path(self, project_id: str) -> Path:
         return self.state_dir / "integration" / project_id
 
-    def git(self, project: ProjectDoc) -> ProjectGit:
-        return ProjectGit(self.state_dir, project)
+    def git(self, project: ProjectDoc, until: float | None = None) -> ProjectGit:
+        return ProjectGit(self.state_dir, project, until)
 
     @contextmanager
     def locked(self, project_id: str) -> Iterator[None]:

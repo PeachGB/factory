@@ -5,11 +5,12 @@ import { usePipelineState } from "../app/shared";
 import { go } from "../app/route";
 import { Stages } from "../pipeline/Stages";
 import { currentRuns, slotStates, type Slot } from "../pipeline/layout";
-import { useText } from "../text";
+import { useText, visible } from "../text";
 import { Icon } from "../ui/Icon";
 import { Button, Dialog, Empty, Segments, Tag, TextArea } from "../ui/kit";
 import { Confirm, ErrorNote, Loaded, useNow } from "../ui/kit-extra";
 import { ModelText } from "../ui/ModelText";
+import { BranchMergeCard } from "./BranchMerge";
 import { DiffView } from "./ticket/Diff";
 import { NeedsYou } from "./ticket/NeedsYou";
 import { RunView } from "./ticket/RunView";
@@ -23,7 +24,7 @@ export function Ticket({ project, id }: { project: Project; id: string }) {
 }
 
 function Live({ project, ticket, runs, cursor, reload }: { project: Project; ticket: TicketDoc; runs: Run[]; cursor: number; reload: () => void }) {
-  const { t, ticketState, backendText, ago, priorityName, templateName, pieceName } = useText();
+  const { t, ticketState, backendText, ago, priorityName, templateName, pieceName, ticketTitle } = useText();
   const manual = project.doc.mode === "manual";
   const { pipeline, error: pipelineError, reload: reloadPipeline } = usePipelineState(ticket.pipeline ? { hash: ticket.pipeline.hash } : { id: ticket.kind === "merge" ? project.doc.devops_pipeline : ticket.kind === "research" ? project.doc.research_pipeline : project.doc.pipeline }, manual || ticket.question?.kind === "approval");
   const current = useMemo(() => currentRuns(ticket, runs), [runs, ticket.generation]);
@@ -36,6 +37,10 @@ function Live({ project, ticket, runs, cursor, reload }: { project: Project; tic
   const slot = slots.find((s) => s.id === node);
   const states = pipeline ? slotStates(pipeline.stages, ticket, current) : {};
   const state = ticketState(ticket, manual);
+  const branchQuery = useQuery("branch_merge.get", ticket.kind === "merge" ? { ticket_id: ticket.id } : null, (e) => e.ticket_id === ticket.id || e.kind === "merge");
+  const branchMerge = branchQuery.data?.merge ?? null;
+  const branchKnown = ticket.kind !== "merge" || branchQuery.data !== undefined || branchQuery.error !== null;
+  const refresh = () => { branchQuery.reload(); reload(); };
   const pickNode = (next: string) => { setPicked(next === picked ? null : next); setTab("activity"); };
 
   useEffect(() => {
@@ -56,8 +61,8 @@ function Live({ project, ticket, runs, cursor, reload }: { project: Project; tic
       <header className="ticket-head">
         <Button kind="quiet" small icon="left" onClick={() => go({ at: "project", project: project.doc.id })}>{project.doc.name}</Button>
         <div className="row" style={{ alignItems: "flex-start" }}>
-          <h1 className="grow wrap-anywhere">{ticket.title}</h1>
-          <Actions ticket={ticket} onChange={() => setChanging(true)} reload={reload} />
+          <h1 className="grow wrap-anywhere">{visible(ticketTitle(ticket.title, ticket.kind))}</h1>
+          <Actions ticket={ticket} onChange={() => setChanging(true)} reload={reload} hideRetry={ticket.state === "cancelled" && (branchMerge !== null || (ticket.kind === "merge" && !branchKnown))} />
         </div>
         <p className="row muted small" style={{ flexWrap: "wrap" }}>
           <Tag tone={state.tone} icon={state.icon}>{state.text}</Tag>
@@ -69,9 +74,10 @@ function Live({ project, ticket, runs, cursor, reload }: { project: Project; tic
         ? <div className="notice notice-bad"><Icon name="cross" /><span className="grow wrap-anywhere selectable">{backendText(ticket.error || t("ticketFallbackError"))}</span></div>
         : ticket.error && <div className="notice notice-bad"><Icon name="warn" /><span className="grow wrap-anywhere selectable">{backendText(ticket.error)}</span></div>}
       {ticket.state === "queued" && ticket.not_before && new Date(ticket.not_before) > new Date() && <div className="notice"><Icon name="clock" /><span className="grow">{t("ticketNoModelNotice", { when: ago(ticket.not_before) })}</span></div>}
-      {ticket.state === "done" && <Done ticket={ticket} project={project} />}
+      {ticket.state === "done" && branchKnown && !branchMerge && <Done ticket={ticket} project={project} />}
       {ticket.changes.filter((c) => c.state === "pending").map((c) => <div className="notice" key={c.id}><Icon name="edit" /><span className="grow wrap-anywhere">{t("ticketPendingChange", { text: c.text })}</span></div>)}
       {ticket.state === "needs_you" && ticket.question && <NeedsYou ticket={ticket} project={project} runs={current} slot={slots.find((s) => s.id === ticket.question!.context.node)} onDiff={() => setTab("diff")} />}
+      {branchMerge && <BranchMergeCard project={project} merge={branchMerge} ticketState={ticket.state} reload={refresh} />}
       {pipelineError && <ErrorNote error={pipelineError} retry={reloadPipeline} />}
       {pipeline && <Stages stages={pipeline.stages} states={states} selected={node} onSelect={pickNode} label={t("homeStageOf")} />}
       <div className="row">
@@ -131,7 +137,7 @@ function Done({ ticket, project }: { ticket: TicketDoc; project: Project }) {
   return <div className="notice notice-ok"><Icon name="check" /><span className="grow">{t("ticketDonePrefix")} <code>{project.doc.integration_branch}</code>{sha && <> (<code className="selectable">{sha.slice(0, 10)}</code>)</>}.</span><Button small onClick={() => go({ at: "merge", project: project.doc.id })}>{t("ticketSeeMerge")}</Button></div>;
 }
 
-function Actions({ ticket, onChange, reload }: { ticket: TicketDoc; onChange: () => void; reload: () => void }) {
+function Actions({ ticket, onChange, reload, hideRetry }: { ticket: TicketDoc; onChange: () => void; reload: () => void; hideRetry?: boolean }) {
   const { t } = useText();
   const act = useAction();
   const now = useNow(30_000);
@@ -143,7 +149,7 @@ function Actions({ ticket, onChange, reload }: { ticket: TicketDoc; onChange: ()
       <div className="row">
         {ticket.state === "queued" && (ticket.start !== "now" || waiting) && <Button kind="primary" icon="play" busy={act.busy} onClick={() => send("ticket.start")}>{t("ticketStart")}</Button>}
         {ticket.state === "running" && <Button icon="pause" busy={act.busy} onClick={() => send("ticket.interrupt")}>{t("ticketPause")}</Button>}
-        {(ticket.state === "failed" || ticket.state === "cancelled") && <Button kind="primary" icon="play" busy={act.busy} onClick={() => send("ticket.retry")}>{t("ticketRetry")}</Button>}
+        {(ticket.state === "failed" || (ticket.state === "cancelled" && !hideRetry)) && <Button kind="primary" icon="play" busy={act.busy} onClick={() => send("ticket.retry")}>{t("ticketRetry")}</Button>}
         {ticket.kind !== "merge" && ticket.state !== "cancelled" && <Button icon="edit" onClick={onChange}>{t("ticketRequestChange")}</Button>}
         {ticket.state === "queued" && <Priority ticket={ticket} reload={reload} />}
         {open && <Confirm label={t("ticketCancel")} ask={t("ticketCancelAsk")} busy={act.busy} onYes={() => send("ticket.cancel")} />}

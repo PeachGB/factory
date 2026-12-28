@@ -254,7 +254,7 @@ function Message({ m, project, onDecided }: { m: ChatMessage; project: Project; 
 }
 
 function ProposalCard({ p, project, onDecided }: { p: Proposal; project: Project; onDecided: (proposal: Proposal) => void }) {
-  const { t, priorityName, templateName } = useText();
+  const { t, priorityName, templateName, ticketTitle } = useText();
   const act = useAction();
   const params = p.params as { title?: string; template?: string; priority?: string; fields?: Record<string, unknown>; assumptions?: string[]; text?: string; id?: string; start?: boolean; now?: boolean };
   const [title, setTitle] = useState(params.title ?? "");
@@ -299,7 +299,7 @@ function ProposalCard({ p, project, onDecided }: { p: Proposal; project: Project
   return (
     <section className="proposal" aria-label={what(p.kind)[0]}>
       <h3>{what(p.kind)[0]}</h3>
-      {params.id && <p className="wrap-anywhere">«{target.data?.ticket.title ?? params.id}»</p>}
+      {params.id && <p className="wrap-anywhere">«{target.data ? visible(ticketTitle(target.data.ticket.title, target.data.ticket.kind)) : params.id}»</p>}
       {params.title !== undefined && (pending ? <TextField label={t("proposalTitleLabel")} value={title} onChange={(e) => setTitle(e.target.value)} /> : <p><strong className="wrap-anywhere">{params.title}</strong></p>)}
       <p className="small muted">{stateText}</p>
       {params.text && <p className="well wrap-anywhere">{params.text}</p>}

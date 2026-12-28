@@ -138,6 +138,8 @@ counting one crash. **A supervised worker that claims a ticket with `start = 'ho
 
 **Crash recovery.** Unchanged: `flock` is the liveness signal, `crashes` is bounded by `crash_claims`, a node re-runs with the same session ids.
 
+A branch merge ticket is a `kind = 'merge'` ticket with a `branch_merges` row instead of `merges`; it runs the devops pipeline one branch at a time under `BranchMergeWorkspace` and never moves the destination (6.4).
+
 ### 1.4 Keys
 
 `keys.py`:
@@ -273,7 +275,8 @@ CREATE TABLE threads (
     project_id TEXT NOT NULL,
     title TEXT NOT NULL DEFAULT '',
     archived INTEGER NOT NULL DEFAULT 0,
-    created_at TEXT NOT NULL
+    created_at TEXT NOT NULL,
+    model TEXT                            -- provider/model chosen for this chat; NULL means the chat role default
 ) STRICT;
 CREATE TABLE messages (
     id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -308,6 +311,18 @@ PRAGMA user_version = 1;
 ```
 
 `Ticket` gains the matching fields with defaults, so existing constructors and tests hold.
+
+`_ensure_branch_merges_table` creates `branch_merges` on every open, fresh or migrated, with `conn.execute` and `CREATE TABLE IF NOT EXISTS`; it is not in the migration script above and does not bump `user_version`. A no-op open takes no write lock. A ticket of kind `merge` has a row here instead of in `merges`; older code ignores the table, finds a merge ticket with no `merges` row and stops it in `needs_you`.
+
+    CREATE TABLE IF NOT EXISTS branch_merges (
+        ticket_id TEXT PRIMARY KEY, project_id TEXT NOT NULL,
+        target_branch TEXT NOT NULL, target_sha TEXT NOT NULL,   -- the tip seen; after `finished`, the tip inside merge_sha
+        start_sha TEXT NOT NULL,                                 -- where the ticket's worktree starts
+        sources_json TEXT NOT NULL,                              -- [{"name": ..., "sha": ..., "inside": ...}] in the user's order
+        merge_sha TEXT,
+        state TEXT NOT NULL DEFAULT 'preparing' CHECK (state IN ('preparing','ready','merged','stale','discarded')),
+        updated_at TEXT NOT NULL
+    ) STRICT
 
 ## 2. Run records and events
 
@@ -414,16 +429,18 @@ METHODS: dict[str, Method]
 | -32001 | `HELLO_REQUIRED` | |
 | -32002 | `NOT_FOUND` | `{what, id}` |
 | -32003 | `BAD_STATE` | `{state, allowed}` |
-| -32004 | `CONFLICT` | `{hash}`: the document changed since it was read, or the merge's recorded sha from `merge.apply` (ready, stale, merged or discarded) |
+| -32004 | `CONFLICT` | `{hash}`: the document changed since it was read, or the merge's recorded sha from `merge.apply` or `branch_merge.apply` (ready, stale, merged or discarded) |
 | -32005 | `INVALID_DOCUMENT` | `{issues: Issue[]}` |
 | -32006 | `IN_USE` | `{by: str[]}` |
 | -32007 | `REPO` | `{reason: "not_git"\|"no_commits"\|"lfs"\|"bare"\|"duplicate"\|"branch"}` |
 | -32008 | `KEYS` | `{reason: "unknown_name"\|"bad_value"\|"store_failed"}` |
-| -32009 | `MERGE` | `{reason, files?, path?, command?}`; reasons in 6.5 |
+| -32009 | `MERGE` | `{reason, files?, path?, command?, branches?}`; reasons in 6.4 and 6.5; `branches` is `BranchRefusal[]` (`{name, reason}`) |
 | -32010 | `PINNED` | `{paths}`: set in `config.toml` |
 | -32011 | `LIMIT` | `{what}`: too many jobs, tries or connections |
 
 `Issue = {path, code, message, node_id?, severity: "error"|"warning"}`.
+
+Branch merges add the `MERGE` reasons `branches` (with `branches` data), `too_many` and `target_rewritten` (6.4, 6.5). A `BranchRefusal` reason is one of `encoding`, `name`, `symbolic`, `not_commit`, `missing`, `moved`, `integration`, `ticket`, `destination`, `duplicate`, `contained`, `unrelated`, `filters`.
 
 ### 3.3 Shared types
 
@@ -604,6 +621,20 @@ Outputs: `Output.REPLY` = `{text, proposals:{kind, params_json:str}[0..5]}` with
 | `merge.prepare` | `{project_id}` | `Merge` | `MERGE`, `BAD_STATE` if one is being prepared |
 | `merge.apply` | `{ticket_id, merge_sha}` | `Merge` | `MERGE`, `BAD_STATE`, `CONFLICT` if the sha differs |
 | `merge.discard` | `{ticket_id}` | `{}` | `BAD_STATE` |
+
+Branch merges (6.4, 6.5) have their own methods, so `merge.*` results do not change. `merge.*` on a branch merge ticket behaves as if it had no `merges` row: `merge.apply` answers `NOT_FOUND` and `ticket.retry` refuses it, unless the branch merge row is `preparing`.
+
+| Method | Params | Result | Errors |
+|---|---|---|---|
+| `branch.list` | `{project_id, target?}` | `BranchList` (recomputed from git) | `BAD_STATE` (repository missing or unusable), `LIMIT` with `what="branches"` |
+| `branch_merge.list` | `{project_id}` | `{merges: BranchMerge[]}`: active ones, newest first | |
+| `branch_merge.get` | `{ticket_id}` | `{merge: BranchMerge \| null}`: null for any other ticket | `BAD_STATE` (repository missing or unusable) |
+| `branch_merge.create` | `{project_id, target: BranchTip, sources: BranchTip[1..10], client_key}` | `BranchMerge` | `MERGE`, `BAD_STATE` (repository missing or unusable), `CONFLICT` |
+| `branch_merge.renew` | `{ticket_id}` | `BranchMerge` (a new ticket) | `MERGE`, `BAD_STATE` |
+| `branch_merge.apply` | `{ticket_id, merge_sha}` | `BranchMerge` | `MERGE`, `BAD_STATE`, `CONFLICT` if the sha differs |
+| `branch_merge.discard` | `{ticket_id}` | `{}` | `BAD_STATE` |
+
+Types: `BranchTip = {name, sha}`; `BranchRow = {name, sha?, date?, subject, ahead?, behind?, checked_out?, dirty, source_reason?, target_reason?}`; `BranchList = {target: BranchTip | null, branches: BranchRow[], truncated}`; `BranchRefusal = {name, reason}`; `BranchMergeSource = {name, sha, state: "done"|"current"|"waiting"|null, now: "same"|"moved"|"gone"|null, inside: string | null}`; `BranchMerge = {ticket_id, state, ticket_state, target_branch, target_sha, merge_sha?, sources: BranchMergeSource[], blocked?, checked: bool}`. `checked` is always present; `state` and `now` are null only when it is false, because git was busy or slow and the view is from stored rows only; `blocked` is null then too, and there it does not mean ready to accept. `subject` is cut to 200 characters and `name` is shown with non-UTF-8 bytes as `\xNN`. `source_reason` and `target_reason` are null when the branch can be used; `ahead` and `behind` are null without a target. `client_key` is at most 64 characters and cannot start with `renew:`.
 
 ### 3.12 Notifications
 
@@ -871,6 +902,8 @@ the user opens the folder and runs them, and the UI says that this runs unreview
 
 ### 6.4 Merge tickets
 
+**How a merge is made**, for the three kinds of ticket (`gitflow._merge_commit`): files and index must start at HEAD's; anything else is saved under the ticket's discarded ref and reset. Git computes the result apart with `git merge-tree --write-tree` in a temporary empty git directory of ours, over the same objects and with no attributes: no `.gitattributes`, `info/attributes`, user attributes, merge driver or `merge.*` setting (`conflictStyle`, renames, drivers) decides or marks a conflict. The `filter=` check runs on the resulting tree before any file is written. `git read-tree -m -u` runs with HEAD's attributes; those of the result apply because every file is written again when a `.gitattributes` changed. After every merge, clean or in conflict, the staged tree must be the tree git computed (changed files are read again whatever their times say), except that a file stored with CRLF that the attributes mark as text (`text`, `crlf` or `eol`; not `auto`) may be staged with LF. Content with a NUL byte is never text for this rule: a merge that would store a binary file without its CRs is refused and names the file, which needs `-text`. The staged tree is the one committed. The same rule applies before the merge, to HEAD, the files and the index. Otherwise the worktree goes back to HEAD and the ticket stops naming the files. A clean merge is committed with `commit-tree` and `update-ref`; a pending merge writes the stages, `ORIG_HEAD`, `AUTO_MERGE`, `MERGE_MSG`, `MERGE_MODE` and `MERGE_HEAD` last. Abort does not run `git merge --abort`: it takes `MERGE_HEAD` away first and works from the stages or files. Ignored files in the way of a file the merge adds are saved in the ticket's discarded ref, then written over; the detail of the merge gives how many were saved, the first names and the ref. Conflict markers in encoded files are read in pieces, so a large file does not fill the memory; markers are looked for in what git would stage, also in UTF-16 and other `working-tree-encoding` files. When a `.gitattributes` is itself in conflict and the two sides choose different encodings, every file it names is on disk in the encoding of the last line that matches; the resolver is told so, and to write those files again if it keeps another line. While a merge is pending, if any `.gitattributes` differs from the one the merge wrote with (`AUTO_MERGE`), git writes the files that would now be stored with other text once more, as the merge did, in a temporary folder with a temporary index. A file that still has those bytes was not written again: the ticket goes back to the resolver with the names, as with markers that remain, up to the same limit of rounds. Differences that are only CRLF or LF do not count, and a check that cannot be made stops the ticket. The tree of `AUTO_MERGE` has no ref, so `git gc` can delete it while the merge is pending; then the check computes the merge again from HEAD and `MERGE_HEAD`. Not covered: a role that changes an encoding in `.gitattributes` after a clean merge, or with no merge pending, and does not write the files again. A binary file without any NUL byte that the attributes mark as text explicitly is taken for text, so its CRLF can be stored as LF. Also not covered: no ref keeps the commit of `MERGE_HEAD`, except the sources of a branch ticket, which are pinned. If the user deletes or force-moves the branch and `git gc` deletes the commit while the merge is pending, snapshot, diff, commit and resume stop with a message that says so. The way out is to abandon the merge, or to restore the branch with that commit, and try again; abort still works, and the next merge takes the branch's tip of that moment. A conflict left half way by the version before in a repository with `working-tree-encoding` may have files without the encoding, so abandon it and merge again.
+
 `merge.prepare`: integration tip `I`, target tip `T`. `I` an ancestor of `T`: error `nothing`. Otherwise insert a ticket (`kind = 'merge'`, priority high, `start = 'now'`) and a `merges` row. It takes its turn in the project like any ticket, so the integration branch cannot move meanwhile.
 
 `mergeflow.MergeWorkspace` implements `Workspace` over `GitWorkspace`, so `graph.py` and `worker.py` need no merge code:
@@ -886,6 +919,30 @@ the user opens the folder and runs them, and the UI says that this runs unreview
 State for this kind starts with a synthetic plan (summary, `commit_message = "Merge <target> into <integration>"`, no roles). The large-diff question is skipped: the parts were reviewed one by one.
 `GitWorkspace.merge_integration` already commits a clean merge, and `commit` returns HEAD when the tree is HEAD's and no merge is pending, so a clean merge needs no special case; `commit_message` is used only after a conflict or a fix. After `claim.done` the worker sets `merges.state = 'ready'`, `merge_sha`, and emits `merge_ready`.
 
+**Branch merge tickets.** A branch merge is a ticket (`kind = 'merge'`) with a `branch_merges` row instead of `merges`. `branch_merge.create` takes a destination `BranchTip` and 1 to 10 source `BranchTip`s under the project lock. A repeated `client_key` returns the project's existing row or `CONFLICT`; 5 active branch merges in the project give `MERGE/too_many`. Destination and sources are checked together and answer `MERGE/branches` with `branches: BranchRefusal[]` if any fails, using the first reason that applies, in this order:
+
+| Reason | Applies to | Meaning |
+|---|---|---|
+| `duplicate` | source | the same name appears twice |
+| `missing` | source, destination | it does not exist any more |
+| `encoding` | source, destination | the name is not UTF-8 |
+| `name` | source, destination | over 255 characters, starts with `-`, or is `HEAD` |
+| `symbolic` | source, destination | an alias of another ref |
+| `not_commit` | source, destination | it does not point to a commit |
+| `integration` | source, destination | the project's integration branch |
+| `ticket` | source, destination | a `factory/<id>` branch whose ticket exists |
+| `moved` | source, destination | its tip differs from the sha the user chose |
+| `destination` | source | it is the chosen destination |
+| `contained` | source | it is already in the destination (`ahead == 0`) |
+| `unrelated` | source | it shares no history with the destination |
+| `filters` | source | it has filter attributes such as Git LFS |
+
+A create has 20 s in total, including any wait for the project lock; ref writes are outside that limit, each with the general limit per git call. Past the 20 s the refusal is `MERGE/failed`, suggesting `git commit-graph write --reachable` when comparing history was slow, or saying the project was busy when the time went waiting for its lock. Two names for one commit or a source inside another source are allowed: `inside` is worked out once at create (the first earlier source of the list that already contains it, else null) and stored in `sources_json` with the source; the engine skips such a source as done. A checked-out source may be clean or dirty; uncommitted changes are not included. `client_key` longer than 64 characters or starting with `renew:` is refused. `branch.list` lists branches in two passes; a ref git cannot describe is still listed with its reason or without date and subject, so one bad branch never fails the list. Before the row exists, pins are written under `refs/factory-graph/pins/<ticket_id>/<sha>` for every source, `start_sha` and `target_sha`; while a create is in flight, before the ticket id exists, their owner is `new-<project_id>` instead. Then one transaction inserts the ticket (`kind = 'merge'`, priority high, `start = 'now'`, template `free`) and the row. A crash between pin and row leaves only an unused ref. Prepare removes a leftover lock only when no git is working on that ticket (and no git in the user's repository, including another linked worktree, if the lock is there) and the lock is still the same file one second later; a `git fsmonitor--daemon` does not count, a lock behind a symbolic link is not removed and prepare fails naming it, and without any lock prepare waits for nobody. Pins survive `gc --prune=now` after a source branch is deleted; each project sweeps only the pins and results of its own tickets. Title is `Merge de {n} ramas en <target>`; details and branch names reach roles as JSON data lines. `branch.list`, `branch_merge.get` and `branch_merge.create` answer `BAD_STATE` when the repository is missing or unusable.
+
+`branchmerge.BranchMergeWorkspace` sets `stepwise = True` and runs the devops pipeline once per branch. `sync` answers `next` and routes to the entry while `merge_step()` names the next branch: the first source in the user's order whose pinned sha is not an ancestor of HEAD, then the destination's current tip if it is not in HEAD, then nothing. Each step calls `_merge_commit(..., commit=False)` and leaves the merge pending, clean or in conflict, for checks and review; HEAD moves only in the commit node behind `_guard_commit`, after checks and an independent review, so "the source's commit is an ancestor of HEAD" is the whole progress and there is no counter. Commit message is `Merge branch '<name>' into <target>` plus `Source-Commit: <sha>`; destination steps merge the new commits of the destination the same way. `checks_mode` is always `review`, also with no checks configured. While a merge is pending, the diff is HEAD against the worktree (exactly this step); otherwise it is the whole ticket. A new step resets rounds, limits, verdicts, feedback, reports, notes, approvals and trees, but keeps `attempts`, `builders`, `runs`, `follow_ups` and `answers`. The resolver's report reaches tester and reviewer. Conflict feedback names the kind per file (markers, binary, deleted side, renamed or deleted on both sides). Files without markers are listed first and never cut, so more than 200 of them stop the merge; the list is cut after 200 names (marker files fill the rest) and shows the total. Submodules moved on both sides, filter attributes, unrelated histories, a rewritten destination and more than 200 conflicting files without markers raise `MergeStepError` and a `merge_stuck` question. Every question of a branch merge carries `context.merge = {kind, index, total, branch, sha, files}`, with file names escaped by `shown()`. Large diffs ask consent as in work tickets. The destination advancing is another step (`kind = "destination"`); more than `SYNC_MOVED_MAX` destination steps ask `moved_limit`.
+
+`integrate` stores the result under `refs/factory-graph/merge/<ticket_id>` and checks that every source and the destination tip are in HEAD; it does not touch the destination or the integration branch. After `claim.done`, `BranchDesk.finished` sets `merge_sha = result["sha"]`, `target_sha = result["diff"]["base"]`, `state = 'ready'` and emits the existing `merge` event; if the row was discarded meanwhile, it deletes the proposal ref instead. `branch_merge.get` and `branch_merge.list` never wait for the project lock and write nothing. At most 3 branch reads use git at once, and at most 2 of one project; when all are busy or the git call runs too long, the others answer with the stored row and `checked = false` (`state` and `now` null; `blocked` is null then too and does not mean ready to accept), and `branch.list` answers `LIMIT` with `what="branches"`. Stored states move as in `MergeDesk`: ticket cancelled -> `discarded`; ticket done while the row is `preparing` -> `finished()`; `merge_sha` in destination -> `merged`; destination tip in `merge_sha` -> `ready`; otherwise `stale`. While `preparing`, a source is `done` when its pinned sha is an ancestor of HEAD (`merge_sha` if present, else `refs/heads/factory/<ticket_id>`, else `start_sha`), the first other is `current`, the rest `waiting`; `now` compares the user's branch with the pinned sha (`same`, `moved`, `gone`). `blocked` is `target_moved` or `target_rewritten` when stale, and the checkout refusal when ready.
+
 ### 6.5 The user's click
 
 `merge.apply`, serialised per project, all git through the safe helper (hooks, filters and drivers off):
@@ -900,10 +957,24 @@ State for this kind starts with a synthetic plan (summary, `commit_message = "Me
 |---|---|---|
 | `nothing`, `no_target` | | |
 | `target_moved` | | prepare again |
+| `target_rewritten` | | prepare again (`branch_merge.renew`); the old result would bring removed commits back |
+| `branches` | `branches: BranchRefusal[]` | fix the marked branches and try again |
+| `too_many` | | finish or discard one of the 5 open branch merges |
 | `dirty`, `untracked`, `in_progress` | `files`, `path`, `command` = `git -C <P> merge --ff-only <merge_sha>` | the user cleans up and clicks again, or runs the command; `merge.status` then sees it and sets `merged` |
 | `failed` | git's message, at most 2,000 characters | |
 
 The checkout is never stashed, reset or forced. `blocked` in `MergeStatus` runs the checks of steps 1 and 3 without changing anything, so the UI can warn before the click.
+
+**Branch merge apply, renew and discard.** `branch_merge.apply` holds the project lock and uses the same checkout rules and `_advance` as `merge.apply`, reading the destination directly as a branch (it never creates the integration branch):
+
+1. `merge_sha` must equal the row's (`CONFLICT` with the row's sha otherwise), and the state must be `ready`, `stale` or `merged` (`BAD_STATE` otherwise).
+2. Destination exists and is not a symbolic ref (`no_target`), and is not the project's integration branch.
+3. `merge_sha` already in the tip: `merged`. `target_sha` not in the tip: state `stale`, reason `target_rewritten`. Tip not in `merge_sha`: state `stale`, reason `target_moved`. Otherwise `_advance` like steps 2 and 3 above (compare-and-swap or `git merge --ff-only` in a clean checked-out worktree), at most 3 attempts then `failed`.
+4. State `merged`; sweep pins. The factory integration branch is not advanced here; `follow_target` brings its tip before the next work ticket.
+
+`branch_merge.apply` does not compare `project.target_branch` with the row's destination: the destination belongs to the merge. When the destination is checked out, the service reads HEAD of that checkout right before the fast-forward and again after it. If the user switches branch in the instant between the first read and git taking its lock, git moves the branch that is checked out then. The service reports it if the checkout is still on the other branch, and does not move that branch back; if the user already switched back, it is not noticed.
+
+`branch_merge.renew` is only for a `stale` row (`BAD_STATE` otherwise). Under the project lock and in one transaction with `replaces=`: a new ticket and row with the same sources and `target_sha` = current destination tip; if the old `target_sha` is still in the tip, `start_sha` = old `merge_sha`, so only the destination's new commits are merged and reviewed; if the destination was rewritten, `start_sha` = the tip and every source is merged again; `client_key = "renew:" + old_ticket_id`; old row `discarded`, old proposal ref deleted, pins swept. If the destination already contains every source and did not keep the old target, it fails with `MERGE/nothing`. `branch_merge.discard` cancels and interrupts the ticket if it is open, then under the lock sets an active row to `discarded`, deletes the proposal ref and sweeps pins; other states answer `BAD_STATE`. `project.remove` discards the open branch merges of the project, cancels their tickets and deletes their pins and results; branches, commits and finished tickets stay.
 
 ## 7. Claude Code harness for all roles
 
@@ -1030,6 +1101,7 @@ Same user, other programs: out of scope, as in the README (they can read our mem
 | Chat | a repository tells the chat to propose something | proposals do nothing until confirmed, the card shows the full params, decisions are not proposable |
 | Try command | new code runs before the user approves | sandbox, no network by default, time limit, copy without `.git`; clear warning for running by hand |
 | Merge click | git in the user's checkout runs code of the merge | safe helper, `filter=` refused in the merged tree, no hooks; never forces, stashes or resets |
+| Branches of the user | a hostile branch name, ref or commit makes git run code or stall the service, moves another ref or loses commits | listing refuses non-UTF-8, overlong, `HEAD`/`-`, aliases, non-commits, integration and ticket branches and lists a commit git cannot describe without date or subject; create checks destination and sources together (`branches` with name and reason), has 20 s for its git calls (`MERGE/failed` past them; ref writes are outside that limit and keep the general per-git-call limit), and pins each chosen sha under `refs/factory-graph/pins/<ticket_id>/<sha>` before the row (owner `new-<project_id>` while creating), with each project sweeping only its own pins and results; at most 3 branch reads use git at once, and at most 2 of one project: busier `branch_merge.*` reads answer from the stored row with `checked = false` instead of waiting for the project lock, and `branch.list` answers `LIMIT` with `what="branches"`; source refs are read-only and nothing is pushed; every git call overrides repository config, switching off hooks, filters, merge drivers, signature programs, default merge strategy and `branch.<name>.mergeOptions`; merges are computed apart with `git merge-tree` in a temporary git dir with no attributes and written with the result's `.gitattributes`, the staged tree is checked before anything is accepted, ignored files in the way are saved in the discarded ref, and submodules, filters, unrelated histories or a rewritten destination stop them; branch names and content are data in prompts and the UI; the destination moves only in `branch_merge.apply` with the checkout rules of 6.5. When the destination is checked out, the service reads HEAD of that checkout right before the fast-forward and again after it. If the user switches branch in the instant between the first read and git taking its lock, git moves the branch that is checked out then. The service reports it if the checkout is still on the other branch, and does not move that branch back; if the user already switched back, it is not noticed. Discard, merge and project removal sweep pins and proposal refs |
 | Notifications | markup or option injection | `--` before the text; control characters removed, `& < >` escaped, 120 characters |
 | Claude Code | gets a tool we did not give | exact match of the tool list, `ready` gate, empty cwd |
 | Relay socket | another process takes the place of the relay | 0700 directory, uid check, one connection |

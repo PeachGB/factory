@@ -1,14 +1,17 @@
+import { useState } from "react";
 import { call, useAction, useQuery } from "../api/client";
 import type { Project, TicketRow } from "../api/types.gen";
 import { useToast, usePipeline } from "../app/shared";
 import { format, go } from "../app/route";
 import { Stages } from "../pipeline/Stages";
 import { currentRuns, slotStates } from "../pipeline/layout";
-import { useText } from "../text";
+import { useText, visible } from "../text";
 import { Icon } from "../ui/Icon";
 import { Button, Empty, Segments, Tag } from "../ui/kit";
 import { ErrorNote, Loaded, useNow } from "../ui/kit-extra";
+import { BranchMergeNotices } from "./BranchMerge";
 import { Chat } from "./Chat";
+import { MergeBranchesDialog } from "./MergeBranches";
 
 const RANK = { high: 0, normal: 1, low: 2 };
 const CHANGES_ROWS = new Set(["created", "claimed", "needs_you", "answered", "released", "done", "failed", "cancelled", "cancel_requested", "new_generation", "stage", "change", "ticket", "retried", "priority", "started", "interrupted", "warning"]);
@@ -18,6 +21,7 @@ export function ProjectHome({ project }: { project: Project }) {
   const id = project.doc.id;
   const list = useQuery("ticket.list", { project_id: id, limit: 200 }, (e) => CHANGES_ROWS.has(e.kind));
   const toast = useToast();
+  const [merging, setMerging] = useState(false);
   const manual = project.doc.mode === "manual";
   const act = (work: () => Promise<unknown>) => void work().catch((e) => toast(errorText(e), true));
   const setMode = (mode: "manual" | "auto") => act(() => call("project.update", { doc: { ...project.doc, mode }, base_hash: project.hash }));
@@ -30,15 +34,18 @@ export function ProjectHome({ project }: { project: Project }) {
         <span className="grow" />
         <Button icon={project.paused ? "play" : "pause"} onClick={() => act(() => call("project.pause", { id, paused: !project.paused }))}>{project.paused ? t("homeResume") : t("homePause")}</Button>
         <Button icon="gear" onClick={() => go({ at: "project-settings", project: id })}>{t("homeProjectSettings")}</Button>
+        <Button icon="merge" onClick={() => setMerging(true)}>{t("branchesButton")}</Button>
         <Button kind="primary" icon="plus" title="Ctrl+N" onClick={() => go({ at: "new", project: id })}>{t("homeNewTicket")}</Button>
       </header>
       <section className="home-main" aria-label={t("homeTicketsAria")}>
         {project.paused && <div className="notice"><Icon name="pause" /><span className="grow">{project.pause_reason ? t("homePausedReason") : t("homePaused")}</span></div>}
         {project.issues.map((i) => <div key={i.path + i.code} className={`notice ${i.severity === "error" ? "notice-bad" : ""}`}><Icon name="warn" /><span className="grow wrap-anywhere">{issueText(i)}</span></div>)}
         <MergeNotice project={project} />
+        <BranchMergeNotices project={project} />
         <Loaded query={list} lines={6}>{({ tickets }) => <Queue project={project} tickets={tickets} manual={manual} />}</Loaded>
       </section>
       <Chat project={project} />
+      {merging && <MergeBranchesDialog project={project} onClose={() => setMerging(false)} />}
     </div>
   );
 }
@@ -120,7 +127,7 @@ function Section({ title, count, children }: { title: string; count?: number; ch
 
 /** The running ticket, with its pipeline, right on the project page. */
 function Playing({ t: row, project }: { t: TicketRow; project: Project }) {
-  const { t, lasted } = useText();
+  const { t, lasted, ticketTitle } = useText();
   const { data } = useQuery("ticket.get", { id: row.id }, (e) => e.ticket_id === row.id && e.kind !== "checks");
   const pipeline = usePipeline(data ? (data.ticket.pipeline ? { hash: data.ticket.pipeline.hash } : { id: project.doc.pipeline }) : null, project.doc.mode === "manual");
   const now = useNow();
@@ -130,7 +137,7 @@ function Playing({ t: row, project }: { t: TicketRow; project: Project }) {
   return (
     <a className="playing sheet" href={format({ at: "ticket", project: project.doc.id, ticket: row.id })}>
       <span className="row">
-        <strong className="grow wrap-anywhere playing-title">{row.title}</strong>
+        <strong className="grow wrap-anywhere playing-title">{visible(ticketTitle(row.title, row.kind))}</strong>
         <Tag tone="run" icon="spin">{who ? t("homeWorkingNow", { who, duration: lasted(run!.started_at, null, now) }) : t("homeWorking")}</Tag>
       </span>
       {pipeline && data ? <Stages compact stages={pipeline.stages} states={slotStates(pipeline.stages, data.ticket, runs)} label={t("homeStageOf")} /> : null}
@@ -139,14 +146,14 @@ function Playing({ t: row, project }: { t: TicketRow; project: Project }) {
 }
 
 function Row({ t: ticket, manual, project }: { t: TicketRow; manual: boolean; project: Project }) {
-  const { t, ticketState, priorityName, templateName, backendText, ago } = useText();
+  const { t, ticketState, priorityName, templateName, backendText, ago, ticketTitle } = useText();
   const state = ticketState(ticket, manual);
   const start = useAction();
   const waits = ticket.state === "queued" && ticket.start !== "now" && (manual || ticket.start === "hold");
   return (
     <li className={`ticket ${ticket.state === "needs_you" ? "ticket-call" : ""}`}>
       <a className="grow" href={format({ at: "ticket", project: project.doc.id, ticket: ticket.id })}>
-        <span className="ticket-title">{ticket.title}</span>
+        <span className="ticket-title">{visible(ticketTitle(ticket.title, ticket.kind))}</span>
         <span className="small muted">
           {ticket.kind === "merge" ? "merge" : templateName(ticket.template)}{ticket.priority !== "normal" && t("homePriority", { priority: priorityName(ticket.priority) })}, {ago(ticket.updated_at)}
           {ticket.state === "failed" && ticket.error && <span className="wrap-anywhere">. {backendText(ticket.error).slice(0, 160)}</span>}

@@ -150,14 +150,9 @@ def _info_attributes_has_filter(
         raise RepoError("not_git", "could not inspect the repository attributes")
     path = Path(gitflow._line(res.stdout))
     try:
-        fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_CLOEXEC)
+        content = gitflow._read_regular(path, 1_048_576)
     except FileNotFoundError:
         return False
-    except OSError:
-        raise RepoError("lfs", "could not inspect repository attributes safely") from None
-    try:
-        with os.fdopen(fd, "rb") as handle:
-            content = handle.read(1_048_576)
     except OSError:
         raise RepoError("lfs", "could not inspect repository attributes safely") from None
     return gitflow.GitWorkspace._attributes_use_filter(content)
@@ -322,6 +317,11 @@ class ProjectStore:
                     "SELECT DISTINCT project_id FROM merges",
                 ).fetchall()
             }
+            branch_merge_ids = {
+                str(row["project_id"]) for row in conn.execute(
+                    "SELECT DISTINCT project_id FROM branch_merges",
+                ).fetchall()
+            }
             thread_ids = {
                 str(row["project_id"]) for row in conn.execute(
                     "SELECT DISTINCT project_id FROM threads",
@@ -331,7 +331,7 @@ class ProjectStore:
         for row in ticket_rows:
             repos_by_id.setdefault(str(row["project_id"]), set()).add(row["repo"])
         busy: set[str] = set()
-        for project_id in set(repos_by_id) | merge_ids | thread_ids:
+        for project_id in set(repos_by_id) | merge_ids | branch_merge_ids | thread_ids:
             repos = repos_by_id.get(project_id)
             if not repos:
                 removed = self._removed_repo(project_id)

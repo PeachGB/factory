@@ -6,6 +6,7 @@ click: always a fast-forward to exactly the commit they saw, never forced, stash
 """
 from __future__ import annotations
 
+import json
 import os
 import secrets
 import shlex
@@ -14,7 +15,7 @@ from typing import Any
 
 from .api.schema import ProjectDoc
 from .contracts import IntegrationResult, WorkspaceError, WorkspaceInfo
-from .gitflow import GitWorkspace, _Ctx, _decode
+from .gitflow import GitWorkspace, _Ctx, _decode, _read_regular
 from .integration import Integration, ProjectGit, Tips
 from .queue import Merge, Ticket, TicketQueue
 
@@ -293,21 +294,31 @@ class MergeDesk:
         self.integration.refresh_after(project)
         return view
 
-    def _advance(self, git: ProjectGit, merge: Merge, tips: Tips) -> None:
+    def _advance(self, git: ProjectGit, merge: Merge, tips: Tips, *, deref: bool = True) -> None:
         assert tips.target is not None and merge.merge_sha is not None
+        target_ref = str(git.target_ref)
         checkout = self._check_checkout(git, merge, tips)
         if checkout is None:
-            git._update_ref(git.repo, str(git.target_ref), merge.merge_sha, tips.target)    # lost race: look again
+            git._update_ref(git.repo, target_ref, merge.merge_sha, tips.target, deref=deref)   # lost race: look again
             return
+        where = {"path": str(checkout.cwd), "command": _command(checkout.cwd, merge.merge_sha)}
+        # git merge moves whatever is checked out, and the user can switch branch while the checks above run.
+        if _checked_out(git, checkout) != target_ref:
+            raise MergeError("in_progress", "that checkout is on another branch now", **where)
         result = git._run(
             checkout, ["merge", "--ff-only", "--no-autostash", "--no-stat", merge.merge_sha],
             conf=("merge.autoStash=false", "submodule.recurse=false"), check=False,
         )
-        if result.exit_code != 0 and git._rev(git.repo, str(git.target_ref)) == tips.target:
+        tip = git._rev(git.repo, target_ref)
+        if result.exit_code != 0 and tip == tips.target:
             message = _decode(result.stderr).strip()[:2000]
+            raise MergeError("failed", message or "git could not advance the branch", **where)
+        now = _checked_out(git, checkout)
+        if result.exit_code == 0 and now != target_ref and tip != merge.merge_sha:
             raise MergeError(
-                "failed", message or "git could not advance the branch",
-                path=str(checkout.cwd), command=_command(checkout.cwd, merge.merge_sha),
+                "failed",
+                f"that checkout changed to {json.dumps(now or 'a commit without a branch')} while {target_ref} was "
+                f"advancing. Look at it: it may have moved to {merge.merge_sha}", **where,
             )
 
     def _check_checkout(self, git: ProjectGit, merge: Merge, tips: Tips) -> _Ctx | None:
@@ -331,9 +342,7 @@ class MergeDesk:
                 continue
             for state_name in ("rebase-merge", "rebase-apply"):
                 try:
-                    head_name = (git_dir / state_name / "head-name").read_text(
-                        encoding="utf-8", errors="replace",
-                    ).strip()
+                    head_name = _read_regular(git_dir / state_name / "head-name").decode("utf-8", "replace").strip()
                 except OSError:
                     continue
                 if head_name == target_ref:
@@ -385,6 +394,12 @@ class MergeDesk:
         if in_the_way:
             raise MergeError("untracked", "new files are already there", files=in_the_way[:MAX_FILES], **where)
         return checkout
+
+
+def _checked_out(git: ProjectGit, checkout: _Ctx) -> str | None:
+    """The branch that HEAD of this worktree ends in, or None when it is detached."""
+    head = git._run(checkout, ["symbolic-ref", "--quiet", "HEAD"], check=False)
+    return _decode(head.stdout).rstrip("\n") if head.exit_code == 0 else None
 
 
 def _in_the_way(root: Path, name: str, tracked: set[str]) -> bool:

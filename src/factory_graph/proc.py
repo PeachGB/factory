@@ -62,11 +62,13 @@ class _Capture(threading.Thread):
     def __init__(
         self, stream, limit: int, on_line: Callable[[bytes], None] | None = None,
         max_line: int | None = None, on_overflow: Callable[[], None] | None = None,
+        on_bytes: Callable[[bytes], None] | None = None,
     ) -> None:
         super().__init__(daemon=True)
         self._stream, self._half = stream, max(limit // 2, 1)
         self._head, self._tail, self.truncated = bytearray(), bytearray(), False
         self._on_line = on_line
+        self._on_bytes = on_bytes
         self._max_line = max_line
         self._on_overflow = on_overflow
         self._linebuf = bytearray()
@@ -76,6 +78,8 @@ class _Capture(threading.Thread):
     def run(self) -> None:
         try:
             while chunk := self._stream.read1(65536):
+                if self._on_bytes is not None:
+                    self._on_bytes(chunk)
                 room = self._half - len(self._head)
                 self._head += chunk[:max(room, 0)]
                 self._tail += chunk[max(room, 0):]
@@ -142,8 +146,10 @@ def run(
     max_output: int = 1_000_000, merge_stderr: bool = False, stdin: bytes | None = None,
     on_stdout_line: Callable[[bytes], None] | None = None,
     max_line: int | None = None,
+    on_stdout: Callable[[bytes], None] | None = None,
 ) -> ProcResult:
-    """OSError only when our own interpreter cannot start; a missing program is exit code 127."""
+    """OSError only when our own interpreter cannot start; a missing program is exit code 127. `on_stdout` gets
+    all the output, in pieces, also what is over `max_output`."""
     proc = subprocess.Popen(
         [sys.executable, "-I", "-S", "-c", _LAUNCHER, str(os.getpid()), *argv],
         cwd=cwd, env=dict(env), start_new_session=True,
@@ -183,7 +189,7 @@ def run(
         proc.stdout, max_output,
         handle_line if on_stdout_line is not None else None,
         max_line=max_line if on_stdout_line is not None else None,
-        on_overflow=handle_overflow if on_stdout_line is not None else None,
+        on_overflow=handle_overflow if on_stdout_line is not None else None, on_bytes=on_stdout,
     )
     err = None if merge_stderr else _Capture(proc.stderr, max_output)
     if stdin is not None:

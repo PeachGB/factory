@@ -489,6 +489,65 @@ def test_prepare_removes_leftover_index_lock_in_ticket_git_dir(h: Harness) -> No
     assert gw.commit(info, "ok", tree)
 
 
+def test_a_pipe_in_another_worktree_does_not_stop_prepare_for_ever(h: Harness) -> None:
+    repo = h.repo_with_dev()
+    GitWorkspace(h.tmp_path / "state", "dev").prepare("t-1", "title", repo)
+    odd = repo / ".git" / "worktrees" / "a-odd"
+    odd.mkdir()
+    os.mkfifo(odd / "gitdir")
+    script = (
+        "import sys\nfrom pathlib import Path\nfrom factory_graph.gitflow import GitWorkspace\n"
+        "ws = GitWorkspace(Path(sys.argv[1]), 'dev', timeout_s=3)\n"
+        "print(ws._admin_for_worktree(Path(sys.argv[2], '.git'), ws._worktrees_dir / 't-1').name, flush=True)\n"
+        "ws.prepare('t-1', 'title', Path(sys.argv[2]))\n"
+    )
+    done = subprocess.run(
+        [sys.executable, "-c", script, str(h.tmp_path / "state"), str(repo)], capture_output=True, text=True, timeout=60,
+    )
+    # Git waits for the pipe too, but we end it.
+    assert done.stdout == "t-1\n" and done.returncode == 1 and "WorkspaceError" in done.stderr, done.stderr
+
+
+@pytest.mark.parametrize("lock, command", [
+    ("refs/heads/dev.lock", "update refs/heads/dev {tip}"),
+    ("packed-refs.lock", "delete refs/heads/dev"),
+])
+def test_the_config_of_a_repository_cannot_make_git_wait_for_a_lock(h: Harness, lock: str, command: str) -> None:
+    repo = h.repo_with_dev()
+    tip = h.new_commit(repo, h.rev(repo, "dev"), {"a.txt": "more\n"})
+    h.git(repo, "pack-refs", "--all")
+    h.git(repo, "config", "core.packedRefsTimeout", "-1")
+    h.git(repo, "config", "core.filesRefLockTimeout", "-1")
+    path = repo / ".git" / lock
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text("")
+    ws = GitWorkspace(h.tmp_path / "state", "dev")
+    argv = ws._prefix(gitflow._Ctx(cwd=repo, git_dir=repo / ".git"))
+    done = subprocess.run(
+        [*argv, "update-ref", "--stdin"], cwd=repo, input=command.format(tip=tip) + "\n",
+        env=gitflow._env(), capture_output=True, text=True, timeout=20,
+    )
+    assert done.returncode != 0 and path.name in done.stderr
+
+
+def test_a_git_in_another_linked_worktree_counts_when_the_lock_is_in_the_repository(h: Harness) -> None:
+    repo = h.repo_with_dev()
+    ws = GitWorkspace(h.tmp_path / "state", "dev")
+    info = ws.prepare("t-1", "title", repo)
+    linked = h.tmp_path / "linked"
+    h.git(repo, "worktree", "add", "-q", "--detach", str(linked))
+    child = subprocess.Popen(["git", "cat-file", "--batch"], cwd=linked, stdin=subprocess.PIPE, stdout=subprocess.DEVNULL)
+    try:
+        while Path(f"/proc/{child.pid}/comm").read_bytes() != b"git\n":
+            time.sleep(0.005)
+        admin = repo / ".git" / "worktrees" / "t-1"
+        assert gitflow._running_git(repo, repo / ".git", admin, info.path) == child.pid
+        assert gitflow._running_git(None, repo / ".git", admin, info.path) is None
+    finally:
+        child.kill()
+        child.wait(10)
+
+
 # --- merge and integrate ---------------------------------------------------
 
 def test_merge_up_to_date_then_merged(h: Harness) -> None:
@@ -1513,7 +1572,7 @@ def test_prepare_repairs_partial_worktree_add_and_unregistered_partial_directory
     assert (info2.path / "a.txt").read_text() == "base\n"
 
 
-def test_merge_error_message_keeps_file_names_and_no_double_period(h: Harness) -> None:
+def test_a_merge_saves_what_was_only_staged(h: Harness) -> None:
     repo = h.repo_with_dev()
     base = h.rev(repo, "dev")
     integration_sha = h.new_commit(repo, base, {"a.txt": "integration\n"})
@@ -1523,12 +1582,30 @@ def test_merge_error_message_keeps_file_names_and_no_double_period(h: Harness) -
     h.git(info.path, "add", "a.txt")
     (info.path / "a.txt").write_text("base\n")
     h.move_ref(repo, "refs/heads/dev", integration_sha, base)
+    result = gw.merge_integration(info)
+    ref = "refs/factory-graph/discarded/factory/t-merge-msg/1"
+    assert result.status == "merged" and ref in result.detail
+    assert (info.path / "a.txt").read_text() == "integration\n"
+    assert h.git(repo, "show", f"{ref}:a.txt").stdout == b"staged only\n"
+
+
+def test_merge_error_message_keeps_file_names_and_no_double_period(h: Harness, monkeypatch: pytest.MonkeyPatch) -> None:
+    repo = h.repo_with_dev()
+    base = h.rev(repo, "dev")
+    gw = GitWorkspace(h.tmp_path / "state", "dev")
+    info = gw.prepare("t-merge-msg", "title", repo)
+    h.move_ref(repo, "refs/heads/dev", h.new_commit(repo, base, {"a.txt": "integration\n"}), base)
+    apart = GitWorkspace._merge_apart
+
+    def late(self: GitWorkspace, *args: object) -> object:
+        (info.path / "a.txt").write_text("a late change\n")
+        return apart(self, *args)
+    monkeypatch.setattr(GitWorkspace, "_merge_apart", late)
     with pytest.raises(WorkspaceError) as excinfo:
         gw.merge_integration(info)
     message = str(excinfo.value)
     assert "a.txt" in message
     assert ".." not in message
-    assert not message.endswith("..")
 
 
 def test_commit_first_tree_comparison_refuses_uncommitted_change_seen_as_head_tree(h: Harness) -> None:

@@ -19,6 +19,7 @@ Every part below ended with an independent ACCEPT. Most were rejected at least o
 | Desktop app | `rev-ui.md`, `rev-prerelease.md`; QA verdict YES at c21b9ec | Reviews in Chromium; QA drove every main flow in the native debug window, demo harness |
 | Import preview | `sec-prerelease.md` | 1,600 random files: no change of route went unreported |
 | Arch package and service start | `rev-arch.md` | Clean `makepkg`; run at its real `/usr` paths in a sandbox |
+| Merge the user's own local branches, and the new merge step of every ticket | `merge-branches/sec-3.md`, `merge-branches/rev-3.md`, both round 7 | General and security reviews with reproductions; thousands of random merges compared with plain git; QA in Chromium with the demo harness |
 
 QA clicked these for real in the native window: add project, "Probar", merge apply, import apply, save an agent, and more than 20
 desktop notifications (dunst). Its report is `~/.cache/factory-graph-qa/report.md`. Screens changed after c21b9ec (chat proposals,
@@ -38,6 +39,7 @@ OpenCode Go. Claude Code as builder was one single role call, not a ticket.
 - A real Secret Service keyring.
 - How a provider words a reached usage limit.
 - Heavy load, a dependency audit, git versions other than 2.56.1, and other file systems.
+- A branch merge with real models, or in the native window: only the demo harness and Chromium.
 
 ## Known limits, deferred on purpose
 
@@ -53,6 +55,33 @@ Git:
   but a later ticket that adds a file with that name is refused.
 - Aborting a merge does not report a tracked file inside a folder of mode 000 as unsaved, and a file marked assume-unchanged makes
   each retry fail. Nothing was lost in either case.
+
+Merges, and merging the user's own branches. Nothing here loses work without notice, except where it says so:
+- A destination branch with a file stored with CRLF and marked as text: the ticket gets ready, but apply says that there are changes
+  without a commit, because git itself shows the file as changed. With such a file in HEAD, a ticket that changed nothing may be refused.
+- When a binary file marked as text stops a merge, the message names the file but does not say that `-text` in `.gitattributes`
+  solves it. A repository that already has a binary file with CRLF under an explicit `* text` cannot merge until it gets `-text`.
+- A binary file without any NUL byte, marked `text` by name, can be stored with its line endings changed, without notice.
+- An encoding (`working-tree-encoding`) changed in `.gitattributes` with no merge pending, or a file edited but left in the old
+  encoding during a conflict, can store wrong text without notice. A conflict left half way by an older version in such a repository
+  too: abandon it and merge again.
+- A right answer can be sent back until the round limit when the destination stores raw UTF-16 or latin1, the branch adds the encoding,
+  and the resolver keeps the destination's `.gitattributes`. If the resolver drops an `eol` line, the files are stored with the other
+  line endings; the diff shows it.
+- A file stored with an expanded `$Id$` and the `ident` attribute stops the merge, and so does `core.symlinks=false` with a UTF-16
+  pattern that matches a link.
+- If the branch being merged is deleted or moved and `git gc` removes its commit while a conflict is open, the ticket stops; abort
+  works. A ref per ticket would keep the commit.
+- Aborting a merge with a submodule moved on both sides fails.
+- After a SIGKILL, `index-*`, `merge-*.git` and `written-*` stay in the state directory's `gitflow/tmp`. Nothing cleans it.
+- Ignored files saved before a merge have no size limit.
+- Switching the destination branch in the last instant of apply is not caught.
+- Creating a branch merge is refused after 20 s, which a very deep history without a commit-graph can reach; the message says how to
+  write one. Renew and apply have no time limit. Two slow projects can take the three places for reading.
+- A FIFO in the repository makes preparing the worktree fail after up to 120 s.
+- A user's ref called exactly `refs/factory-graph`, `refs/factory-graph/pins` or `refs/factory-graph/merge` breaks creation or the result.
+- The user's own `merge.*` settings and merge drivers do not count.
+- Large merges are slower than before: 20,000 files took 2.5 s, against 0.9 s.
 
 App and service:
 - From `docs/UX.md`: Ctrl+Tab between projects, right-click menu on tickets, a warning about a similar ticket, and "Tenés cambios

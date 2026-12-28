@@ -5,7 +5,7 @@ import json
 import os
 import queue
 import threading
-from collections.abc import Callable, Mapping, Sequence
+from collections.abc import Callable, Iterable, Mapping, Sequence
 from dataclasses import dataclass
 from fnmatch import fnmatchcase
 from functools import lru_cache
@@ -18,12 +18,16 @@ from langgraph.types import interrupt
 
 from .config import ROLE_OUTPUT
 from .contracts import (
+    MERGE_FILES_MAX,
     OUTPUT_MODELS,
     Access,
     ChangesPort,
     Checks,
     FollowUps,
     Harness,
+    MergeResult,
+    MergeStep,
+    MergeStepError,
     ModelRef,
     NullChanges,
     NullRecorder,
@@ -37,6 +41,7 @@ from .contracts import (
     WorkspaceError,
     WorkspaceInfo,
     WorktreeRepairable,
+    shown,
 )
 from .pipeline import Compiled, reachable
 from .pipeline import compile as compile_pipeline
@@ -234,6 +239,7 @@ class GraphState(TypedDict, total=False):
     approval: dict[str, Any] | None
     reported_tree: str | None
     integrated_base: str | None
+    merge_step: dict[str, Any] | None
 
 
 def initial_state(
@@ -513,6 +519,48 @@ def _quoted_names(names: Any) -> str:
     return ", ".join(json.dumps(str(name)) for name in names)
 
 
+def _first_names(names: Sequence[str], unmarked: int = 0) -> str:
+    """`unmarked`: the first ones are never cut, because nothing else would tell of them."""
+    shown_max = max(MERGE_FILES_MAX, unmarked)
+    more = len(names) - shown_max
+    return _quoted_names(names[:shown_max]) + (f" and {more} more ({len(names)} in total)" if more > 0 else "")
+
+
+_ATTRIBUTES_CONFLICT = (
+    " A .gitattributes is in conflict: every file it names, also one that is not in conflict, is now on disk in the "
+    "encoding and with the line endings of the last line that matches it. If you keep another line, write those "
+    "files again in the encoding of the line you keep; otherwise git would store wrong text, and the merge is sent "
+    "back to you."
+)
+
+
+def _conflicts_text(merge: MergeResult) -> str:
+    if not merge.kinds:
+        return _first_names(merge.files, merge.unmarked)
+    listed = zip(merge.files[:MERGE_FILES_MAX], merge.kinds, strict=False)
+    rows = [f"- {json.dumps(name)}: {kind}" for name, kind in listed]
+    if len(merge.files) > MERGE_FILES_MAX:
+        rows.append(
+            f"- and {len(merge.files) - MERGE_FILES_MAX} more, all with conflict markers; {len(merge.files)} files "
+            "in total"
+        )
+    return "\n" + "\n".join(rows) + "\n"
+
+
+def _with_unmarked(plan: Mapping[str, Any], merge: MergeResult) -> dict[str, Any]:
+    """The reviewer's plan with the conflicts that the diff may not show: a file that stays as the destination has it
+    is not in it."""
+    rows = "; ".join(
+        f"{json.dumps(shown(name))} ({kind})"
+        for name, kind in zip(merge.files[:merge.unmarked], merge.kinds, strict=False)
+    )
+    return {**plan, "acceptance_criteria": [
+        *(plan.get("acceptance_criteria") or []),
+        "These conflicts left no markers, and the diff does not show a file that stayed as the destination has it. "
+        f"The resolver's report says what was decided for each one, and why: {rows}.",
+    ]}
+
+
 def _files_text(deps: GraphDeps, ws: WorkspaceInfo, state: Mapping[str, Any]) -> str:
     diff = deps.workspace.diff(ws, max_chars=deps.limits.max_diff_chars)
     files = list(diff.files)
@@ -612,6 +660,17 @@ def _workspace_error_updates(
     )
 
 
+def _merge_stuck_updates(
+    node: str, exc: MergeStepError, redact: Callable[[str], str],
+) -> dict[str, Any]:
+    text = redact(str(exc))
+    payload = _ask_payload(
+        "merge_stuck", f"{text} Suggested answer: retry or abandon.",
+        {"node": node, "error": text, "files": list(exc.step["files"])},
+    )
+    return _ask_update(node, payload, merge_step=exc.step, last={"node": node, "kind": "merge_stuck"})
+
+
 def _worktree_repair_updates(
     state: Mapping[str, Any],
     exc: WorktreeRepairable,
@@ -705,6 +764,7 @@ def _route(deps: GraphDeps, flow: Flow, name: str, state: Mapping[str, Any]) -> 
         ("commit", "ok"): "sync",
         ("sync", "ok"): "integrate",
         ("sync", "changed"): flow.checks,
+        ("sync", "next"): flow.entry,
         ("integrate", "moved"): "sync",
         ("integrate", "integrated"): "finish",
         (flow.terminal, "reported"): "finish",
@@ -1145,6 +1205,9 @@ def _build_node(
     if result.status is not Status.OK or report is None:
         message = None if result.status is not Status.OK else f"{key} returned an invalid or missing report"
         return {**_role_failed_updates(flow, state, key, result, message, run=run, runs=runs), **base_updates}
+    if _stepwise(deps):
+        # Whoever judges the merge has to know what was dropped, and why.
+        base_updates["reports"] = {**base_updates["reports"], key: {"tree": None, "report": report}}
     return {
         **base_updates,
         "attempts": _bumped_attempts(state, key),
@@ -1160,6 +1223,9 @@ def _build_node(
 def _checks_node(deps: GraphDeps, state: GraphState, flow: Flow) -> dict[str, Any]:
     ws = _ws(state)
     limits = deps.limits
+    lost = _lost_merge(deps, flow, state, "checks")
+    if lost is not None:
+        return lost
     tree = deps.workspace.snapshot(ws)
     diff = deps.workspace.diff(ws, max_chars=int(limits.max_diff_chars))
     # A merge may come out equal to the target, and its parts were reviewed one by one, whatever their size.
@@ -1172,14 +1238,14 @@ def _checks_node(deps: GraphDeps, state: GraphState, flow: Flow) -> dict[str, An
         )
         return _ask_update(str(flow.fixer), payload, last={"node": "checks", "kind": "no_changes"})
     over_limit = bool(diff.truncated) or len(diff.text) > int(limits.max_diff_chars)
-    if over_limit and not merge and state.get("large_diff_consent_tree") != tree:
+    if over_limit and (not merge or _stepwise(deps)) and state.get("large_diff_consent_tree") != tree:
         payload = _ask_payload(
             "diff_too_large",
             f"Diff exceeds {limits.max_diff_chars} characters ({len(diff.text)} chars, "
             f"truncated={bool(diff.truncated)}). Reply to consent to review this large diff, or 'abandon'.",
             {
                 "tree": tree,
-                "files": list(diff.files),
+                "files": _shown_files(deps, diff.files),
                 "chars": len(diff.text),
                 "limit": int(limits.max_diff_chars),
                 "truncated": bool(diff.truncated),
@@ -1272,6 +1338,10 @@ def _verifier_task(deps: GraphDeps, flow: Flow, state: GraphState, role: str) ->
         + "\n\n"
         + _reports_text(state, flow.pre_reports, "Reports from product, architect and design")
         + (_reports_text(state, flow.post_reports, "Release report") if base == "review" else "")
+        + (
+            _reports_text(state, tuple(sorted(flow.writers)), "Report of the merge resolution")
+            if _stepwise(deps) else ""
+        )
         + _feedback_text(state)
         + _join_notes(state, role, "Notes")
         + f"Judge the current snapshot and return your {base} verdict."
@@ -1554,14 +1624,86 @@ def _approval_node(deps: GraphDeps, flow: Flow, state: GraphState, name: str) ->
     payload = _ask_payload(
         "approval",
         "The result is ready. Answer 'approve' to integrate it, 'abandon', or say what to change.",
-        {"tree": tree, "files": [str(f) for f in diff.files], "node": name},
+        {"tree": tree, "files": _shown_files(deps, diff.files), "node": name},
     )
     return _ask_update(name, payload, last={"node": name, "kind": "approval"})
 
 
+def _stepwise(deps: GraphDeps) -> bool:
+    """Is this a merge of branches that nobody reviewed? They go one at a time, each with its own review."""
+    return bool(getattr(deps.workspace, "stepwise", False))
+
+
+def _next_step(deps: GraphDeps, state: Mapping[str, Any]) -> MergeStep | None:
+    """The branch that is still missing in the ticket's HEAD. Git says so, not a counter."""
+    return deps.workspace.merge_step(_ws(state)) if _stepwise(deps) else None
+
+
+def _step_updates(deps: GraphDeps, flow: Flow, state: Mapping[str, Any], step: MergeStep) -> dict[str, Any]:
+    """A new branch starts with all its rounds. `attempts` goes on: it keeps the session ids apart."""
+    return {
+        "merge_step": step.public(), "plan": dict(step.plan),
+        "round": 0, "round_limit": _rounds(deps, flow),
+        "conflict_round": 0, "conflict_limit": int(deps.limits.conflict_rounds),
+        "tree": None, "checked_tree": None, "approved_tree": None, "checks_result": None,
+        "verdicts": {}, "reports": {}, "feedback": [], "notes": {}, "invalid": {},
+        "approval": None, "rejections": 0, "commit_sha": None, "commit_error": None, "commit_refusals": 0,
+        "large_diff_consent_tree": None, "worktree_repair": False,
+    }
+
+
+def _shown_files(deps: GraphDeps, files: Iterable[str]) -> list[str]:
+    """The branches of a stepwise merge come from anywhere, and so do the names of their files."""
+    return [shown(str(f)) if _stepwise(deps) else str(f) for f in files]
+
+
+def _lost_merge(deps: GraphDeps, flow: Flow, state: Mapping[str, Any], node: str) -> dict[str, Any] | None:
+    """Back to the merge node when the merge of this step is gone: committing without it would be a plain commit
+    with the message of the merge, and then the branch would be merged again."""
+    step = state.get("merge_step")
+    if not _stepwise(deps) or not step or deps.workspace.has_merge(_ws(state), step["sha"]):
+        return None
+    return {"redirect": flow.entry, "ask": None, "resume_to": None, "last": {"node": node, "kind": "merge_lost"}}
+
+
+def _landing_sync(deps: GraphDeps, state: GraphState, flow: Flow) -> dict[str, Any]:
+    """After a commit: the next branch of a stepwise merge, or the last look at the integration branch."""
+    if not _stepwise(deps):
+        return _sync_node(deps, state, flow)
+    done = {"ask": None, "resume_to": None}
+    if _next_step(deps, state) is not None:
+        return {**done, "outcome": "next", "last": {"node": "sync", "kind": "next"}}
+    # It merges nothing here, not even what the user commits right now: that is a step, with its own review.
+    if deps.workspace.snapshot(_ws(state)) != state.get("checked_tree"):
+        return {**done, "outcome": "changed", "checks_mode": "review", "last": {"node": "sync", "kind": "changed"}}
+    return {**done, "outcome": "ok", "last": {"node": "sync", "kind": "up_to_date"}}
+
+
 def _merge_node(deps: GraphDeps, flow: Flow, state: GraphState, name: str) -> dict[str, Any]:
     """Entry of a merge ticket: bring the user's branch into the integration branch, in the worktree."""
-    updates = _sync_node(deps, state, flow)
+    step = _next_step(deps, state)
+    fresh: dict[str, Any] = {} if step is None else _step_updates(deps, flow, state, step)
+    if step is not None and step.kind == "destination":
+        moved = int(state.get("moved_rounds") or 0) + 1
+        fresh["moved_rounds"] = moved
+        if moved > SYNC_MOVED_MAX:
+            payload = _ask_payload(
+                "moved_limit", f"The destination moved {moved} times while its merge was being reviewed. "
+                "Suggested answer: retry or abandon.", {"count": moved, "node": name},
+            )
+            return _ask_update(name, payload, **fresh, last={"node": name, "kind": "moved_limit"})
+    current: Any = {**state, **fresh}
+    try:
+        updates = {**fresh, **_sync_node(deps, current, flow, step)}
+    except MergeStepError:
+        raise
+    except WorkspaceError as exc:
+        # With the state of this step: the question, the resolver and the commit are about this branch.
+        if step is None:
+            raise
+        if isinstance(exc, WorktreeRepairable) and flow.fixer is not None:
+            return {**fresh, **_worktree_repair_updates(current, exc, deps.redact)}
+        return {**fresh, **_workspace_error_updates(name, current, exc, deps.redact)}
     updates["checks_mode"] = "review"
     if updates.get("outcome") in ("ok", "changed"):
         updates["outcome"] = "clean"
@@ -1621,6 +1763,9 @@ def _commit_node(deps: GraphDeps, state: GraphState, flow: Flow | None = None) -
     if deps.approval_required() and not _approved(state, approved):
         # The project became manual after the last decision.
         return {"redirect": GATE, "ask": None, "resume_to": None, "last": {"node": "commit", "kind": "unapproved"}}
+    lost = _lost_merge(deps, flow, state, "commit")
+    if lost is not None:
+        return lost
     plan = state.get("plan") or {}
     ws = _ws(state)
     try:
@@ -1681,15 +1826,25 @@ def _merge_detail_updates(
     return {"result_notes": notes, "result": result}
 
 
-def _sync_node(deps: GraphDeps, state: GraphState, flow: Flow) -> dict[str, Any]:
+def _sync_node(deps: GraphDeps, state: GraphState, flow: Flow, step: MergeStep | None = None) -> dict[str, Any]:
     ws = _ws(state)
-    merge = deps.workspace.merge_integration(ws)
+    merge = deps.workspace.merge_integration(ws) if step is None else deps.workspace.merge_branch(ws, step)
     note_updates = _merge_detail_updates(deps, state, merge.detail)
     if merge.status == "conflict":
         conflict_round = int(state.get("conflict_round") or 0) + 1
         conflict_limit = int(state.get("conflict_limit") or deps.limits.conflict_rounds)
         files = list(merge.files)
-        quoted = _quoted_names(files) or "unknown"
+        if step is not None and merge.unmarked > MERGE_FILES_MAX:
+            raise MergeStepError(
+                f"This branch conflicts in {merge.unmarked} files without conflict markers (binary, or deleted or "
+                "renamed on one side). They are too many to decide one by one here.", step, files,
+            )
+        if step is not None and merge.unmarked:
+            note_updates["plan"] = _with_unmarked(state.get("plan") or {}, merge)
+        quoted = _first_names(files, merge.unmarked) or "unknown"
+        listed = files[:MERGE_FILES_MAX]
+        if state.get("merge_step"):
+            note_updates["merge_step"] = {**state["merge_step"], "files": [shown(f) for f in listed]}
         if conflict_round > conflict_limit:
             last = _last_feedback(state)
             last_line = f" Last feedback: {last}" if last else ""
@@ -1698,7 +1853,8 @@ def _sync_node(deps: GraphDeps, state: GraphState, flow: Flow) -> dict[str, Any]
                 f"Merge conflict limit reached ({conflict_limit}); files: {quoted}.{last_line} "
                 "Suggested answer: retry to resolve with another set of conflict rounds, or abandon.",
                 {
-                    "files": files,
+                    "files": listed,
+                    "file_count": len(files),
                     "conflict_round": conflict_round,
                     "limit": conflict_limit,
                     "last_feedback": last,
@@ -1714,9 +1870,10 @@ def _sync_node(deps: GraphDeps, state: GraphState, flow: Flow) -> dict[str, Any]
             return updates
         feedback = list(state.get("feedback") or [])
         feedback.append(
-            "Merge conflict in: " + (_quoted_names(files) or "(unknown files)")
+            "Merge conflict in: " + (_conflicts_text(merge) or "(unknown files)")
             + ". Resolve the conflict in the worktree; do not commit; "
             "checks and all verdicts will run again."
+            + (_ATTRIBUTES_CONFLICT if any(name.rsplit("/", 1)[-1] == ".gitattributes" for name in files) else "")
         )
         updates = {
             "conflict_round": conflict_round,
@@ -1810,6 +1967,9 @@ def _ask_node(deps: GraphDeps, state: GraphState, flow: Flow) -> dict[str, Any]:
         "question": request.get("question", ""),
         "context": request.get("context") if isinstance(request.get("context"), dict) else {},
     }
+    step = state.get("merge_step")
+    if step:
+        payload["context"] = {**payload["context"], "merge": step}
     answer = interrupt(payload)
     kind = str(payload.get("kind") or "")
     decision = None
@@ -1980,6 +2140,8 @@ def build_graph(deps: GraphDeps, checkpointer: Any, pipeline: Compiled | None = 
                 if flow.fixer is None:
                     return _workspace_error_updates(name, state, exc, deps.redact)
                 return _worktree_repair_updates(state, exc, deps.redact)
+            except MergeStepError as exc:
+                return _merge_stuck_updates(name, exc, deps.redact)
             except WorkspaceError as exc:
                 return _workspace_error_updates(name, state, exc, deps.redact)
 
@@ -2054,7 +2216,7 @@ def build_graph(deps: GraphDeps, checkpointer: Any, pipeline: Compiled | None = 
         add(GATE, drawn(_approval_node, GATE), stage=GATE)
         # The drawing shows these three as one piece.
         add("commit", lambda s: _commit_node(deps, s, flow), stage="integrate")
-        add("sync", lambda s: _sync_node(deps, s, flow), stage="integrate")
+        add("sync", lambda s: _landing_sync(deps, s, flow), stage="integrate")
         add("integrate", lambda s: _integrate_node(deps, s), stage="integrate", record=True)
     add("ask", lambda s: _ask_node(deps, s, flow))
     add("finish", lambda s: _finish_node(deps, s))

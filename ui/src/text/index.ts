@@ -426,6 +426,76 @@ const es = {
   mergeDoManual: "Hacerlo a mano",
   mergeApply: "Mergear a {branch}",
   mergeSeeWhatDevopsDid: "Ver qué hizo DevOps",
+  // branch merges
+  branchesButton: "Mergear ramas",
+  branchesInto: "Rama de destino",
+  branchesPick: "Ramas para mergear",
+  branchesSearch: "Buscar una rama",
+  branchesOrder: "Orden",
+  branchesExplain: "DevOps mergea las ramas de a una en una copia, resuelve los conflictos, corre los checks y revisa cada una. Tus ramas no se tocan, y el destino no avanza hasta que lo aceptes.",
+  branchesCreate: "Crear el ticket",
+  branchesMax: "Podés elegir hasta 10 ramas.",
+  branchesDirty: "Tiene cambios sin commitear; no se incluyen",
+  branchesTruncated: "Se muestran las 500 ramas más recientes.",
+  branchesNone: "No hay otras ramas locales para mergear.",
+  branchStep: "Rama {i} de {n}",
+  branchStepTarget: "Sumando los commits nuevos del destino",
+  branchFinishing: "Terminando el merge",
+  branchDone: "Lista",
+  branchCurrent: "En curso",
+  branchNeedsYouNow: "Te necesita",
+  branchWaiting: "En espera",
+  branchMoved: "La rama avanzó después; se mergea {sha}",
+  branchGone: "La rama ya no existe; se mergea {sha}",
+  branchInside: "Ya está incluida en {name}; no se mergea aparte.",
+  branchMoreFilesOne: "y {n} archivo más",
+  branchMoreFilesMany: "y {n} archivos más",
+  branchNotChecked: "No se pudo comprobar el estado de las ramas: el servicio está ocupado.",
+  branchCheckAgain: "Volver a comprobar",
+  branchStaleUnknown: "Este merge ya no se puede aceptar así. Preparalo de nuevo.",
+  branchNeedsYouGeneric: "DevOps te necesita para seguir con el merge.",
+  branchReady: "Ramas mergeadas, con checks y revisión. Al aceptar, el destino avanza a este resultado. No se hace push.",
+  branchReadyNoChecks: "Ramas mergeadas y revisadas. El proyecto no tiene checks. Al aceptar, el destino avanza a este resultado. No se hace push.",
+  branchResult: "Resultado:",
+  branchMerged: "El destino ya tiene estas ramas. No se hizo push y tus ramas siguen igual.",
+  branchDiscarded: "Este merge se descartó. Tus ramas siguen igual.",
+  mergeErrBranches: "Algunas ramas ya no se pueden elegir. Revisá las marcadas.",
+  mergeErrBranchesPlain: "Algunas ramas ya no se pueden elegir.",
+  mergeErrDestinationMoved: "La rama de destino cambió. Se actualizó la lista: podés crear el ticket de nuevo.",
+  mergeErrTargetRewritten: "La rama de destino se reescribió desde que se preparó este merge. Preparalo de nuevo.",
+  mergeErrTooMany: "Ya hay 5 merges de ramas abiertos. Terminá o descartá alguno.",
+  questionMergeStuckTitle: "Esta rama no se puede mergear sola",
+  questionMergeStuckHelp: "Corregilo en tu repositorio y reintentá, o descartá el merge.",
+  questionMergeStuckSourceHelp: "Corregí la rama, descartá este merge y creá otro: este ticket mergea el commit que elegiste.",
+  questionMergeStuckQuick: "Reintentar",
+  questionBranchConflictTitle: "El conflicto con esta rama no se resolvió",
+  questionBranchMovedTitle: "La rama de destino no deja de moverse",
+  branchReasonEncoding: "El nombre no es UTF-8",
+  branchReasonName: "El nombre no es válido o es muy largo",
+  branchReasonSymbolic: "Es un alias de otra rama",
+  branchReasonNotCommit: "No apunta a un commit",
+  branchReasonMissing: "Ya no existe",
+  branchReasonMoved: "Cambió desde que la elegiste",
+  branchReasonIntegration: "Es la rama de la factory",
+  branchReasonTicket: "Es la rama de un ticket",
+  branchReasonDestination: "Es el destino",
+  branchReasonDuplicate: "Está repetida",
+  branchReasonContained: "Ya está en el destino",
+  branchReasonUnrelated: "No comparte historia con el destino",
+  branchReasonFilters: "Usa filtros de git, como LFS",
+  branchCommitOne: "commit",
+  branchCommitMany: "commits",
+  branchCheckedOut: "En uso: {path}",
+  branchMoveUp: "Subir {name}",
+  branchMoveDown: "Bajar {name}",
+  branchRemove: "Quitar {name}",
+  branchNoticePrefix: "Merge de {branches} en {target}: ",
+  branchNoticeAnd: " y ",
+  branchNoticeMore: "y {n} más",
+  branchNeedsYou: "DevOps te necesita con la rama {name}.",
+  ticketTitleMergeBranchesOne: "Merge de {n} rama en {target}",
+  ticketTitleMergeBranchesMany: "Merge de {n} ramas en {target}",
+  ticketTitleMergeFactory: "Merge de {left} con {right}",
   // project home
   homeModeAria: "Modo del proyecto",
   homeProjectSettings: "Ajustes del proyecto",
@@ -689,6 +759,7 @@ const es = {
   errorBadLink: "Ese link no es seguro: solo se abren links http y https.",
   errorPinned: "Ese valor está fijado en config.toml. Cambialo ahí.",
   errorLimit: "Hay demasiadas tareas de este tipo en curso. Esperá a que termine alguna.",
+  errorBranchesBusy: "Hay demasiadas lecturas de ramas a la vez. Probá de nuevo en un momento.",
   errorTooLarge: "Es demasiado grande: el máximo es 1 MiB.",
   errorNoService: "No encontré el programa factory-graph. Revisá que esté instalado y en el PATH.",
   errorServiceStart: "El servicio no pudo arrancar. Para ver por qué, corré journalctl --user -u factory-graph.service. Antes de intentar de nuevo, corré systemctl --user reset-failed factory-graph.service.",
@@ -1271,6 +1342,75 @@ const en: Record<MessageKey, string> = {
   mergeDoManual: "Do it by hand",
   mergeApply: "Merge to {branch}",
   mergeSeeWhatDevopsDid: "See what DevOps did",
+  branchesButton: "Merge branches",
+  branchesInto: "Destination branch",
+  branchesPick: "Branches to merge",
+  branchesSearch: "Search branches",
+  branchesOrder: "Order",
+  branchesExplain: "DevOps merges the branches one at a time in a copy, resolves conflicts, runs the checks and reviews each one. Your branches are not touched, and the destination does not move until you accept.",
+  branchesCreate: "Create ticket",
+  branchesMax: "You can choose up to 10 branches.",
+  branchesDirty: "Has uncommitted changes; they are not included",
+  branchesTruncated: "Showing the 500 most recent branches.",
+  branchesNone: "There are no other local branches to merge.",
+  branchStep: "Branch {i} of {n}",
+  branchStepTarget: "Bringing in the destination's new commits",
+  branchFinishing: "Finishing the merge",
+  branchDone: "Done",
+  branchCurrent: "In progress",
+  branchNeedsYouNow: "Needs you",
+  branchWaiting: "Waiting",
+  branchMoved: "The branch moved since; {sha} is merged",
+  branchGone: "The branch is gone; {sha} is merged",
+  branchInside: "Already included in {name}; not merged separately.",
+  branchMoreFilesOne: "and {n} more file",
+  branchMoreFilesMany: "and {n} more files",
+  branchNotChecked: "The state of the branches could not be checked: the service is busy.",
+  branchCheckAgain: "Check again",
+  branchStaleUnknown: "This merge can no longer be accepted as it is. Prepare it again.",
+  branchNeedsYouGeneric: "DevOps needs you to go on with the merge.",
+  branchReady: "Branches merged, checked and reviewed. When you accept, the destination moves to this result. Nothing is pushed.",
+  branchReadyNoChecks: "Branches merged and reviewed. The project has no checks. When you accept, the destination moves to this result. Nothing is pushed.",
+  branchResult: "Result:",
+  branchMerged: "The destination has these branches. Nothing was pushed and your branches are unchanged.",
+  branchDiscarded: "This merge was discarded. Your branches are unchanged.",
+  mergeErrBranches: "Some branches can't be chosen any more. Check the marked ones.",
+  mergeErrBranchesPlain: "Some branches can't be chosen any more.",
+  mergeErrDestinationMoved: "The destination branch changed. The list is up to date: you can create the ticket again.",
+  mergeErrTargetRewritten: "The destination was rewritten since this merge was prepared. Prepare it again.",
+  mergeErrTooMany: "There are already 5 open branch merges. Finish or discard one.",
+  questionMergeStuckTitle: "This branch can't be merged automatically",
+  questionMergeStuckHelp: "Fix it in your repository and retry, or discard the merge.",
+  questionMergeStuckSourceHelp: "Fix the branch, discard this merge and create another one: this ticket merges the commit you chose.",
+  questionMergeStuckQuick: "Retry",
+  questionBranchConflictTitle: "The conflict with this branch was not resolved",
+  questionBranchMovedTitle: "The destination keeps moving",
+  branchReasonEncoding: "The name is not UTF-8",
+  branchReasonName: "The name is invalid or too long",
+  branchReasonSymbolic: "Alias of another branch",
+  branchReasonNotCommit: "Does not point to a commit",
+  branchReasonMissing: "No longer exists",
+  branchReasonMoved: "Changed since you chose it",
+  branchReasonIntegration: "It is the factory's branch",
+  branchReasonTicket: "It is a ticket's branch",
+  branchReasonDestination: "It is the destination",
+  branchReasonDuplicate: "It is repeated",
+  branchReasonContained: "Already in the destination",
+  branchReasonUnrelated: "Shares no history with the destination",
+  branchReasonFilters: "Uses git filters such as LFS",
+  branchCommitOne: "commit",
+  branchCommitMany: "commits",
+  branchCheckedOut: "Checked out: {path}",
+  branchMoveUp: "Move {name} up",
+  branchMoveDown: "Move {name} down",
+  branchRemove: "Remove {name}",
+  branchNoticePrefix: "Merge of {branches} into {target}: ",
+  branchNoticeAnd: " and ",
+  branchNoticeMore: "and {n} more",
+  branchNeedsYou: "DevOps needs you on branch {name}.",
+  ticketTitleMergeBranchesOne: "Merge of {n} branch into {target}",
+  ticketTitleMergeBranchesMany: "Merge of {n} branches into {target}",
+  ticketTitleMergeFactory: "Merge of {left} with {right}",
   homeModeAria: "Project mode",
   homeProjectSettings: "Project settings",
   homeNewTicket: "New ticket",
@@ -1528,6 +1668,7 @@ const en: Record<MessageKey, string> = {
   errorBadLink: "That link is not safe: only http and https links are opened.",
   errorPinned: "That value is pinned in config.toml. Change it there.",
   errorLimit: "There are too many tasks of that type in progress. Wait for one to finish.",
+  errorBranchesBusy: "Too many branch reads at once. Try again in a moment.",
   errorTooLarge: "It is too big: the maximum is 1 MiB.",
   errorNoService: "I couldn't find the factory-graph program. Check that it is installed and on PATH.",
   errorServiceStart: "The service could not start. To see why, run journalctl --user -u factory-graph.service. Before trying again, run systemctl --user reset-failed factory-graph.service.",
@@ -1771,7 +1912,7 @@ const BUILTIN_PIPELINES = {
 const QUESTION_KINDS = [
   "round_limit", "conflict_limit", "moved_limit", "diff_too_large", "no_changes", "tree_changed",
   "commit_refused", "retry", "invalid_verdict", "check_unavailable", "workspace_error",
-  "providers_unavailable", "integrate_error", "blocked",
+  "providers_unavailable", "integrate_error", "blocked", "merge_stuck",
 ] as const;
 type QuestionKind = (typeof QUESTION_KINDS)[number];
 const QUESTION_CAMEL: Record<QuestionKind, string> = {
@@ -1779,12 +1920,13 @@ const QUESTION_CAMEL: Record<QuestionKind, string> = {
   no_changes: "NoChanges", tree_changed: "TreeChanged", commit_refused: "CommitRefused", retry: "Retry",
   invalid_verdict: "InvalidVerdict", check_unavailable: "CheckUnavailable", workspace_error: "WorkspaceError",
   providers_unavailable: "ProvidersUnavailable", integrate_error: "IntegrateError", blocked: "Blocked",
+  merge_stuck: "MergeStuck",
 };
 const QUESTION_QUICK_TEXT: Partial<Record<QuestionKind, string>> = {
   round_limit: "retry", conflict_limit: "retry", moved_limit: "retry", diff_too_large: "ok",
   tree_changed: "retry", commit_refused: "retry", retry: "retry", invalid_verdict: "retry",
   check_unavailable: "retry", workspace_error: "retry", providers_unavailable: "retry",
-  integrate_error: "retry", blocked: "retry",
+  integrate_error: "retry", blocked: "retry", merge_stuck: "retry",
 };
 const QUESTION_SETTINGS = new Set<QuestionKind>(["providers_unavailable"]);
 
@@ -2043,6 +2185,18 @@ export function createText(lang: Lang) {
   const priorityName = (key: string) => (key in priority ? priority[key as PriorityKey] : key);
   const templateName = (key: string) => (key in template ? template[key as TemplateKey] : key);
   const severityView = (key: string) => (key in severity ? severity[key as keyof typeof severity] : { text: key, tone: undefined });
+  const ticketTitle = (title: string, kind: string): string => {
+    if (kind !== "merge") return title;
+    const branches = /^Merge de (\d+) ramas? en (.+)$/.exec(title);
+    if (branches) {
+      const n = branches[1]!;
+      const key = Number(n) === 1 ? "ticketTitleMergeBranchesOne" : "ticketTitleMergeBranchesMany";
+      return t(key, { n, target: branches[2]! });
+    }
+    const factory = /^Merge de (.+) con (.+)$/.exec(title);
+    if (factory) return t("ticketTitleMergeFactory", { left: factory[1]!, right: factory[2]! });
+    return title;
+  };
   const pieceName = (typeOrId: string): string => {
     switch (typeOrId) {
       case "prepare": return t("piecePrepare");
@@ -2103,14 +2257,22 @@ export function createText(lang: Lang) {
       default: return state;
     }
   };
-  const question = (kind: string) => {
+  const question = (kind: string, merge?: boolean | { kind?: string | null } | null) => {
     if (!(QUESTION_KINDS as readonly string[]).includes(kind)) return undefined;
     const key = kind as QuestionKind;
     const camel = QUESTION_CAMEL[key];
+    const hasMerge = merge === true || (typeof merge === "object" && merge !== null);
+    const mergeKind = typeof merge === "object" && merge !== null ? merge.kind ?? null : null;
     const quickLabel = QUESTION_QUICK_TEXT[key] ? t(`question${camel}Quick` as MessageKey) : undefined;
+    const title = hasMerge && key === "conflict_limit" ? t("questionBranchConflictTitle")
+      : hasMerge && key === "moved_limit" ? t("questionBranchMovedTitle")
+        : t(`question${camel}Title` as MessageKey);
+    const help = key === "merge_stuck" && mergeKind === "source"
+      ? t("questionMergeStuckSourceHelp")
+      : t(`question${camel}Help` as MessageKey);
     return {
-      title: t(`question${camel}Title` as MessageKey),
-      help: t(`question${camel}Help` as MessageKey),
+      title,
+      help,
       ...(quickLabel !== undefined ? { quick: { label: quickLabel, text: QUESTION_QUICK_TEXT[key]! } } : {}),
       ...(QUESTION_SETTINGS.has(key) ? { settings: true } : {}),
     };
@@ -2136,7 +2298,12 @@ export function createText(lang: Lang) {
   };
   const agentDescription = (doc: Pick<AgentDoc, "id" | "description">, builtin = false) => builtinDescription(doc, builtin);
   const issueText = (issue: IssueLike): string => translateIssue(lang, issue);
-  const mergeReason = (reason: string): string => t(`mergeErr${{ nothing: "Nothing", no_target: "NoTarget", target_moved: "TargetMoved", dirty: "Dirty", untracked: "Untracked", in_progress: "InProgress", failed: "Failed" }[reason] ?? "Failed"}` as MessageKey);
+  const mergeReason = (reason: string): string => t(`mergeErr${{ nothing: "Nothing", no_target: "NoTarget", target_moved: "TargetMoved", target_rewritten: "TargetRewritten", dirty: "Dirty", untracked: "Untracked", in_progress: "InProgress", failed: "Failed", branches: "Branches", too_many: "TooMany" }[reason] ?? "Failed"}` as MessageKey);
+  const branchReason = (reason: string): string => {
+    const names = { encoding: "Encoding", name: "Name", symbolic: "Symbolic", not_commit: "NotCommit", missing: "Missing", moved: "Moved", integration: "Integration", ticket: "Ticket", destination: "Destination", duplicate: "Duplicate", contained: "Contained", unrelated: "Unrelated", filters: "Filters" } as const;
+    const key = names[reason as keyof typeof names];
+    return key ? t(`branchReason${key}` as MessageKey) : reason;
+  };
   const errorText = (error: ApiError): string => {
     const reason = String(error.data.reason ?? "");
     switch (error.kind) {
@@ -2155,7 +2322,7 @@ export function createText(lang: Lang) {
       case "OPEN": return t("errorOpen");
       case "BAD_LINK": return t("errorBadLink");
       case "PINNED": return t("errorPinned");
-      case "LIMIT": return t("errorLimit");
+      case "LIMIT": return error.data.what === "branches" ? t("errorBranchesBusy") : t("errorLimit");
       case "TOO_LARGE": return t("errorTooLarge");
       case "NO_SERVICE": return t("errorNoService");
       case "SERVICE_START": {
@@ -2231,9 +2398,9 @@ export function createText(lang: Lang) {
   };
   return {
     lang, t, roles, access, priority, template, severity, plural, approvalReviews, ago, lasted, tokens, clock, dateTime,
-    ticketState, runState, roleName, accessName, priorityName, templateName, severityView, pieceName,
+    ticketState, runState, roleName, accessName, priorityName, templateName, severityView, ticketTitle, pieceName,
     outcomeName, whenName, stageState, question, builtinDescription, pipelineName, pipelineNodeLabel, agentDescription,
-    issueText, mergeReason, errorText, backendText, handoverText,
+    issueText, mergeReason, branchReason, errorText, backendText, handoverText,
   };
 }
 
@@ -2246,5 +2413,6 @@ export function useText(): Text {
 export const messageKeys = Object.keys(es) as MessageKey[];
 
 /** Characters that can make text read like something else are shown, not obeyed. For paths, commands and diffs. */
+const UNSAFE = /(?![\n\t ])[\p{Cc}\p{Cf}\p{Co}\p{Cn}\p{Cs}\p{Zl}\p{Zp}\p{Default_Ignorable_Code_Point}\p{White_Space}\u034f\u115f\u1160\u2800\u3164\uffa0]/gu;
 export const visible = (text: string) =>
-  text.replace(/[\u0000-\u0008\u000b-\u001f\u007f-\u009f\u200b-\u200f\u202a-\u202e\u2060-\u2069\ufeff]/g, (c) => `\\u${c.charCodeAt(0).toString(16).padStart(4, "0")}`);
+  text.replace(UNSAFE, (c) => `\\u${c.codePointAt(0)!.toString(16).padStart(4, "0")}`);

@@ -13,7 +13,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Annotated, Any, Literal, Union
 
-from pydantic import BaseModel, ConfigDict, Field, model_validator
+from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
 
 # Pydantic warns when a field shadows BaseModel.schema; the protocol key is "schema".
 warnings.filterwarnings(
@@ -81,7 +81,12 @@ ConditionField = Literal[
 ConditionOp = Literal["in", "any_glob", "gt"]
 MergeReason = Literal[
     "nothing", "no_target", "target_moved", "dirty", "untracked",
-    "in_progress", "failed",
+    "in_progress", "failed", "branches", "target_rewritten", "too_many",
+]
+BranchReason = Literal[
+    "encoding", "name", "symbolic", "not_commit", "missing", "moved",
+    "integration", "ticket", "destination", "duplicate", "contained",
+    "unrelated", "filters",
 ]
 RepoErrorReason = Literal[
     "not_git", "no_commits", "lfs", "bare", "duplicate", "branch",
@@ -276,6 +281,55 @@ class MergeStatus(_Strict):
     behind: int
     tickets: list[MergeTicket]
     current: Merge | None = None
+
+
+class BranchTip(_Strict):
+    name: str = Field(min_length=1, max_length=255)
+    sha: Sha
+
+
+class BranchRow(_Strict):
+    name: str
+    sha: Sha | None = None
+    date: str | None = None
+    subject: str
+    ahead: int | None = None
+    behind: int | None = None
+    checked_out: str | None = None
+    dirty: bool
+    source_reason: BranchReason | None = None
+    target_reason: BranchReason | None = None
+
+
+class BranchList(_Strict):
+    target: BranchTip | None = None
+    branches: list[BranchRow]
+    truncated: bool
+
+
+class BranchRefusal(_Strict):
+    name: str
+    reason: BranchReason
+
+
+class BranchMergeSource(_Strict):
+    name: str
+    sha: Sha
+    state: Literal["done", "current", "waiting"] | None = None      # null: not known, see BranchMerge.checked
+    now: Literal["same", "moved", "gone"] | None = None
+    inside: str | None = None       # an earlier branch of the list that already contains this one
+
+
+class BranchMerge(_Strict):
+    ticket_id: Id
+    state: MergeState
+    ticket_state: TicketState
+    target_branch: str
+    target_sha: Sha
+    merge_sha: Sha | None = None
+    sources: list[BranchMergeSource]
+    blocked: MergeBlocked | None = None
+    checked: bool                   # false: git was busy or slow, and this is only what was stored
 
 
 class Project(_Strict):
@@ -1420,6 +1474,76 @@ class MergeDiscardResult(_Strict):
     pass
 
 
+# --- merges of local branches (section 1) ------------------------------------
+
+class BranchListParams(_Strict):
+    project_id: Id
+    target: str | None = None
+
+
+class BranchListResult(BranchList):
+    pass
+
+
+class BranchMergeListParams(_Strict):
+    project_id: Id
+
+
+class BranchMergeListResult(_Strict):
+    merges: list[BranchMerge]
+
+
+class BranchMergeGetParams(_Strict):
+    ticket_id: Id
+
+
+class BranchMergeGetResult(_Strict):
+    merge: BranchMerge | None = None
+
+
+class BranchMergeCreateParams(_Strict):
+    project_id: Id
+    target: BranchTip
+    sources: list[BranchTip] = Field(min_length=1, max_length=10)
+    client_key: str = Field(max_length=64)
+
+    @field_validator("client_key")
+    @classmethod
+    def _not_reserved(cls, value: str) -> str:
+        if value.startswith("renew:"):
+            raise ValueError("this prefix is reserved for branch_merge.renew")
+        return value
+
+
+class BranchMergeCreateResult(BranchMerge):
+    pass
+
+
+class BranchMergeRenewParams(_Strict):
+    ticket_id: Id
+
+
+class BranchMergeRenewResult(BranchMerge):
+    pass
+
+
+class BranchMergeApplyParams(_Strict):
+    ticket_id: Id
+    merge_sha: Sha
+
+
+class BranchMergeApplyResult(BranchMerge):
+    pass
+
+
+class BranchMergeDiscardParams(_Strict):
+    ticket_id: Id
+
+
+class BranchMergeDiscardResult(_Strict):
+    pass
+
+
 # --- errors (3.2) ------------------------------------------------------------
 
 class EmptyErrorData(_Strict):
@@ -1469,6 +1593,7 @@ class MergeErrorData(_Strict):
     files: list[str] | None = None
     path: str | None = None
     command: str | None = None
+    branches: list[BranchRefusal] | None = None
 
 
 class PinnedErrorData(_Strict):
@@ -1830,6 +1955,28 @@ METHODS: dict[str, Method] = {
     ),
     "merge.discard": Method(
         MergeDiscardParams, MergeDiscardResult, ("BAD_STATE",), True,
+    ),
+    "branch.list": Method(
+        BranchListParams, BranchListResult, ("BAD_STATE", "LIMIT"), False,
+    ),
+    "branch_merge.list": Method(
+        BranchMergeListParams, BranchMergeListResult, (), False,
+    ),
+    "branch_merge.get": Method(
+        BranchMergeGetParams, BranchMergeGetResult, ("BAD_STATE",), False,
+    ),
+    "branch_merge.create": Method(
+        BranchMergeCreateParams, BranchMergeCreateResult, ("MERGE", "BAD_STATE", "CONFLICT"), True,
+    ),
+    "branch_merge.renew": Method(
+        BranchMergeRenewParams, BranchMergeRenewResult, ("MERGE", "BAD_STATE"), True,
+    ),
+    "branch_merge.apply": Method(
+        BranchMergeApplyParams, BranchMergeApplyResult,
+        ("MERGE", "BAD_STATE", "CONFLICT"), True,
+    ),
+    "branch_merge.discard": Method(
+        BranchMergeDiscardParams, BranchMergeDiscardResult, ("BAD_STATE",), True,
     ),
 }
 

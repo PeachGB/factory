@@ -10,6 +10,8 @@ from . import config as config_module
 from .api.schema import ProjectDoc
 from .app import App, AppError
 from .assignment import AssignmentError, assign
+from .branchdesk import BranchDesk
+from .branchmerge import BranchMergeWorkspace, opening_plan
 from .contracts import WorkspaceError
 from .docstore import DocStore, Invalid, NotFound
 from .gitflow import GitWorkspace
@@ -145,14 +147,20 @@ def _run(
         return
     integration = Integration(state_dir, queue=queue)
     merge = queue.get_merge(ticket.id) if ticket.kind == "merge" else None
+    branch_merge = queue.get_branch_merge(ticket.id) if ticket.kind == "merge" else None
     try:
         assignment = assign(ticket, project, config=config, queue=queue, docs=docs)
         if ticket.kind == "merge":
-            if merge is None:
+            if merge is not None:
+                if merge.state != "preparing":
+                    raise AssignmentError(f"its merge is {merge.state}, not preparing")
+                workspace: GitWorkspace = MergeWorkspace(state_dir, merge)
+            elif branch_merge is not None:
+                if branch_merge.state != "preparing":
+                    raise AssignmentError(f"its merge is {branch_merge.state}, not preparing")
+                workspace = BranchMergeWorkspace(state_dir, branch_merge)
+            else:
                 raise AssignmentError("its merge does not exist any more")
-            if merge.state != "preparing":
-                raise AssignmentError(f"its merge is {merge.state}, not preparing")
-            workspace: GitWorkspace = MergeWorkspace(state_dir, merge)
         else:
             workspace = GitWorkspace(state_dir, project.integration_branch)
             if workspace.prepared(ticket.id) is None:
@@ -176,6 +184,8 @@ def _run(
     worker.approval_required = _gate(projects, project, ticket.kind)
     if merge is not None:
         worker.plan = merge_plan(merge, project.integration_branch)
+    elif branch_merge is not None:
+        worker.plan = opening_plan(branch_merge)
     try:
         worker.process(claim)
     finally:
@@ -185,6 +195,8 @@ def _run(
         return
     if merge is not None:
         MergeDesk(queue, integration).finished(ended)
+    elif branch_merge is not None:
+        BranchDesk(queue, integration).finished(ended)
     else:
         integration.refresh_after(project)
 

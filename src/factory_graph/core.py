@@ -11,6 +11,7 @@ from typing import Any
 
 from . import config as config_module
 from .app import App
+from .branchdesk import BranchDesk
 from .bundle import BundleStore
 from .docstore import Conflict, DocStore, atomic_write
 from .integration import Integration
@@ -53,6 +54,7 @@ class Core:
         self.keys = KeyRing.default_stores(self.config_dir)
         self.integration = Integration(self.state_dir, queue=queue)
         self.merges = MergeDesk(queue, self.integration)
+        self.branches = BranchDesk(queue, self.integration)
         self.trials = Trials(self.state_dir, self.integration, lambda: self.config, queue)
         self._settings_lock = threading.Lock()
         self._claude: dict[str, tuple[float, dict[str, Any]]] = {}

@@ -13,8 +13,9 @@ import shlex
 import shutil
 import stat
 import sys
+import time
 import uuid
-from collections.abc import Iterator
+from collections.abc import Callable, Iterator, Sequence
 from contextlib import contextmanager
 from dataclasses import dataclass, replace
 from functools import wraps
@@ -22,6 +23,7 @@ from pathlib import Path
 
 from . import proc
 from .contracts import (
+    MERGE_FILES_MAX,
     DiffResult,
     IntegrationResult,
     MergeResult,
@@ -71,11 +73,20 @@ _GLOBAL_FLAGS = (
     "core.hooksPath=/dev/null",
     *(f"hook.{event}.enabled=false" for event in _HOOK_EVENTS),
     "core.fsmonitor=false",
+    # Git's own values: with -1 in the repository's config it would wait for a lock for ever.
+    "core.packedRefsTimeout=1000",
+    "core.filesRefLockTimeout=100",
     "safe.bareRepository=explicit",
     "submodule.recurse=false",
     "protocol.allow=never",
     "commit.gpgSign=false",
     "gpg.program=false",
+    "gpg.x509.program=false",
+    "gpg.ssh.program=false",
+    "merge.verifySignatures=false",
+    # Not "text": the config can define a driver with that name. It cannot define one with a line break in it, and
+    # for an unknown driver git uses its own text merge.
+    "merge.default=none\nnone",
     "core.editor=false",
     "sequence.editor=false",
     "core.pager=cat",
@@ -85,9 +96,13 @@ _GLOBAL_FLAGS = (
     "gc.auto=0",
     "maintenance.auto=false",
 )
+_SHARED = re.compile(r"umask|group|all|world|everybody|true|false|[012]|0[67][0-7]{2}")      # git-config(1)
+_MARKER_LINES = (b"<<<<<<< ", b">>>>>>> ")
 _HEX_OBJECT = re.compile(r"^[0-9a-f]{40}(?:[0-9a-f]{24})?$")
 _HEX_SHA = re.compile(r"^[0-9a-fA-F]{7,64}$")
 _GIT_TIMEOUT_S = 120.0
+_DYING_GIT_S = 10.0                 # for the git of a killed worker to end
+_STALE_LOCK_S = 1.0                 # a lock is a leftover if it is the same file after this
 _LIST_CAP = 64 * 1024 * 1024
 _MAX_WALK_DEPTH = 1000
 _READ_BLOCK = 64 * 1024
@@ -254,10 +269,11 @@ def _short_error(res: proc.ProcResult) -> str:
 def _read_driver_overrides(
     prefix: list[str], cwd: Path, timeout_s: float,
 ) -> list[tuple[str, str]]:
-    """Settings that turn off every filter, merge and hook program named by git config."""
+    """Settings that turn off every filter, merge and hook program named by git config, and the options
+    that a branch adds to every merge into it."""
     argv = [
-        *prefix, "config", "--includes", "--name-only",
-        "--get-regexp", r"^(filter|merge|hook)\.",
+        *prefix, "config", "--includes", "--name-only", "-z",
+        "--get-regexp", r"^(filter|merge|hook)\.|^branch\..*\.mergeoptions$",
     ]
     res = proc.run(
         argv, env=_env(), cwd=cwd, timeout_s=timeout_s, max_output=_LIST_CAP,
@@ -266,14 +282,15 @@ def _read_driver_overrides(
         raise WorkspaceError("Reading git configuration timed out.")
     if res.truncated:
         raise WorkspaceError("Reading git configuration returned truncated output.")
-    if res.exit_code == 1 and not res.stdout.strip():
+    if res.exit_code == 1 and not res.stdout:
         return []
     if res.exit_code != 0:
         raise WorkspaceError(f"Could not read git configuration: {_short_error(res)}.")
     out: list[tuple[str, str]] = []
     seen: set[tuple[str, str]] = set()
-    for raw in res.stdout.splitlines():
-        entry = _decode(raw).strip()
+    # Only NUL ends a name: it can hold a carriage return, and half a name turns nothing off.
+    for raw in res.stdout.split(b"\0"):
+        entry = _decode(raw)
         if not entry:
             continue
         lower = entry.lower()
@@ -296,6 +313,8 @@ def _read_driver_overrides(
             if not name:
                 continue
             values = ((f"hook.{name}.enabled", "false"),)
+        elif lower.startswith("branch."):
+            values = ((entry, ""),)
         else:
             continue
         for pair in values:
@@ -303,6 +322,147 @@ def _read_driver_overrides(
                 seen.add(pair)
                 out.append(pair)
     return out
+
+
+def _identity(path: Path) -> tuple[int, int] | None:
+    try:
+        st = os.lstat(path)
+    except OSError:
+        return None
+    return st.st_ino, st.st_mtime_ns
+
+
+def _read_regular(path: Path, limit: int = 64 * 1024) -> bytes:
+    """A small file that whoever made the repository can have chosen. Always ends, or fails with OSError: a FIFO in
+    its place would block an ordinary open for ever."""
+    fd = os.open(path, os.O_RDONLY | os.O_NONBLOCK | os.O_NOFOLLOW | os.O_CLOEXEC)
+    try:
+        if not stat.S_ISREG(os.fstat(fd).st_mode):
+            raise OSError(errno.EINVAL, "not a regular file", str(path))
+        with os.fdopen(fd, "rb", closefd=False) as file:
+            content = file.read(limit + 1)
+    finally:
+        os.close(fd)
+    if len(content) > limit:
+        raise OSError(errno.EFBIG, "file too large", str(path))
+    return content
+
+
+class _Markers:
+    """Reads a file in pieces and says if it has conflict markers."""
+
+    def __init__(self) -> None:
+        self._found, self._start = False, b""
+
+    def feed(self, data: bytes) -> None:
+        first, *rest = data.split(b"\n")
+        self._start += first[:8 - len(self._start)]
+        if rest:
+            self._found = self.value() or any(line.startswith(_MARKER_LINES) for line in rest[:-1])
+            self._start = rest[-1][:8]
+
+    def value(self) -> bool:
+        return self._found or self._start.startswith(_MARKER_LINES)
+
+
+class _Lines:
+    """Reads a file in pieces and gives its digest, and the one it has when git turns each CRLF into LF. Content with
+    a NUL is not text, whatever the attributes say: there a CRLF is data, and both digests are the same."""
+
+    def __init__(self) -> None:
+        self._same, self._turned, self._kept = hashlib.sha256(), hashlib.sha256(), b""
+        self._binary = False
+
+    def feed(self, data: bytes) -> None:
+        self._same.update(data)
+        self._binary = self._binary or b"\0" in data
+        data = self._kept + data
+        self._kept = b"\r" if data.endswith(b"\r") else b""      # its LF can be in the next piece
+        self._turned.update(data.removesuffix(self._kept).replace(b"\r\n", b"\n"))
+
+    def value(self) -> tuple[bytes, bytes]:
+        self._turned.update(self._kept)
+        self._kept = b""
+        return self._same.digest(), (self._same if self._binary else self._turned).digest()
+
+
+class _Blobs:
+    """Reads the output of `git cat-file --batch` in pieces and gives each blob to its own reader."""
+
+    def __init__(self, readers: Sequence[_Markers | _Lines]) -> None:
+        self._readers, self._head, self._left = iter(readers), b"", 0
+        self._reader: _Markers | _Lines | None = None
+        self._lost = False              # git does not have one: what follows is not read
+        self.pending = len(readers)
+
+    def feed(self, data: bytes) -> None:
+        while data and not self._lost:
+            if self._reader is None:
+                line, end, data = data.partition(b"\n")
+                self._head += line
+                if end and self._head.endswith(b" missing"):
+                    self._lost = True
+                elif end and self._head.count(b" ") == 2:
+                    self._left, self._reader = int(self._head.rsplit(b" ", 1)[1]), next(self._readers)
+                    self._head = b""
+                continue
+            piece = data[:self._left]
+            if piece:
+                self._reader.feed(piece)
+                self._left -= len(piece)
+                data = data[len(piece):]
+            elif data:                  # the line break after the content
+                self._reader, self.pending, data = None, self.pending - 1, data[1:]
+
+
+def _subcommand(args: Sequence[bytes]) -> bytes:
+    """`commit` in `git -C folder -c key=value commit -m text`."""
+    rest = iter(args[1:])
+    for arg in rest:
+        if arg in (b"-C", b"-c", b"--git-dir", b"--work-tree", b"--namespace", b"--config-env", b"--attr-source"):
+            next(rest, None)
+        elif not arg.startswith(b"-"):
+            return arg
+    return b""
+
+
+def _running_git(repo: Path | None, common: Path, admin: Path | None, wt: Path) -> int | None:
+    """The pid of a living git that can hold a lock of this ticket. The factory's name in their arguments the folder
+    of the ticket, or the repository and the ticket's branch or result, also while the launcher of proc.run has not
+    become git yet. With `repo`, also any git that the user has working in it."""
+    places = [os.fsencode(path) for path in (admin, wt) if path is not None]
+    ticket, git_dir = os.fsencode(wt.name), os.fsencode(common)
+    near = [os.fsencode(path) for path in (wt, *((repo, common) if repo is not None else ()))]
+    for link in (common / "worktrees").glob("*/gitdir") if repo is not None else ():
+        try:
+            near.append(os.path.dirname(os.path.join(os.fsencode(link.parent), _read_regular(link).rstrip(b"\n"))))
+        except OSError:
+            continue
+    for entry in os.listdir("/proc"):
+        if not entry.isdigit() or int(entry) == os.getpid():
+            continue
+        proc_dir = Path("/proc") / entry
+        try:
+            args = (proc_dir / "cmdline").read_bytes().split(b"\0")
+            name = (proc_dir / "comm").read_bytes()
+            if b"core.hooksPath=/dev/null" in args:
+                if any(place in arg for place in places for arg in args) or (
+                    b"--git-dir=" + git_dir in args and any(ticket in arg for arg in args)
+                ):
+                    return int(entry)
+            elif name.startswith(b"git") and _subcommand(args) != b"fsmonitor--daemon":     # it takes no locks
+                # A child of another git has the folder in GIT_DIR; one that the user started is in the worktree.
+                env = (proc_dir / "environ").read_bytes().split(b"\0")
+                if any(value.removeprefix(b"GIT_DIR=") in places for value in env if value.startswith(b"GIT_DIR=")):
+                    return int(entry)
+                cwd = os.fsencode(os.readlink(proc_dir / "cwd"))
+                if any(cwd == place or cwd.startswith(place + b"/") for place in near) or (
+                    repo is not None and any(text.rpartition(b"=")[2] == git_dir for text in (*args, *env))
+                ):
+                    return int(entry)
+        except OSError:
+            continue                    # it ended meanwhile, or it is not of this user
+    return None
 
 
 def _add_error_names_path(res: proc.ProcResult) -> bool:
@@ -322,6 +482,16 @@ def _add_error_names_path(res: proc.ProcResult) -> bool:
     )):
         return True
     return bool(re.search(r"error:[^\n]*'[^'\n]+'", raw))
+
+
+def _many(names: Sequence[str]) -> str:
+    more = f" and {len(names) - MERGE_FILES_MAX} more ({len(names)} in total)" if len(names) > MERGE_FILES_MAX else ""
+    return ", ".join(map(_quote_relpath, names[:MERGE_FILES_MAX])) + more
+
+
+def _some(names: Sequence[str]) -> str:
+    more = f" and {len(names) - 3} more" if len(names) > 3 else ""
+    return ", ".join(map(_quote_relpath, names[:3])) + more
 
 
 def _quote_relpath(value: str) -> str:
@@ -567,6 +737,7 @@ class GitWorkspace:
         self._state_dir = Path(state_dir).resolve()
         self._integration_branch = integration_branch
         self._timeout_s = timeout_s
+        self._deadline: float | None = None
         self._worktrees_dir = self._state_dir / "worktrees"
         self._meta_dir = self._state_dir / "gitflow"
         self._tmp_dir = self._meta_dir / "tmp"
@@ -584,6 +755,27 @@ class GitWorkspace:
         self.cleanup_exports()
 
     # --- low-level git ---------------------------------------------------
+
+    @contextmanager
+    def _within(self, seconds: float) -> Iterator[None]:
+        """Every git call of the block shares this time. Past it they fail with a WorkspaceError."""
+        outer, mine = self._deadline, time.monotonic() + seconds
+        self._deadline = mine if outer is None else min(outer, mine)
+        try:
+            yield
+        finally:
+            self._deadline = outer
+
+    def _expired(self) -> bool:
+        return self._deadline is not None and time.monotonic() >= self._deadline
+
+    def _time_left(self) -> float:
+        if self._deadline is None:
+            return self._timeout_s
+        left = self._deadline - time.monotonic()
+        if left <= 0:
+            raise WorkspaceError("Git took too long.")
+        return min(self._timeout_s, left)
 
     def _git_bin(self) -> str:
         if self._git is None:
@@ -612,7 +804,7 @@ class GitWorkspace:
         if self._scope_depth > 0 and cache_key in self._driver_cache:
             return self._driver_cache[cache_key]
         out = _read_driver_overrides(
-            self._prefix(ctx, extra_global), ctx.cwd, self._timeout_s,
+            self._prefix(ctx, extra_global), ctx.cwd, self._time_left(),
         )
         if self._scope_depth > 0:
             self._driver_cache[cache_key] = out
@@ -623,6 +815,7 @@ class GitWorkspace:
         conf: tuple[str, ...] = (), extra_global: tuple[str, ...] = (),
         input: bytes | None = None, ok: tuple[int, ...] = (0,), check: bool = True,
         max_output: int = 2_000_000, allow_truncated: bool = False,
+        on_stdout: Callable[[bytes], None] | None = None,
     ) -> proc.ProcResult:
         env = _env()
         if env_extra:
@@ -638,8 +831,8 @@ class GitWorkspace:
                 env[f"GIT_CONFIG_VALUE_{index}"] = value
         argv.extend(args)
         res = proc.run(
-            argv, env=env, cwd=ctx.cwd, timeout_s=self._timeout_s,
-            max_output=max_output, stdin=input,
+            argv, env=env, cwd=ctx.cwd, timeout_s=self._time_left(),
+            max_output=max_output, stdin=input, **({} if on_stdout is None else {"on_stdout": on_stdout}),
         )
         if res.timed_out:
             raise WorkspaceError(f"Git {args[0]} timed out.")
@@ -660,6 +853,16 @@ class GitWorkspace:
         if res.exit_code != 0:
             return None
         return _line(res.stdout)
+
+    def _tip(self, ctx: _Ctx, ref: str) -> str | None:
+        """The commit of exactly this ref. For a missing one, rev-parse goes on to refs/tags/<ref> and others."""
+        res = self._run(
+            ctx, ["for-each-ref", "--count=1", "--format=%(refname)%00%(objecttype)%00%(objectname)", ref],
+            check=False,
+        )
+        name, _, rest = _line(res.stdout).partition("\0")
+        kind, _, sha = rest.partition("\0")
+        return sha if res.exit_code == 0 and name == ref and kind == "commit" else None
 
     def _rev_tree(self, ctx: _Ctx, rev: str) -> str:
         return self._one(ctx, ["rev-parse", "--verify", f"{rev}^{{tree}}"])
@@ -684,10 +887,11 @@ class GitWorkspace:
         raise WorkspaceError(f"Could not find the common ancestor: {_short_error(res)}.")
 
     def _update_ref(
-        self, ctx: _Ctx, ref: str, new_sha: str, old_sha: str,
+        self, ctx: _Ctx, ref: str, new_sha: str, old_sha: str, *, deref: bool = True,
     ) -> proc.ProcResult:
+        """`deref=False` never moves another branch, even if `ref` became a symbolic ref meanwhile."""
         return self._run(
-            ctx, ["update-ref", ref, new_sha, old_sha], check=False,
+            ctx, ["update-ref", *(() if deref else ("--no-deref",)), ref, new_sha, old_sha], check=False,
         )
 
     # --- record and safety -----------------------------------------------
@@ -745,7 +949,7 @@ class GitWorkspace:
         if not stat.S_ISREG(st.st_mode):
             return "The worktree root .git is not a regular file."
         try:
-            content = git_file.read_bytes()
+            content = _read_regular(git_file)
         except OSError:
             return "The worktree root .git file is unreadable."
         if content != rec.git_file:
@@ -1235,93 +1439,129 @@ class GitWorkspace:
         res = self._run(ctx, ["ls-files", "-z"], max_output=_LIST_CAP)
         return {_decode(entry) for entry in res.stdout.split(b"\0") if entry}
 
-    def _has_markers(self, worktree: Path, rel: str) -> bool:
+    @staticmethod
+    def _open_inside(worktree: Path, rel: str) -> int | None:
+        """A regular file of the worktree, through no symbolic link. None when there is no such file."""
         parts = rel.split("/")
         if not parts or any(part in ("", ".", "..") for part in parts):
-            return False
+            return None
+
+        def failed(exc: OSError) -> WorkspaceError:
+            error = WorktreeRepairable if exc.errno in (errno.EACCES, errno.EPERM) else WorkspaceError
+            return error(f"Could not read conflicted file {_quote_relpath(rel)}: {exc.strerror or 'read failed'}.")
         try:
-            root_fd = os.open(
-                worktree, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW,
-            )
+            fd = os.open(worktree, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
         except OSError:
-            return False
-        fd: int | None = root_fd
-        try:
-            for part in parts[:-1]:
-                try:
-                    child_fd = os.open(
-                        part, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW,
-                        dir_fd=fd,
-                    )
-                except OSError as exc:
-                    if exc.errno in (errno.EACCES, errno.EPERM):
-                        raise WorktreeRepairable(
-                            f"Could not read conflicted file {_quote_relpath(rel)}: "
-                            f"{exc.strerror or 'read failed'}."
-                        ) from exc
-                    return False
-                finally:
-                    if fd is not None:
-                        os.close(fd)
-                        fd = None
-                fd = child_fd
+            return None
+        for index, part in enumerate(parts, 1):
+            kind = os.O_NONBLOCK if index == len(parts) else os.O_DIRECTORY
             try:
-                file_fd = os.open(
-                    parts[-1], os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK,
-                    dir_fd=fd,
-                )
+                child = os.open(part, os.O_RDONLY | os.O_NOFOLLOW | kind, dir_fd=fd)
             except OSError as exc:
                 if exc.errno in (errno.ENOENT, errno.ELOOP, errno.ENOTDIR):
-                    return False
-                error = (
-                    WorktreeRepairable
-                    if exc.errno in (errno.EACCES, errno.EPERM)
-                    else WorkspaceError
-                )
-                raise error(
-                    f"Could not read conflicted file {_quote_relpath(rel)}: "
-                    f"{exc.strerror or 'read failed'}."
-                ) from exc
-            try:
-                st = os.fstat(file_fd)
-                if not stat.S_ISREG(st.st_mode):
-                    return False
-                partial = b""
-                while True:
-                    try:
-                        chunk = os.read(file_fd, _READ_BLOCK)
-                    except OSError as exc:
-                        error = (
-                            WorktreeRepairable
-                            if exc.errno in (errno.EACCES, errno.EPERM)
-                            else WorkspaceError
-                        )
-                        raise error(
-                            f"Could not read conflicted file {_quote_relpath(rel)}: "
-                            f"{exc.strerror or 'read failed'}."
-                        ) from exc
-                    if not chunk:
-                        break
-                    pieces = chunk.split(b"\n")
-                    if len(pieces) == 1:
-                        if len(partial) < 8:
-                            partial += pieces[0][:8 - len(partial)]
-                        continue
-                    first = pieces[0]
-                    if len(partial) < 8:
-                        partial += first[:8 - len(partial)]
-                    if partial.startswith((b"<<<<<<< ", b">>>>>>> ")):
-                        return True
-                    for piece in pieces[1:-1]:
-                        if piece.startswith((b"<<<<<<< ", b">>>>>>> ")):
-                            return True
-                    partial = pieces[-1][:8]
-                return partial.startswith((b"<<<<<<< ", b">>>>>>> "))
+                    return None
+                raise failed(exc) from exc
             finally:
-                os.close(file_fd)
-        finally:
-            if fd is not None:
                 os.close(fd)
+            fd = child
+        if not stat.S_ISREG(os.fstat(fd).st_mode):
+            os.close(fd)
+            return None
+        return fd
+
+    def _has_markers(self, worktree: Path, rel: str) -> bool:
+        fd = self._open_inside(worktree, rel)
+        if fd is None:
+            return False
+        try:
+            found = _Markers()
+            while chunk := os.read(fd, _READ_BLOCK):
+                found.feed(chunk)
+            return found.value()
+        except OSError as exc:
+            raise WorkspaceError(
+                f"Could not read conflicted file {_quote_relpath(rel)}: {exc.strerror or 'read failed'}."
+            ) from exc
+        finally:
+            os.close(fd)
+
+    def _marked(self, rec: _Record, ctx: _Ctx, names: Sequence[str]) -> dict[str, bool]:
+        """Which files have conflict markers, also when the worktree has them in another encoding, such as UTF-16."""
+        marked = {name: self._has_markers(rec.path, name) for name in names}
+        staged: dict[str, str] = {}
+        for name in self._encoded(ctx, [name for name in names if not marked[name]]):
+            fd = self._open_inside(rec.path, name)
+            if fd is None:
+                continue
+            os.close(fd)
+            blob = self._run(ctx, ["hash-object", "-w", "--", name], check=False)
+            if blob.exit_code == 0:             # otherwise git cannot stage it either, and says so
+                staged[name] = _line(blob.stdout)
+        return {**marked, **dict(zip(staged, self._read_blobs(ctx, list(staged.values()), _Markers), strict=True))}
+
+    def _read_blobs(self, ctx: _Ctx, shas: Sequence[str], reader: Callable[[], Any]) -> list[Any]:
+        """What a reader says of each blob. In pieces: one that is small in git can be larger than the memory."""
+        if not shas:
+            return []
+        readers = [reader() for _sha in shas]
+        blobs = _Blobs(readers)
+        self._run(
+            ctx, ["cat-file", "--batch"], input="".join(f"{sha}\n" for sha in shas).encode(), max_output=4096,
+            allow_truncated=True, on_stdout=blobs.feed,
+        )
+        if blobs.pending:
+            raise WorkspaceError("Git cat-file did not give every file.")
+        return [one.value() for one in readers]
+
+    def _encoded(self, ctx: _Ctx, names: Sequence[str]) -> list[str]:
+        """Those that git keeps in the worktree in another encoding."""
+        if not names:
+            return []
+        found = self._run(
+            ctx, ["check-attr", "--stdin", "-z", "working-tree-encoding"],
+            input=b"".join(os.fsencode(name) + b"\0" for name in names), max_output=_LIST_CAP,
+        ).stdout.split(b"\0")
+        return [
+            _decode(name) for name, value in zip(found[::3], found[2::3], strict=False)
+            if value.lower() not in (b"unspecified", b"utf-8", b"utf8")
+        ]
+
+    def _differences(self, ctx: _Ctx, old: str, new: str) -> list[str]:
+        """The names that differ between two trees. A text file with LF in `new` where `old` has CRLF does not count:
+        git turns them when it stages a file that was stored with CRLF."""
+        listed = self._run(
+            ctx, ["diff-tree", "-r", "-z", "--raw", "--no-abbrev", "--no-renames", old, new], max_output=_LIST_CAP,
+        ).stdout.split(b"\0")
+        found: list[str] = []
+        pairs: dict[str, tuple[str, str]] = {}
+        for meta, raw_path in zip(listed[::2], listed[1::2], strict=False):
+            old_mode, mode, before, after, _status = _decode(meta).removeprefix(":").split(" ")
+            if old_mode == mode and mode.startswith("100"):
+                pairs[_decode(raw_path)] = (before, after)
+            else:
+                found.append(_decode(raw_path))
+        text = self._text_files(ctx, list(pairs))
+        found += [name for name in pairs if name not in text]
+        digests = iter(self._read_blobs(ctx, [sha for name in text for sha in pairs[name]], _Lines))
+        found += [name for name, before, after in zip(text, digests, digests, strict=True) if after[0] not in before]
+        return sorted(found)
+
+    def _text_files(self, ctx: _Ctx, names: Sequence[str]) -> list[str]:
+        """Those that git always stages with LF, by gitattributes(5). With `auto`, or only core.autocrlf, it leaves a
+        file that was stored with CRLF as it is, so there another line ending is a change that somebody made."""
+        if not names:
+            return []
+        listed = self._run(
+            ctx, ["check-attr", "--stdin", "-z", "text", "crlf", "eol"],
+            input=b"".join(os.fsencode(name) + b"\0" for name in names), max_output=_LIST_CAP,
+        ).stdout.split(b"\0")
+        found = []
+        for index, name in enumerate(names):
+            text, crlf, eol = listed[9 * index + 2:9 * index + 9:3]
+            says = next((value for value in (text, crlf) if value in (b"set", b"unset", b"auto", b"input")), None)
+            if says in (b"set", b"input") or says is None and eol in (b"lf", b"crlf"):
+                found.append(name)
+        return found
 
     def _make_conflicted_files_readable(
         self, ctx: _Ctx, paths: list[str] | None = None,
@@ -1372,25 +1612,152 @@ class GitWorkspace:
                     os.close(fd)
 
     def _check_unresolved(self, rec: _Record, ctx: _Ctx) -> None:
-        bad = [p for p in self._unmerged(ctx) if self._has_markers(rec.path, p)]
+        bad = [name for name, marked in self._marked(rec, ctx, self._unmerged(ctx)).items() if marked]
         if bad:
-            quoted = ", ".join(_quote_relpath(path) for path in bad)
             raise WorktreeRepairable(
-                f"unresolved: conflict markers remain in {quoted}. "
+                f"unresolved: conflict markers remain in {_many(bad)}. "
                 "Resolve the conflicts, then try again."
             )
+
+    def _check_encodings(self, rec: _Record, ctx: _Ctx, tree: str) -> None:
+        """A merge writes the files with the attributes it has. If somebody then keeps others, a file that nobody wrote
+        again is read in an encoding it is not in, and git stores wrong text without an error."""
+        if not self._pending_merge(rec):
+            return
+        try:
+            try:
+                left = self._not_written_again(rec, ctx, self._rev_tree(ctx, "AUTO_MERGE"), tree)
+            except WorkspaceError:
+                # Nothing keeps that tree and its files for git: `git gc` deletes them. The merge gives them again.
+                left = self._not_written_again(rec, ctx, self._merged_again(rec, ctx), tree)
+        except WorkspaceError as exc:
+            raise WorkspaceError(f"Could not check the encoding of the merged files: {exc}") from exc
+        if left:
+            raise WorktreeRepairable(
+                "unresolved: .gitattributes changed after the merge wrote the files, and these are still as it wrote "
+                f"them, so git would store wrong text: {_many(left)}. Write them again in the encoding that "
+                ".gitattributes gives them now, or put the attributes back (a binary file needs -text), then try again."
+            )
+
+    def _merged_again(self, rec: _Record, ctx: _Ctx) -> str:
+        """The merged tree of the pending merge, with every object of it in the repository."""
+        head = self._one(ctx, ["rev-parse", "--verify", "HEAD^{commit}"])
+        tip = self._one(ctx, ["rev-parse", "--verify", "MERGE_HEAD^{commit}"])
+        return self._merge_apart(ctx, _Ctx(cwd=rec.repo, git_dir=rec.common_dir), head, tip)[0]
+
+    def _not_written_again(self, rec: _Record, ctx: _Ctx, merged: str, tree: str) -> list[str]:
+        """The files that git reads as something else than the merge had, with the bytes that the merge wrote."""
+        listed = self._run(
+            ctx, ["diff-tree", "-r", "-z", "--raw", "--no-abbrev", "--no-renames", merged, tree], max_output=_LIST_CAP,
+        ).stdout.split(b"\0")
+        names = [_decode(name) for name in listed[1::2]]
+        if not any(name.rsplit("/", 1)[-1] == ".gitattributes" for name in names):
+            return []
+        pairs: dict[str, tuple[str, str]] = {}
+        for name, meta in zip(names, listed[::2], strict=False):
+            old_mode, mode, before, after, _status = _decode(meta).removeprefix(":").split(" ")
+            if old_mode.startswith("100") and mode.startswith("100") and before != after:
+                pairs[name] = (before, after)
+        digests = iter(self._read_blobs(ctx, [sha for pair in pairs.values() for sha in pair], _Lines))
+        names = [               # other line endings are not wrong text
+            name for name, before, after in zip(pairs, digests, digests, strict=True)
+            if after[0] not in before and after[1] != before[1]
+        ]
+        if not names:
+            return []
+        # Written once more, not staged once more: with the old attributes git can fail on a file that is right now.
+        own = self._tmp_dir / f"written-{uuid.uuid4().hex}"
+        index = self._tmp_dir / f"index-{uuid.uuid4().hex}"
+        env = {"GIT_INDEX_FILE": str(index)}
+        try:
+            own.mkdir(mode=0o700)
+            self._run(ctx, ["read-tree", merged], env_extra=env)
+            self._run(
+                ctx, ["checkout-index", "-z", "--stdin", f"--prefix={own}/"], env_extra=env,
+                extra_global=(f"--attr-source={merged}",),
+                input=b"".join(os.fsencode(name) + b"\0" for name in names),
+            )
+            return [name for name in names if self._same_bytes(own, rec.path, name)]
+        finally:
+            index.unlink(missing_ok=True)
+            _remove_tree(own)
+
+    def _same_bytes(self, written: Path, worktree: Path, name: str) -> bool:
+        one = self._open_inside(written, name)
+        if one is None:
+            raise WorkspaceError(f"Git did not write {_quote_relpath(name)}.")
+        with os.fdopen(one, "rb") as old:
+            two = self._open_inside(worktree, name)
+            if two is None:
+                return False
+            with os.fdopen(two, "rb") as new:
+                if os.fstat(one).st_size != os.fstat(two).st_size:
+                    return False
+                while block := old.read(_READ_BLOCK):
+                    if block != new.read(_READ_BLOCK):
+                        return False
+        return True
 
     def _pending_merge(self, rec: _Record) -> bool:
         return (rec.git_dir / "MERGE_HEAD").is_file()
 
-    def _correct_lock(self, rec: _Record) -> None:
-        lock = rec.git_dir / "index.lock"
+    def _check_merge_head(self, rec: _Record, ctx: _Ctx) -> None:
+        """MERGE_HEAD does not keep its commit for git: `git gc` deletes it when no branch has it any more."""
         try:
-            lock.unlink()
-        except FileNotFoundError:
-            pass
-        except IsADirectoryError as exc:
-            raise WorkspaceError(f"Could not remove the leftover lock file {lock}: {exc}.") from exc
+            tip = _decode(_read_regular(rec.git_dir / "MERGE_HEAD")).strip()
+        except OSError:
+            return
+        if _HEX_OBJECT.fullmatch(tip) and self._rev(ctx, tip) is None:      # a power cut can leave it empty
+            raise WorkspaceError(
+                "The commit that is being merged is not in the repository any more: its branch was deleted or moved, "
+                "and git cleaned the commit up. Abandon the merge, or restore the branch with that commit, and try "
+                "again."
+            )
+
+    def _clear_stale_locks(self, repo: Path, common: Path, admin: Path | None, wt: Path, branch: str) -> None:
+        """Remove the lock files that a killed worker's git left for this ticket; with them no commit ever works
+        again. Only for the process that holds the ticket. That does not prove the old git is dead: the kernel frees
+        the ticket's lock a moment before it kills the child. So this looks for the process, and waits for it."""
+        base = os.path.realpath(common)
+
+        def locks() -> list[Path]:
+            results = common / "refs" / "factory-graph"
+            found = [common / "refs" / "heads" / f"{branch}.lock", results / "merge" / f"{wt.name}.lock"]
+            found += (results / "discarded" / branch).glob("*.lock")
+            if admin is not None:
+                found += [admin / f"{name}.lock" for name in ("index", "HEAD", "ORIG_HEAD", "AUTO_MERGE")]
+                found += admin.glob("MERGE_*.lock")
+            return [path for path in found if os.path.lexists(path)]
+
+        def wait_for_git() -> None:
+            until = time.monotonic() + _DYING_GIT_S
+            while there := locks():     # without one, nobody is in the way
+                in_repo = any(path.parent != admin for path in there)
+                pid = _running_git(repo if in_repo else None, common, admin, wt)
+                if pid is None:
+                    return
+                if time.monotonic() > until:
+                    raise WorkspaceError(f"Another git (process {pid}) is still working on this ticket.")
+                time.sleep(0.02)
+
+        wait_for_git()
+        stale = {path: _identity(path) for path in locks()}
+        if not stale:
+            return
+        # A git that started just now, or one that /proc does not show as working here, changes them meanwhile.
+        time.sleep(_STALE_LOCK_S)
+        wait_for_git()
+        for path, identity in stale.items():
+            if _identity(path) != identity:
+                continue
+            if os.path.realpath(path.parent) != os.path.join(base, path.parent.relative_to(common)):
+                raise WorkspaceError(
+                    f"There is a leftover lock file behind a symbolic link; remove it by hand: {path}."
+                )
+            try:
+                path.unlink(missing_ok=True)
+            except OSError as exc:
+                raise WorkspaceError(f"Could not remove the leftover lock file {path}: {exc}.") from exc
 
     # --- repository checks -----------------------------------------------
 
@@ -1466,7 +1833,7 @@ class GitWorkspace:
                     f"--object-format={fmt}", str(temp),
                 ])
                 res = proc.run(
-                    argv, env=_env(), cwd=self._meta_dir, timeout_s=self._timeout_s,
+                    argv, env=_env(), cwd=self._meta_dir, timeout_s=self._time_left(),
                     max_output=_LIST_CAP,
                 )
                 if res.timed_out:
@@ -1509,7 +1876,7 @@ class GitWorkspace:
         argv.extend(["--git-dir", str(target), "rev-parse", "--git-dir"])
         try:
             res = proc.run(
-                argv, env=_env(), cwd=self._meta_dir, timeout_s=self._timeout_s,
+                argv, env=_env(), cwd=self._meta_dir, timeout_s=self._time_left(),
                 max_output=_LIST_CAP,
             )
         except OSError:
@@ -1721,7 +2088,10 @@ class GitWorkspace:
             raise WorkspaceError("The worktree .git file is missing.") from exc
         if not stat.S_ISREG(st.st_mode):
             raise WorkspaceError("The worktree .git entry is not a regular file.")
-        content = path.read_bytes()
+        try:
+            content = _read_regular(path)
+        except OSError as exc:
+            raise WorkspaceError(f"Could not read the worktree .git file: {exc}.") from exc
         prefix = b"gitdir: "
         if not content.startswith(prefix):
             raise WorkspaceError("The worktree .git file has unexpected content.")
@@ -1738,12 +2108,7 @@ class GitWorkspace:
         self._validate_root(info)
         self._secure_record(rec)
         ctx = _Ctx(cwd=rec.path, git_dir=rec.git_dir, work_tree=rec.path)
-        head_tree = self._rev_tree(ctx, "HEAD")
-        self._run(ctx, ["read-tree", "HEAD"])
-        self._run(
-            ctx, ["checkout-index", "--all", "--force"],
-            extra_global=(f"--attr-source={head_tree}",),
-        )
+        self._checkout_all(ctx, self._rev_tree(ctx, "HEAD"))
 
     @staticmethod
     def _is_partial_worktree_dir(wt: Path) -> bool:
@@ -1776,7 +2141,7 @@ class GitWorkspace:
             if not child.is_dir():
                 continue
             try:
-                raw = (child / "gitdir").read_bytes()
+                raw = _read_regular(child / "gitdir")
             except OSError:
                 continue
             if raw.endswith(b"\n"):
@@ -1831,13 +2196,16 @@ class GitWorkspace:
     def _reset_worktree_to_head(
         self, rec: _Record, ctx: _Ctx, head_tree: str, *, clean: bool = True,
     ) -> None:
-        self._run(ctx, ["read-tree", "--reset", "HEAD"])
-        self._run(
-            ctx, ["checkout-index", "--all", "--force"],
-            extra_global=(f"--attr-source={head_tree}",),
-        )
+        if clean:                       # also what the index has and .gitignore names, which `clean` leaves
+            self._run(ctx, ["read-tree", "--reset", "-u", "HEAD"], extra_global=(f"--attr-source={head_tree}",))
+        self._checkout_all(ctx, head_tree)
         if clean:
             self._run(ctx, ["clean", "-fdq"])
+
+    def _checkout_all(self, ctx: _Ctx, tree: str) -> None:
+        """Every file again: git trusts what the index says of a file, even if other attributes wrote it."""
+        self._run(ctx, ["read-tree", tree])
+        self._run(ctx, ["checkout-index", "--all", "--force"], extra_global=(f"--attr-source={tree}",))
 
     def _next_discard_ref(self, common_ctx: _Ctx, branch: str) -> str:
         prefix = f"refs/factory-graph/discarded/{branch}/"
@@ -1906,7 +2274,18 @@ class GitWorkspace:
         if not ticket_id or "/" in ticket_id or ticket_id in (".", "..") or "\0" in ticket_id:
             raise WorkspaceError("Invalid ticket id for a worktree.")
         repo_path = Path(repo)
+        branch = f"factory/{ticket_id}"
+        wt = self._worktrees_dir / ticket_id
+        try:
+            known = self._ticket_record(ticket_id)
+        except WorkspaceError:          # an unreadable record; it is written again below
+            known = None
+        if known is not None:
+            admin = self._admin_for_worktree(known.common_dir, wt)
+            self._clear_stale_locks(known.repo, known.common_dir, admin, wt, branch)
         root, repo_git_dir, common_dir = self._discover(repo_path)
+        if known is None:               # killed before it wrote the record, or new
+            self._clear_stale_locks(root, common_dir, self._admin_for_worktree(common_dir, wt), wt, branch)
         repo_ctx = _Ctx(cwd=root, git_dir=repo_git_dir, work_tree=root)
         common_ctx = _Ctx(cwd=root, git_dir=common_dir)
 
@@ -1917,9 +2296,7 @@ class GitWorkspace:
         if integ is not None and integ != head:
             self._check_filter_attributes(common_ctx, integ)
 
-        branch = f"factory/{ticket_id}"
         ref = f"refs/heads/{branch}"
-        wt = self._worktrees_dir / ticket_id
         entry, _ = self._find_worktree(common_ctx, wt)
 
         if entry is not None and not (wt.exists() or wt.is_symlink()):
@@ -1993,7 +2370,6 @@ class GitWorkspace:
                     checkout_pending=needs_checkout,
                 )
                 self._save_record(rec)
-                self._correct_lock(rec)
                 if needs_checkout:
                     self._finish_checkout(rec)
                     rec = replace(rec, checkout_pending=False)
@@ -2045,7 +2421,6 @@ class GitWorkspace:
             repo=root, git_file=content, base_sha=base, checkout_pending=True,
         )
         self._save_record(rec)
-        self._correct_lock(rec)
         self._finish_checkout(rec)
         rec = replace(rec, checkout_pending=False)
         self._save_record(rec)
@@ -2111,8 +2486,9 @@ class GitWorkspace:
 
     def _worktree_tree(
         self, rec: _Record, ctx: _Ctx, *, ignore_add_errors: bool = False,
-        skipped: list[str] | None = None,
+        skipped: list[str] | None = None, read_again: bytes = b"",
     ) -> str:
+        """`read_again`: index entries whose file git must not take as unchanged because of its times."""
         temp = self._tmp_dir / f"index-{uuid.uuid4().hex}"
         lock = temp.with_name(temp.name + ".lock")
         real = rec.git_dir / "index"
@@ -2122,6 +2498,8 @@ class GitWorkspace:
                 shutil.copyfile(real, temp)
                 os.utime(temp, ns=(real_stat.st_atime_ns, real_stat.st_mtime_ns))
             env = {"GIT_INDEX_FILE": str(temp)}
+            if read_again:
+                self._run(ctx, ["update-index", "-z", "--index-info"], input=read_again, env_extra=env)
             self._detach_plain_gitlinks(rec, ctx, env)
             self._add_all(ctx, env_extra=env, ignore_errors=ignore_add_errors)
             if skipped is not None and ignore_add_errors:
@@ -2151,6 +2529,7 @@ class GitWorkspace:
     def snapshot(self, ws: WorkspaceInfo) -> str:
         rec = self._assert_safe(ws)
         ctx = _Ctx(cwd=rec.path, git_dir=rec.git_dir, work_tree=rec.path)
+        self._check_merge_head(rec, ctx)
         self._check_unresolved(rec, ctx)
         tree = self._worktree_tree(rec, ctx)
         bad = self._find_filter_attribute(ctx, tree)
@@ -2159,6 +2538,7 @@ class GitWorkspace:
                 f"This tree adds filter= attributes in {_quote_relpath(bad)}; "
                 "filter drivers such as Git LFS are not supported. Remove that attribute and try again."
             )
+        self._check_encodings(rec, ctx, tree)
         return tree
 
     def _validate_tree(self, tree: str) -> None:
@@ -2208,7 +2588,7 @@ class GitWorkspace:
     def _diff_trees(self, ctx: _Ctx, tail: list[str], max_chars: int) -> DiffResult:
         empty = self._empty_tree(ctx)
         base_args = [
-            "diff", "--text", "--no-ext-diff", "--no-textconv",
+            "diff", "--text", "--no-color", "--no-ext-diff", "--no-textconv",
             "--ignore-submodules=none", "--no-renames",
         ]
         files_res = self._run(
@@ -2219,7 +2599,7 @@ class GitWorkspace:
             _decode(item) for item in files_res.stdout.split(b"\0") if item
         ))
         text_res = self._run(
-            ctx, [*base_args, *tail], extra_global=(f"--attr-source={empty}",),
+            ctx, [*base_args, "-U3", *tail], extra_global=(f"--attr-source={empty}",),
             allow_truncated=True,
         )
         text = text_res.stdout.decode("utf-8", "replace")
@@ -2398,7 +2778,7 @@ class GitWorkspace:
     def abort_merge(self, ws: WorkspaceInfo) -> tuple[str, ...] | None:
         rec = self._assert_safe(ws)
         ctx = _Ctx(cwd=rec.path, git_dir=rec.git_dir, work_tree=rec.path)
-        if not self._pending_merge(rec):
+        if not self._pending_merge(rec) and not self._unmerged(ctx):
             return None
         common_ctx = _Ctx(cwd=rec.repo, git_dir=rec.common_dir)
         head = self._rev(ctx, "HEAD")
@@ -2422,19 +2802,10 @@ class GitWorkspace:
                 )
         if head is not None:
             self._save_discarded(ctx, common_ctx, ws, tree, head)
-        res = self._run(ctx, ["merge", "--abort"], check=False)
-        if res.exit_code != 0 or self._pending_merge(rec):
-            head_tree = self._rev_tree(ctx, "HEAD")
-            self._reset_worktree_to_head(rec, ctx, head_tree, clean=not skipped)
-            for name in ("MERGE_HEAD", "MERGE_MSG", "MERGE_MODE", "AUTO_MERGE"):
-                try:
-                    (rec.git_dir / name).unlink()
-                except FileNotFoundError:
-                    pass
-        if not self._pending_merge(rec) and not skipped:
-            self._run(ctx, ["clean", "-fdq"])
-        if self._pending_merge(rec):
-            raise WorkspaceError("Could not abort the merge in the ticket worktree.")
+        # MERGE_HEAD first: HEAD's files with it would look like a merge that brings nothing.
+        for name in ("MERGE_HEAD", "MERGE_MSG", "MERGE_MODE", "AUTO_MERGE"):
+            (rec.git_dir / name).unlink(missing_ok=True)
+        self._reset_worktree_to_head(rec, ctx, self._rev_tree(ctx, "HEAD"), clean=not skipped)
         return tuple(skipped) if skipped else None
 
     @_scoped
@@ -2443,8 +2814,8 @@ class GitWorkspace:
         ctx = _Ctx(cwd=rec.path, git_dir=rec.git_dir, work_tree=rec.path)
         common_ctx = _Ctx(cwd=rec.repo, git_dir=rec.common_dir)
         if self._pending_merge(rec):
-            files = tuple(sorted(self._unmerged(ctx)))
-            return MergeResult(status="conflict", files=files)
+            self._check_merge_head(rec, ctx)
+            return self._conflict(rec, ctx)
         tip = self._rev(common_ctx, f"refs/heads/{self._integration_branch}")
         if tip is None:
             return MergeResult(status="up_to_date")
@@ -2453,34 +2824,204 @@ class GitWorkspace:
             raise WorkspaceError("The ticket worktree has no commit.")
         if self._is_ancestor(ctx, tip, head):
             return MergeResult(status="up_to_date")
+        return self._merge_commit(rec, ctx, common_ctx, ws, head, tip)
+
+    def _merge_commit(
+        self, rec: _Record, ctx: _Ctx, common_ctx: _Ctx, ws: WorkspaceInfo, head: str, tip: str,
+        *, commit: bool = True, what: str = "the integration branch",
+    ) -> MergeResult:
+        """What `git merge --no-ff` does, in two parts, because git has one source of attributes for both. The merge
+        itself sees none: they can hide a conflict or its markers. The files are written with those of the result,
+        which are the ones `git add` reads them with. Without `commit`, a clean merge is left pending too."""
         head_tree = self._rev_tree(ctx, "HEAD")
-        tree = self.snapshot(ws)
-        discarded_ref = ""
-        if tree != head_tree:
-            discarded_ref = self._save_discarded(ctx, common_ctx, ws, tree, head)
+        notes: list[str] = []
+        unmerged = bool(self._unmerged(ctx))            # killed before it wrote MERGE_HEAD
+        tree = self._worktree_tree(rec, ctx, ignore_add_errors=True) if unmerged else self.snapshot(ws)
+        changed = self._differences(ctx, head_tree, tree)
+        if not changed and not unmerged:                # the files are HEAD's, but something else can be staged
+            index = self._one(ctx, ["write-tree"])
+            changed = self._differences(ctx, head_tree, index)
+            tree = index if changed else tree
+        if changed or unmerged:
+            if changed:
+                ref = self._save_discarded(ctx, common_ctx, ws, tree, head)
+                notes.append(f"Saved discarded worktree changes as {ref}.")
             self._reset_worktree_to_head(rec, ctx, head_tree)
-            if self.snapshot(ws) != head_tree:
-                raise WorkspaceError("Could not reset the worktree before merging.")
-        discard_detail = (
-            f"Saved discarded worktree changes as {discarded_ref}." if discarded_ref else ""
+            tree = self.snapshot(ws)
+            changed = self._differences(ctx, head_tree, tree)
+            if changed:
+                raise WorkspaceError(f"Could not reset the worktree before merging: {_some(changed)}.")
+        try:
+            merged, stages = self._merge_apart(ctx, common_ctx, head, tip)
+            self._check_filter_attributes(ctx, merged)
+            staged = self._write_merged(rec, ctx, common_ctx, ws, head, tree, merged, notes)
+        except WorkspaceError as exc:
+            raise WorkspaceError(" ".join([f"Could not merge {what}: {exc}", *notes])) from exc
+        message = f"Merge commit '{tip}' into {ws.branch}\n"
+        if commit and not stages:
+            sha = self._one(
+                ctx, ["commit-tree", staged, "-p", head, "-p", tip, "-F", "-"],
+                conf=self._identity_conf(ctx), input=message.encode(),
+            )
+            self._run(
+                ctx, ["update-ref", "-m", f"merge {tip}", "--stdin"],
+                input=f"update HEAD {sha} {head}\nupdate ORIG_HEAD {head}\n".encode(),
+            )
+        else:
+            self._set_pending(rec, ctx, head, tip, merged, stages, message)
+        detail = " ".join(notes)
+        return self._conflict(rec, ctx, detail) if stages else MergeResult(status="merged", detail=detail)
+
+    def _merge_apart(self, ctx: _Ctx, common_ctx: _Ctx, head: str, tip: str) -> tuple[str, list[bytes]]:
+        """The merged tree, with the conflict markers in it, and the index entries of the conflicts. In a git dir of
+        ours: neither info/attributes nor the merge settings of anybody reach it."""
+        own = self._tmp_dir / f"merge-{uuid.uuid4().hex}.git"
+        own_ctx = _Ctx(cwd=self._tmp_dir, git_dir=own)
+        alone = {"GIT_CONFIG_GLOBAL": "/dev/null", "GIT_CONFIG_NOSYSTEM": "1", "GIT_ATTR_NOSYSTEM": "1"}
+        fmt = self._one(common_ctx, ["rev-parse", "--show-object-format"])
+        try:
+            self._run(own_ctx, ["init", "-q", "--bare", "--template=", f"--object-format={fmt}"], env_extra=alone)
+            (own / "HEAD").write_text(f"{head}\n")      # the name in the markers
+            env = {**alone, "GIT_OBJECT_DIRECTORY": str(common_ctx.git_dir / "objects")}
+            if (common_ctx.git_dir / "shallow").is_file():
+                env["GIT_SHALLOW_FILE"] = str(common_ctx.git_dir / "shallow")
+            shared = _line(self._run(common_ctx, ["config", "--get", "core.sharedRepository"], check=False).stdout)
+            res = self._run(
+                own_ctx, ["merge-tree", "--write-tree", "--no-messages", "-z", "HEAD", tip],
+                extra_global=(f"--attr-source={self._empty_tree(ctx)}", "-c", "core.attributesFile=/dev/null"),
+                conf=(f"core.sharedRepository={shared}",) if _SHARED.fullmatch(shared) else (),
+                env_extra=env, check=False, max_output=_LIST_CAP,
+            )
+        finally:
+            _remove_tree(own)
+        merged, *stages = [entry for entry in res.stdout.split(b"\0") if entry] or [b""]
+        if res.exit_code not in (0, 1) or not _HEX_OBJECT.fullmatch(_decode(merged)):
+            raise WorkspaceError(f"{_short_error(res)}.")
+        return _decode(merged), stages
+
+    def _write_merged(
+        self, rec: _Record, ctx: _Ctx, common_ctx: _Ctx, ws: WorkspaceInfo, head: str, start: str, merged: str,
+        notes: list[str],
+    ) -> str:
+        """The index and the files, from `start` to the merged tree. `start` is HEAD's tree as git stages it, which
+        can have other line endings. read-tree refuses, before it writes anything, a name such as `.git` or `..`, a
+        changed file and an untracked one in the way. Returns the merged tree as git stages it: with another one the
+        next snapshot would see changes that nobody made."""
+        changed = self._run(
+            ctx, ["diff-tree", "-r", "-z", "--raw", "--no-abbrev", "--no-renames", start, merged],
+            max_output=_LIST_CAP,
+        ).stdout.split(b"\0")
+        entries = b""                   # the changed files as the index has them, without their times
+        added: list[str] = []
+        attributes = False
+        for meta, raw_path in zip(changed[::2], changed[1::2], strict=False):
+            _old, mode, _from, sha, status = meta.split(b" ")
+            name = _decode(raw_path)
+            attributes = attributes or name.rsplit("/", 1)[-1] == ".gitattributes"
+            if status != b"D":
+                entries += mode + b" " + sha + b"\t" + raw_path + b"\0"
+            if status == b"A":
+                added.append(name)
+        in_the_way = self._ignored_in_the_way(rec, ctx, added)
+        if in_the_way:
+            ref = self._save_ignored(rec, ctx, common_ctx, ws, head, in_the_way)
+            notes.append(
+                f"Saved {len(in_the_way)} ignored files or folders that were in the way of the merge as {ref}: "
+                f"{_some(in_the_way)}."
+            )
+        before = (f"--attr-source={start}",)            # the files are still as HEAD's attributes say
+        self._run(ctx, ["read-tree", "--reset", start])
+        self._run(ctx, ["update-index", "-q", "--refresh"], extra_global=before, check=False)
+        res = self._run(ctx, ["read-tree", "-m", "-u", start, merged], extra_global=before, check=False)
+        if res.exit_code != 0:
+            raise WorkspaceError(f"{_short_error(res)}.")
+        if attributes:
+            # They can change how every file is written, also those that the merge leaves alone.
+            self._checkout_all(ctx, merged)
+            entries = b""               # nothing has times now
+        # git writes a file as it is when it cannot convert it, and would then stage something else.
+        try:
+            staged = self._worktree_tree(rec, ctx, read_again=entries)
+            wrong = _some(self._differences(ctx, merged, staged)) if staged != merged else ""
+        except WorkspaceError as exc:
+            wrong = str(exc).rstrip(".")
+        if wrong:
+            self._reset_worktree_to_head(rec, ctx, self._rev_tree(ctx, "HEAD"))
+            raise WorkspaceError(f"with its attributes, git does not read back what it wrote: {wrong}.")
+        if staged != merged:
+            self._run(ctx, ["read-tree", "--reset", staged])
+        return staged
+
+    def _ignored_in_the_way(self, rec: _Record, ctx: _Ctx, added: Sequence[str]) -> list[str]:
+        """Ignored files where the merge puts one of its own. Git writes over them without a word."""
+        listed = self._run(
+            ctx, ["ls-files", "--others", "--ignored", "--exclude-standard", "--directory", "-z"], max_output=_LIST_CAP,
         )
-        empty = self._empty_tree(ctx)
-        res = self._run(
-            ctx,
-            ["merge", "--no-edit", "--no-ff", tip],
-            extra_global=(f"--attr-source={empty}",),
-            conf=self._identity_conf(ctx),
-            check=False,
+        ignored = {_decode(entry) for entry in listed.stdout.split(b"\0") if entry}
+        new, found = set(added), set()
+        for name in ignored:                            # inside a folder that becomes a file
+            parts = name.rstrip("/").split("/")
+            if any("/".join(parts[:count]) in new for count in range(1, len(parts))):
+                found.add(name.rstrip("/"))
+        for path in added:
+            parts, inside = path.split("/"), False
+            for count in range(1, len(parts) + 1):
+                part = "/".join(parts[:count])
+                inside = inside or f"{part}/" in ignored        # git did not list what is in it
+                if not inside and part not in ignored:
+                    continue
+                try:
+                    is_dir = stat.S_ISDIR(os.lstat(rec.path / part).st_mode)
+                except OSError:
+                    break
+                if not is_dir or count == len(parts):
+                    found.add(part)
+                    break
+        return sorted(found)
+
+    def _save_ignored(
+        self, rec: _Record, ctx: _Ctx, common_ctx: _Ctx, ws: WorkspaceInfo, head: str, names: Sequence[str],
+    ) -> str:
+        index = self._tmp_dir / f"index-{uuid.uuid4().hex}"
+        env = {"GIT_INDEX_FILE": str(index)}
+        try:
+            self._run(ctx, ["read-tree", "--empty"], env_extra=env)
+            self._run(
+                ctx, ["add", "--force", "--pathspec-from-file=-", "--pathspec-file-nul"], env_extra=env,
+                extra_global=(f"--attr-source={self._empty_tree(ctx)}",),
+                input=b"".join(os.fsencode(name) + b"\0" for name in names),
+            )
+            return self._save_discarded(ctx, common_ctx, ws, self._one(ctx, ["write-tree"], env_extra=env), head)
+        finally:
+            index.unlink(missing_ok=True)
+
+    def _set_pending(
+        self, rec: _Record, ctx: _Ctx, head: str, tip: str, merged: str, stages: Sequence[bytes], message: str,
+    ) -> None:
+        """What git leaves in the middle of a merge. MERGE_HEAD goes last: without it the merge is done again."""
+        names = list(dict.fromkeys(entry.partition(b"\t")[2] for entry in stages))
+        if stages:
+            gone = b"0 " + b"0" * len(head) + b"\t"
+            self._run(
+                ctx, ["update-index", "-z", "--index-info"],
+                input=b"".join(entry + b"\0" for entry in (*(gone + name for name in names), *stages)),
+            )
+            message += "\n# Conflicts:\n" + "".join(f"#\t{_decode(name)}\n" for name in names)
+        self._run(
+            ctx, ["update-ref", "--no-deref", "--stdin"],
+            input=f"update ORIG_HEAD {head}\nupdate AUTO_MERGE {merged}\n".encode(),
         )
-        if res.exit_code == 0:
-            return MergeResult(status="merged", detail=discard_detail)
-        if self._pending_merge(rec):
-            files = tuple(sorted(self._unmerged(ctx)))
-            return MergeResult(status="conflict", files=files, detail=discard_detail)
-        message = f"Could not merge the integration branch: {_short_error(res)}."
-        if discarded_ref:
-            message += f" Uncommitted changes were saved as {discarded_ref}."
-        raise WorkspaceError(message)
+        for name, text in (("MERGE_MSG", message), ("MERGE_MODE", "no-ff"), ("MERGE_HEAD", f"{tip}\n")):
+            temp = rec.git_dir / f"{name}.new"
+            temp.write_bytes(text.encode("utf-8", "surrogateescape"))
+            os.replace(temp, rec.git_dir / name)
+
+    def _conflict(self, rec: _Record, ctx: _Ctx, detail: str = "") -> MergeResult:
+        marked = self._marked(rec, ctx, self._unmerged(ctx))
+        return MergeResult(
+            status="conflict", files=tuple(sorted(marked, key=lambda name: (marked[name], name))), detail=detail,
+            unmarked=list(marked.values()).count(False),
+        )
 
     def _landing(self, ws: WorkspaceInfo) -> tuple[_Record, _Ctx, str]:
         """The commit a clean ticket worktree would land, with the context of its repository."""

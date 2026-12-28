@@ -321,6 +321,23 @@ def _ensure_thread_model_column(conn: sqlite3.Connection) -> None:
         )
 
 
+_BRANCH_MERGES_TABLE = """
+CREATE TABLE IF NOT EXISTS branch_merges (
+    ticket_id TEXT PRIMARY KEY, project_id TEXT NOT NULL,
+    target_branch TEXT NOT NULL, target_sha TEXT NOT NULL,   -- the tip seen; after `finished`, the tip inside merge_sha
+    start_sha TEXT NOT NULL,                                 -- where the ticket's worktree starts
+    sources_json TEXT NOT NULL,                              -- [{"name": ..., "sha": ..., "inside": ...}] in the user's order
+    merge_sha TEXT,
+    state TEXT NOT NULL DEFAULT 'preparing' CHECK (state IN ('preparing','ready','merged','stale','discarded')),
+    updated_at TEXT NOT NULL
+) STRICT
+"""
+
+
+def _ensure_branch_merges_table(conn: sqlite3.Connection) -> None:
+    conn.execute(_BRANCH_MERGES_TABLE)
+
+
 def _ensure_crash_index(conn: sqlite3.Connection) -> None:
     try:
         conn.execute(
@@ -369,6 +386,7 @@ def open(path: str | Path) -> sqlite3.Connection:
             elif version == SCHEMA_VERSION:
                 _ensure_retry_column(conn)
             _ensure_thread_model_column(conn)
+            _ensure_branch_merges_table(conn)
             _ensure_crash_index(conn)
         finally:
             conn.close()

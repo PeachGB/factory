@@ -1,6 +1,6 @@
 import { describe, expect, it } from "vitest";
 import { ApiError } from "../api/transport";
-import { chooseLang, createText, formatMessage, getLang, langForLocale, messageKeys, setLang } from "./index";
+import { chooseLang, createText, formatMessage, getLang, langForLocale, messageKeys, setLang, visible } from "./index";
 
 const api = (kind: string, message = "") => new ApiError(kind, {}, message);
 
@@ -146,6 +146,162 @@ describe("question copy", () => {
   });
 });
 
+describe("visible text", () => {
+  it("keeps its existing escapes and leaves newline and tab alone", () => {
+    expect(visible("a\u0000b\u0008c\u000bd\u001fe\u007ff\u009fg\u200bh\u200fi\u202aj\u202ek\u2060l\u2069m\ufeffn"))
+      .toBe("a\\u0000b\\u0008c\\u000bd\\u001fe\\u007ff\\u009fg\\u200bh\\u200fi\\u202aj\\u202ek\\u2060l\\u2069m\\ufeffn");
+    expect(visible("a\nb\tc\r")).toBe("a\nb\tc\\u000d");
+  });
+
+  it("escapes invisible and unsafe characters by Unicode category", () => {
+    expect(visible("a\u00adb\u061cc\u034fd\u3164e\u115ff\u1160g\u2800h\uffa0i")).toBe("a\\u00adb\\u061cc\\u034fd\\u3164e\\u115ff\\u1160g\\u2800h\\uffa0i");
+    expect(visible("a\u2028b\u2029c\ue000d\u0378e\ud800")).toBe("a\\u2028b\\u2029c\\ue000d\\u0378e\\ud800");
+    expect(visible("a\ue0000b\ue0020c\ue007fd")).toBe("a\\ue0000b\\ue0020c\\ue007fd");
+  });
+
+  it("escapes default-ignorables and non-ordinary whitespace", () => {
+    expect(visible("a\ufe0fb\u180bc\u00a0d\u2003e\u3000f\u200bg")).toBe("a\\ufe0fb\\u180bc\\u00a0d\\u2003e\\u3000f\\u200bg");
+    expect(visible("a b\tc\nd")).toBe("a b\tc\nd");
+  });
+
+  it("leaves accents and emoji without joiners unchanged", () => {
+    const normal = "Café, niño, 日本語, 😀 🚀 👍🏽, mañana";
+    expect(visible(normal)).toBe(normal);
+  });
+});
+
+describe("branch merge copy", () => {
+  it("uses the agreed texts in both languages", () => {
+    const es = createText("es");
+    const en = createText("en");
+    const cases: [Parameters<typeof es.t>[0], string, string][] = [
+      ["branchesButton", "Mergear ramas", "Merge branches"],
+      ["branchesInto", "Rama de destino", "Destination branch"],
+      ["branchesPick", "Ramas para mergear", "Branches to merge"],
+      ["branchesSearch", "Buscar una rama", "Search branches"],
+      ["branchesOrder", "Orden", "Order"],
+      ["branchesExplain", "DevOps mergea las ramas de a una en una copia, resuelve los conflictos, corre los checks y revisa cada una. Tus ramas no se tocan, y el destino no avanza hasta que lo aceptes.", "DevOps merges the branches one at a time in a copy, resolves conflicts, runs the checks and reviews each one. Your branches are not touched, and the destination does not move until you accept."],
+      ["branchesCreate", "Crear el ticket", "Create ticket"],
+      ["branchesMax", "Podés elegir hasta 10 ramas.", "You can choose up to 10 branches."],
+      ["branchesDirty", "Tiene cambios sin commitear; no se incluyen", "Has uncommitted changes; they are not included"],
+      ["branchesTruncated", "Se muestran las 500 ramas más recientes.", "Showing the 500 most recent branches."],
+      ["branchesNone", "No hay otras ramas locales para mergear.", "There are no other local branches to merge."],
+      ["branchStep", "Rama {i} de {n}", "Branch {i} of {n}"],
+      ["branchStepTarget", "Sumando los commits nuevos del destino", "Bringing in the destination's new commits"],
+      ["branchFinishing", "Terminando el merge", "Finishing the merge"],
+      ["branchDone", "Lista", "Done"],
+      ["branchCurrent", "En curso", "In progress"],
+      ["branchNeedsYouNow", "Te necesita", "Needs you"],
+      ["branchWaiting", "En espera", "Waiting"],
+      ["branchMoved", "La rama avanzó después; se mergea {sha}", "The branch moved since; {sha} is merged"],
+      ["branchGone", "La rama ya no existe; se mergea {sha}", "The branch is gone; {sha} is merged"],
+      ["branchInside", "Ya está incluida en {name}; no se mergea aparte.", "Already included in {name}; not merged separately."],
+      ["branchMoreFilesOne", "y {n} archivo más", "and {n} more file"],
+      ["branchMoreFilesMany", "y {n} archivos más", "and {n} more files"],
+      ["branchNotChecked", "No se pudo comprobar el estado de las ramas: el servicio está ocupado.", "The state of the branches could not be checked: the service is busy."],
+      ["branchCheckAgain", "Volver a comprobar", "Check again"],
+      ["branchStaleUnknown", "Este merge ya no se puede aceptar así. Preparalo de nuevo.", "This merge can no longer be accepted as it is. Prepare it again."],
+      ["branchNeedsYouGeneric", "DevOps te necesita para seguir con el merge.", "DevOps needs you to go on with the merge."],
+      ["branchReady", "Ramas mergeadas, con checks y revisión. Al aceptar, el destino avanza a este resultado. No se hace push.", "Branches merged, checked and reviewed. When you accept, the destination moves to this result. Nothing is pushed."],
+      ["branchReadyNoChecks", "Ramas mergeadas y revisadas. El proyecto no tiene checks. Al aceptar, el destino avanza a este resultado. No se hace push.", "Branches merged and reviewed. The project has no checks. When you accept, the destination moves to this result. Nothing is pushed."],
+      ["branchResult", "Resultado:", "Result:"],
+      ["branchNoticePrefix", "Merge de {branches} en {target}: ", "Merge of {branches} into {target}: "],
+      ["branchNoticeAnd", " y ", " and "],
+      ["branchNoticeMore", "y {n} más", "and {n} more"],
+      ["branchNeedsYou", "DevOps te necesita con la rama {name}.", "DevOps needs you on branch {name}."],
+      ["ticketTitleMergeBranchesOne", "Merge de {n} rama en {target}", "Merge of {n} branch into {target}"],
+      ["ticketTitleMergeBranchesMany", "Merge de {n} ramas en {target}", "Merge of {n} branches into {target}"],
+      ["ticketTitleMergeFactory", "Merge de {left} con {right}", "Merge of {left} with {right}"],
+      ["branchMerged", "El destino ya tiene estas ramas. No se hizo push y tus ramas siguen igual.", "The destination has these branches. Nothing was pushed and your branches are unchanged."],
+      ["branchDiscarded", "Este merge se descartó. Tus ramas siguen igual.", "This merge was discarded. Your branches are unchanged."],
+      ["mergeErrBranches", "Algunas ramas ya no se pueden elegir. Revisá las marcadas.", "Some branches can't be chosen any more. Check the marked ones."],
+      ["mergeErrBranchesPlain", "Algunas ramas ya no se pueden elegir.", "Some branches can't be chosen any more."],
+      ["mergeErrDestinationMoved", "La rama de destino cambió. Se actualizó la lista: podés crear el ticket de nuevo.", "The destination branch changed. The list is up to date: you can create the ticket again."],
+      ["mergeErrTargetRewritten", "La rama de destino se reescribió desde que se preparó este merge. Preparalo de nuevo.", "The destination was rewritten since this merge was prepared. Prepare it again."],
+      ["mergeErrTooMany", "Ya hay 5 merges de ramas abiertos. Terminá o descartá alguno.", "There are already 5 open branch merges. Finish or discard one."],
+      ["questionMergeStuckTitle", "Esta rama no se puede mergear sola", "This branch can't be merged automatically"],
+      ["questionMergeStuckHelp", "Corregilo en tu repositorio y reintentá, o descartá el merge.", "Fix it in your repository and retry, or discard the merge."],
+      ["questionMergeStuckSourceHelp", "Corregí la rama, descartá este merge y creá otro: este ticket mergea el commit que elegiste.", "Fix the branch, discard this merge and create another one: this ticket merges the commit you chose."],
+      ["questionMergeStuckQuick", "Reintentar", "Retry"],
+      ["questionBranchConflictTitle", "El conflicto con esta rama no se resolvió", "The conflict with this branch was not resolved"],
+      ["questionBranchMovedTitle", "La rama de destino no deja de moverse", "The destination keeps moving"],
+      ["branchReasonEncoding", "El nombre no es UTF-8", "The name is not UTF-8"],
+      ["branchReasonName", "El nombre no es válido o es muy largo", "The name is invalid or too long"],
+      ["branchReasonSymbolic", "Es un alias de otra rama", "Alias of another branch"],
+      ["branchReasonNotCommit", "No apunta a un commit", "Does not point to a commit"],
+      ["branchReasonMissing", "Ya no existe", "No longer exists"],
+      ["branchReasonMoved", "Cambió desde que la elegiste", "Changed since you chose it"],
+      ["branchReasonIntegration", "Es la rama de la factory", "It is the factory's branch"],
+      ["branchReasonTicket", "Es la rama de un ticket", "It is a ticket's branch"],
+      ["branchReasonDestination", "Es el destino", "It is the destination"],
+      ["branchReasonDuplicate", "Está repetida", "It is repeated"],
+      ["branchReasonContained", "Ya está en el destino", "Already in the destination"],
+      ["branchReasonUnrelated", "No comparte historia con el destino", "Shares no history with the destination"],
+      ["branchReasonFilters", "Usa filtros de git, como LFS", "Uses git filters such as LFS"],
+      ["branchCommitOne", "commit", "commit"],
+      ["branchCommitMany", "commits", "commits"],
+      ["branchCheckedOut", "En uso: {path}", "Checked out: {path}"],
+      ["branchMoveUp", "Subir {name}", "Move {name} up"],
+      ["branchMoveDown", "Bajar {name}", "Move {name} down"],
+      ["branchRemove", "Quitar {name}", "Remove {name}"],
+    ];
+    for (const [key, expectedEs, expectedEn] of cases) {
+      expect(es.t(key), `es ${key}`).toBe(expectedEs);
+      expect(en.t(key), `en ${key}`).toBe(expectedEn);
+    }
+  });
+
+  it("maps MERGE and branch reasons in both languages", () => {
+    const es = createText("es");
+    const en = createText("en");
+    for (const reason of ["branches", "target_rewritten", "too_many"]) {
+      expect(es.mergeReason(reason)).toBe(es.errorText(new ApiError("MERGE", { reason }, "")));
+      expect(en.mergeReason(reason)).toBe(en.errorText(new ApiError("MERGE", { reason }, "")));
+    }
+    expect(es.mergeReason("branches")).toBe("Algunas ramas ya no se pueden elegir. Revisá las marcadas.");
+    expect(en.mergeReason("too_many")).toBe("There are already 5 open branch merges. Finish or discard one.");
+    const reasons = ["encoding", "name", "symbolic", "not_commit", "missing", "moved", "integration", "ticket", "destination", "duplicate", "contained", "unrelated", "filters"];
+    for (const reason of reasons) {
+      expect(es.branchReason(reason), reason).not.toBe("");
+      expect(en.branchReason(reason), reason).not.toBe("");
+    }
+    expect(es.branchReason("filters")).toBe("Usa filtros de git, como LFS");
+    expect(en.branchReason("filters")).toBe("Uses git filters such as LFS");
+    expect(es.branchReason("unknown")).toBe("unknown");
+  });
+
+  it("uses branch-specific question copy when context.merge is present", () => {
+    const es = createText("es");
+    const en = createText("en");
+    expect(es.question("merge_stuck")?.title).toBe("Esta rama no se puede mergear sola");
+    expect(es.question("merge_stuck")?.quick).toEqual({ label: "Reintentar", text: "retry" });
+    expect(es.question("merge_stuck")?.help).toBe("Corregilo en tu repositorio y reintentá, o descartá el merge.");
+    expect(es.question("merge_stuck", { kind: "source" })?.help).toBe("Corregí la rama, descartá este merge y creá otro: este ticket mergea el commit que elegiste.");
+    expect(en.question("merge_stuck", { kind: "source" })?.help).toBe("Fix the branch, discard this merge and create another one: this ticket merges the commit you chose.");
+    expect(en.question("merge_stuck", { kind: "destination" })?.help).toBe("Fix it in your repository and retry, or discard the merge.");
+    expect(en.question("merge_stuck")?.title).toBe("This branch can't be merged automatically");
+    expect(es.question("conflict_limit")?.title).toBe("El conflicto con la rama de integración no se resolvió");
+    expect(es.question("conflict_limit", true)?.title).toBe("El conflicto con esta rama no se resolvió");
+    expect(en.question("moved_limit", true)?.title).toBe("The destination keeps moving");
+    expect(en.question("moved_limit", true)?.quick).toEqual({ label: "Retry", text: "retry" });
+  });
+});
+
+describe("merge ticket titles", () => {
+  it("translates stored Spanish merge titles by UI language and leaves unknown titles alone", () => {
+    const es = createText("es");
+    const en = createText("en");
+    expect(es.ticketTitle("Merge de 1 rama en main", "merge")).toBe("Merge de 1 rama en main");
+    expect(en.ticketTitle("Merge de 1 rama en main", "merge")).toBe("Merge of 1 branch into main");
+    expect(es.ticketTitle("Merge de 2 ramas en main", "merge")).toBe("Merge de 2 ramas en main");
+    expect(en.ticketTitle("Merge de 2 ramas en main", "merge")).toBe("Merge of 2 branches into main");
+    expect(en.ticketTitle("Merge de feature con main", "merge")).toBe("Merge of feature with main");
+    expect(es.ticketTitle("Merge de feature con main", "merge")).toBe("Merge de feature con main");
+    expect(en.ticketTitle("Fix the login", "merge")).toBe("Fix the login");
+    expect(en.ticketTitle("Merge de 2 ramas en main", "work")).toBe("Merge de 2 ramas en main");
+  });
+});
+
 describe("error copy", () => {
   it("translates bridge errors in both languages", () => {
     const es = createText("es");
@@ -159,6 +315,9 @@ describe("error copy", () => {
     expect(es.errorText(api("SERVICE_START"))).toContain("systemctl --user reset-failed factory-graph.service");
     expect(es.errorText(api("SERVICE_START", "El servicio está enmascarado."))).toBe("El servicio está enmascarado.");
     expect(en.errorText(api("SERVICE_START"))).toContain("journalctl --user -u factory-graph.service");
+    expect(es.errorText(new ApiError("LIMIT", { what: "branches" }, ""))).toBe("Hay demasiadas lecturas de ramas a la vez. Probá de nuevo en un momento.");
+    expect(en.errorText(new ApiError("LIMIT", { what: "branches" }, ""))).toBe("Too many branch reads at once. Try again in a moment.");
+    expect(es.errorText(new ApiError("LIMIT", { what: "try" }, ""))).toBe("Hay demasiadas tareas de este tipo en curso. Esperá a que termine alguna.");
   });
 
   it("translates worker, job and warning text in both languages", () => {

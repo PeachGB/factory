@@ -11,7 +11,7 @@ import { ProjectHome } from "../screens/ProjectHome";
 import { ProjectSettings } from "../screens/ProjectSettings";
 import { Settings } from "../screens/Settings";
 import { Ticket } from "../screens/Ticket";
-import { useLang, useText } from "../text";
+import { useLang, useText, visible } from "../text";
 import { Icon } from "../ui/Icon";
 import { Button, Empty } from "../ui/kit";
 import { ErrorNote, Skeleton } from "../ui/kit-extra";
@@ -181,7 +181,7 @@ function TopBar({ route, projects, loading, waiting, onAdd }: { route: Route; pr
 
 /** Everything that waits for the user, from all projects. It is the only loud thing on the screen. */
 function Inbox({ tickets, projects }: { tickets: TicketRow[]; projects: Project[] }) {
-  const { t, ticketState, plural, ago } = useText();
+  const { t, ticketState, plural, ago, ticketTitle } = useText();
   const [open, setOpen] = useState(false);
   const box = useRef<HTMLDivElement>(null);
   useEffect(() => {
@@ -201,7 +201,7 @@ function Inbox({ tickets, projects }: { tickets: TicketRow[]; projects: Project[
         <div className="inbox-list" role="dialog" aria-label={plural(known.length, "inboxWaitOne", "inboxWaitMany")}>
           {known.map((ticket) => ticket.project_id && (
             <a key={ticket.id} href={format({ at: "ticket", project: ticket.project_id, ticket: ticket.id })} onClick={() => setOpen(false)}>
-              <strong className="wrap-anywhere">{ticket.title}</strong>
+              <strong className="wrap-anywhere">{visible(ticketTitle(ticket.title, ticket.kind))}</strong>
               <span className="small muted">{t("inboxMeta", { project: name(ticket.project_id), state: ticketState(ticket, true).text, ago: ago(ticket.updated_at) })}</span>
             </a>
           ))}

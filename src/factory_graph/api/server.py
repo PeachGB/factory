@@ -59,6 +59,7 @@ HANDLER_MODULES = (
     "h_docs",
     "h_providers",
     "h_merge",
+    "h_branch_merge",
 )
 
 

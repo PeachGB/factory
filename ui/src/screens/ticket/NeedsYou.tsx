@@ -15,11 +15,42 @@ export function NeedsYou({ ticket, project, runs, slot, onDiff }: { ticket: Tick
   return <Question ticket={ticket} slot={slot} />;
 }
 
+type MergeContext = {
+  kind: string | null;
+  index: number | null;
+  total: number | null;
+  branch: string | null;
+  sha: string | null;
+  files: string[];
+};
+
+function mergeContext(context: unknown): MergeContext | null {
+  if (!context || typeof context !== "object" || Array.isArray(context)) return null;
+  const raw = (context as Record<string, unknown>).merge;
+  if (!raw || typeof raw !== "object" || Array.isArray(raw)) return null;
+  const value = raw as Record<string, unknown>;
+  const positive = (v: unknown) => typeof v === "number" && Number.isInteger(v) && v > 0 ? v : null;
+  return {
+    kind: typeof value.kind === "string" ? value.kind : null,
+    index: positive(value.index),
+    total: positive(value.total),
+    branch: typeof value.branch === "string" ? value.branch : null,
+    sha: typeof value.sha === "string" ? value.sha : null,
+    files: Array.isArray(value.files) ? value.files.filter((f): f is string => typeof f === "string") : [],
+  };
+}
+
 function Question({ ticket, slot }: { ticket: Ticket; slot: Slot | undefined }) {
   const { t, question: questionCopy, backendText } = useText();
   const { kind, question, interrupt_id, context } = ticket.question!;
-  const known = questionCopy(kind);
-  const warning = typeof context.warning === "string" && context.warning ? context.warning : null;
+  const merge = mergeContext(context);
+  const known = questionCopy(kind, merge);
+  const ctx = context && typeof context === "object" && !Array.isArray(context) ? context as Record<string, unknown> : {};
+  const warning = typeof ctx.warning === "string" && ctx.warning ? ctx.warning : null;
+  const stepPrefix = merge ? (merge.kind === "destination" ? t("branchStepTarget") : merge.index && merge.total ? t("branchStep", { i: merge.index, n: merge.total }) : null) : null;
+  const listed = merge ? merge.files.length : 0;
+  const fileCount = typeof ctx.file_count === "number" && Number.isInteger(ctx.file_count) ? ctx.file_count : null;
+  const moreFiles = merge && fileCount !== null && fileCount - listed > 0 ? fileCount - listed : 0;
   const [text, setText] = useState("");
   const act = useAction();
   const answer = (value: string) => void act.run(() => call("ticket.answer", { id: ticket.id, interrupt_id: interrupt_id ?? null, text: value }));
@@ -28,8 +59,18 @@ function Question({ ticket, slot }: { ticket: Ticket; slot: Slot | undefined }) 
       <RoleIcon role={slot?.agent?.role ?? "lead"} size={56} pose="calling" />
       <div className="grow stack">
         <h2>{known?.title ?? (slot ? t("needsYouAsk", { name: slot.label }) : t("needsYouFactoryAsk"))}</h2>
-        {warning && <div className="notice notice-bad" role="alert"><Icon name="warn" /><span className="grow wrap-anywhere selectable">{backendText(warning)}</span></div>}
+        {warning && <div className="notice notice-bad" role="alert"><Icon name="warn" /><span className="grow wrap-anywhere selectable">{visible(backendText(warning))}</span></div>}
         {known ? <><p>{known.help}</p><details><summary>{t("seeDetails")}</summary><pre className="well wrap-anywhere" style={{ whiteSpace: "pre-wrap", marginTop: 8 }}>{visible(question)}</pre></details></> : <ModelText>{question}</ModelText>}
+        {merge && <div className="well stack" style={{ gap: 6 }}>
+          <p className="wrap-anywhere"><strong>
+            {stepPrefix && <>{stepPrefix}{merge.branch || merge.sha ? ": " : ""}</>}
+            {merge.branch && <code className="wrap-anywhere">{visible(merge.branch)}</code>}
+            {merge.branch && merge.sha && " "}
+            {merge.sha && <>(<code className="wrap-anywhere">{visible(merge.sha.slice(0, 12))}</code>)</>}
+          </strong></p>
+          {merge.files.length > 0 && <ul className="bullets mono">{merge.files.map((file, i) => <li key={`${i}-${file}`} className="wrap-anywhere">{visible(file)}</li>)}</ul>}
+          {moreFiles > 0 && <p className="small muted wrap-anywhere">{t(moreFiles === 1 ? "branchMoreFilesOne" : "branchMoreFilesMany", { n: moreFiles })}</p>}
+        </div>}
         <form className="stack" onSubmit={(e) => { e.preventDefault(); if (text.trim()) answer(text.trim()); }}>
           <TextArea label={known ? t("needsYouHintOptional") : t("needsYouAnswer")} rows={3} value={text} maxLength={20000} onChange={(e) => setText(e.target.value)}
             onKeyDown={(e) => { if (e.key === "Enter" && e.ctrlKey && text.trim()) answer(text.trim()); }} />

@@ -98,11 +98,12 @@ def update(ctx: RequestContext, params: s.ProjectUpdateParams) -> Any:
 
 @handler("project.remove")
 def remove(ctx: RequestContext, params: s.ProjectRemoveParams) -> Any:
-    """Forgets the project. Its branches, commits and tickets stay."""
+    """Forgets the project. Its branches, commits and tickets stay; its open branch merges end."""
     stored = ctx.context.projects.get(params.id)
     if ctx.context.queue.list(project_id=params.id, states=("running",), limit=1):
         raise RpcError("BAD_STATE", "a ticket of this project is running", state="running", allowed=["idle"])
     ctx.context.projects.remove(params.id)
+    ctx.context.branches.removed(stored.doc)
     ctx.context.integration.remove(stored.doc)
     _event(ctx, params.id, "removed")
     return {}

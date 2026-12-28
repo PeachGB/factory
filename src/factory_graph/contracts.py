@@ -228,6 +228,34 @@ class MergeResult:
     status: Literal["up_to_date", "merged", "conflict"]
     files: tuple[str, ...] = ()            # conflicted files
     detail: str = ""                       # e.g. the ref where discarded edits were saved
+    kinds: tuple[str, ...] = ()            # what kind of conflict, one per file; () when not known
+    unmarked: int = 0                      # the first files: no markers in them, so nothing else would tell of them
+
+
+def shown(name: str) -> str:
+    """A file or branch name as text that survives JSON and a checkpoint: other bytes become \\xNN."""
+    return name.encode("utf-8", "surrogateescape").decode("utf-8", "backslashreplace")
+
+
+MERGE_FILES_MAX = 200                      # files named in a question or a prompt; the total goes with them
+
+
+@dataclass(frozen=True)
+class MergeStep:
+    """One branch that a stepwise merge ticket has to bring in next."""
+    kind: Literal["source", "destination"]
+    index: int                             # 1-based place in the user's list; total + 1 for the destination
+    total: int
+    branch: str
+    sha: str
+    plan: Mapping[str, Any]                # replaces state["plan"] while this step runs
+
+    def public(self, files: Sequence[str] = ()) -> dict[str, Any]:
+        """What the state, the questions and the app see."""
+        return {
+            "kind": self.kind, "index": self.index, "total": self.total, "branch": self.branch, "sha": self.sha,
+            "files": [shown(f) for f in files[:MERGE_FILES_MAX]],
+        }
 
 
 @dataclass(frozen=True)
@@ -252,6 +280,14 @@ class WorkspaceError(Exception):
 
 class WorktreeRepairable(WorkspaceError):
     """The build role can fix this in the worktree: conflict markers left, a filter= attribute, ..."""
+
+
+class MergeStepError(WorkspaceError):
+    """The factory cannot merge this branch on its own. Says which one and which files."""
+
+    def __init__(self, message: str, step: MergeStep, files: Sequence[str] = ()) -> None:
+        super().__init__(message)
+        self.step = step.public(files)
 
 
 class Workspace(Protocol):

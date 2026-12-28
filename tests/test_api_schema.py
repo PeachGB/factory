@@ -34,6 +34,9 @@ EXPECTED_METHODS = {
     "chat.threads", "chat.create", "chat.archive", "chat.set_model", "chat.messages", "chat.send",
     "job.get", "job.cancel", "proposal.confirm", "proposal.dismiss",
     "merge.status", "merge.prepare", "merge.apply", "merge.discard",
+    "branch.list", "branch_merge.list", "branch_merge.get",
+    "branch_merge.create", "branch_merge.renew", "branch_merge.apply",
+    "branch_merge.discard",
 }
 
 EXPECTED_ERROR_CODES = {

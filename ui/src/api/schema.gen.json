@@ -404,6 +404,869 @@
       "title": "BadStateErrorData",
       "type": "object"
     },
+    "BranchList": {
+      "additionalProperties": false,
+      "properties": {
+        "branches": {
+          "items": {
+            "$ref": "#/$defs/BranchRow"
+          },
+          "title": "Branches",
+          "type": "array"
+        },
+        "target": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/BranchTip"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null
+        },
+        "truncated": {
+          "title": "Truncated",
+          "type": "boolean"
+        }
+      },
+      "required": [
+        "branches",
+        "truncated"
+      ],
+      "title": "BranchList",
+      "type": "object"
+    },
+    "BranchListParams": {
+      "additionalProperties": false,
+      "properties": {
+        "project_id": {
+          "pattern": "^[a-z][a-z0-9-]{0,31}$",
+          "title": "Project Id",
+          "type": "string"
+        },
+        "target": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Target"
+        }
+      },
+      "required": [
+        "project_id"
+      ],
+      "title": "BranchListParams",
+      "type": "object"
+    },
+    "BranchListResult": {
+      "additionalProperties": false,
+      "properties": {
+        "branches": {
+          "items": {
+            "$ref": "#/$defs/BranchRow"
+          },
+          "title": "Branches",
+          "type": "array"
+        },
+        "target": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/BranchTip"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null
+        },
+        "truncated": {
+          "title": "Truncated",
+          "type": "boolean"
+        }
+      },
+      "required": [
+        "branches",
+        "truncated"
+      ],
+      "title": "BranchListResult",
+      "type": "object"
+    },
+    "BranchMerge": {
+      "additionalProperties": false,
+      "properties": {
+        "blocked": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/MergeBlocked"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null
+        },
+        "checked": {
+          "title": "Checked",
+          "type": "boolean"
+        },
+        "merge_sha": {
+          "anyOf": [
+            {
+              "pattern": "^[0-9a-f]{40}(?:[0-9a-f]{24})?$",
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Merge Sha"
+        },
+        "sources": {
+          "items": {
+            "$ref": "#/$defs/BranchMergeSource"
+          },
+          "title": "Sources",
+          "type": "array"
+        },
+        "state": {
+          "enum": [
+            "preparing",
+            "ready",
+            "merged",
+            "stale",
+            "discarded"
+          ],
+          "title": "State",
+          "type": "string"
+        },
+        "target_branch": {
+          "title": "Target Branch",
+          "type": "string"
+        },
+        "target_sha": {
+          "pattern": "^[0-9a-f]{40}(?:[0-9a-f]{24})?$",
+          "title": "Target Sha",
+          "type": "string"
+        },
+        "ticket_id": {
+          "pattern": "^[a-z][a-z0-9-]{0,31}$",
+          "title": "Ticket Id",
+          "type": "string"
+        },
+        "ticket_state": {
+          "enum": [
+            "queued",
+            "running",
+            "needs_you",
+            "failed",
+            "done",
+            "cancelled"
+          ],
+          "title": "Ticket State",
+          "type": "string"
+        }
+      },
+      "required": [
+        "ticket_id",
+        "state",
+        "ticket_state",
+        "target_branch",
+        "target_sha",
+        "sources",
+        "checked"
+      ],
+      "title": "BranchMerge",
+      "type": "object"
+    },
+    "BranchMergeApplyParams": {
+      "additionalProperties": false,
+      "properties": {
+        "merge_sha": {
+          "pattern": "^[0-9a-f]{40}(?:[0-9a-f]{24})?$",
+          "title": "Merge Sha",
+          "type": "string"
+        },
+        "ticket_id": {
+          "pattern": "^[a-z][a-z0-9-]{0,31}$",
+          "title": "Ticket Id",
+          "type": "string"
+        }
+      },
+      "required": [
+        "ticket_id",
+        "merge_sha"
+      ],
+      "title": "BranchMergeApplyParams",
+      "type": "object"
+    },
+    "BranchMergeApplyResult": {
+      "additionalProperties": false,
+      "properties": {
+        "blocked": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/MergeBlocked"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null
+        },
+        "checked": {
+          "title": "Checked",
+          "type": "boolean"
+        },
+        "merge_sha": {
+          "anyOf": [
+            {
+              "pattern": "^[0-9a-f]{40}(?:[0-9a-f]{24})?$",
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Merge Sha"
+        },
+        "sources": {
+          "items": {
+            "$ref": "#/$defs/BranchMergeSource"
+          },
+          "title": "Sources",
+          "type": "array"
+        },
+        "state": {
+          "enum": [
+            "preparing",
+            "ready",
+            "merged",
+            "stale",
+            "discarded"
+          ],
+          "title": "State",
+          "type": "string"
+        },
+        "target_branch": {
+          "title": "Target Branch",
+          "type": "string"
+        },
+        "target_sha": {
+          "pattern": "^[0-9a-f]{40}(?:[0-9a-f]{24})?$",
+          "title": "Target Sha",
+          "type": "string"
+        },
+        "ticket_id": {
+          "pattern": "^[a-z][a-z0-9-]{0,31}$",
+          "title": "Ticket Id",
+          "type": "string"
+        },
+        "ticket_state": {
+          "enum": [
+            "queued",
+            "running",
+            "needs_you",
+            "failed",
+            "done",
+            "cancelled"
+          ],
+          "title": "Ticket State",
+          "type": "string"
+        }
+      },
+      "required": [
+        "ticket_id",
+        "state",
+        "ticket_state",
+        "target_branch",
+        "target_sha",
+        "sources",
+        "checked"
+      ],
+      "title": "BranchMergeApplyResult",
+      "type": "object"
+    },
+    "BranchMergeCreateParams": {
+      "additionalProperties": false,
+      "properties": {
+        "client_key": {
+          "maxLength": 64,
+          "title": "Client Key",
+          "type": "string"
+        },
+        "project_id": {
+          "pattern": "^[a-z][a-z0-9-]{0,31}$",
+          "title": "Project Id",
+          "type": "string"
+        },
+        "sources": {
+          "items": {
+            "$ref": "#/$defs/BranchTip"
+          },
+          "maxItems": 10,
+          "minItems": 1,
+          "title": "Sources",
+          "type": "array"
+        },
+        "target": {
+          "$ref": "#/$defs/BranchTip"
+        }
+      },
+      "required": [
+        "project_id",
+        "target",
+        "sources",
+        "client_key"
+      ],
+      "title": "BranchMergeCreateParams",
+      "type": "object"
+    },
+    "BranchMergeCreateResult": {
+      "additionalProperties": false,
+      "properties": {
+        "blocked": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/MergeBlocked"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null
+        },
+        "checked": {
+          "title": "Checked",
+          "type": "boolean"
+        },
+        "merge_sha": {
+          "anyOf": [
+            {
+              "pattern": "^[0-9a-f]{40}(?:[0-9a-f]{24})?$",
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Merge Sha"
+        },
+        "sources": {
+          "items": {
+            "$ref": "#/$defs/BranchMergeSource"
+          },
+          "title": "Sources",
+          "type": "array"
+        },
+        "state": {
+          "enum": [
+            "preparing",
+            "ready",
+            "merged",
+            "stale",
+            "discarded"
+          ],
+          "title": "State",
+          "type": "string"
+        },
+        "target_branch": {
+          "title": "Target Branch",
+          "type": "string"
+        },
+        "target_sha": {
+          "pattern": "^[0-9a-f]{40}(?:[0-9a-f]{24})?$",
+          "title": "Target Sha",
+          "type": "string"
+        },
+        "ticket_id": {
+          "pattern": "^[a-z][a-z0-9-]{0,31}$",
+          "title": "Ticket Id",
+          "type": "string"
+        },
+        "ticket_state": {
+          "enum": [
+            "queued",
+            "running",
+            "needs_you",
+            "failed",
+            "done",
+            "cancelled"
+          ],
+          "title": "Ticket State",
+          "type": "string"
+        }
+      },
+      "required": [
+        "ticket_id",
+        "state",
+        "ticket_state",
+        "target_branch",
+        "target_sha",
+        "sources",
+        "checked"
+      ],
+      "title": "BranchMergeCreateResult",
+      "type": "object"
+    },
+    "BranchMergeDiscardParams": {
+      "additionalProperties": false,
+      "properties": {
+        "ticket_id": {
+          "pattern": "^[a-z][a-z0-9-]{0,31}$",
+          "title": "Ticket Id",
+          "type": "string"
+        }
+      },
+      "required": [
+        "ticket_id"
+      ],
+      "title": "BranchMergeDiscardParams",
+      "type": "object"
+    },
+    "BranchMergeDiscardResult": {
+      "additionalProperties": false,
+      "properties": {},
+      "title": "BranchMergeDiscardResult",
+      "type": "object"
+    },
+    "BranchMergeGetParams": {
+      "additionalProperties": false,
+      "properties": {
+        "ticket_id": {
+          "pattern": "^[a-z][a-z0-9-]{0,31}$",
+          "title": "Ticket Id",
+          "type": "string"
+        }
+      },
+      "required": [
+        "ticket_id"
+      ],
+      "title": "BranchMergeGetParams",
+      "type": "object"
+    },
+    "BranchMergeGetResult": {
+      "additionalProperties": false,
+      "properties": {
+        "merge": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/BranchMerge"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null
+        }
+      },
+      "title": "BranchMergeGetResult",
+      "type": "object"
+    },
+    "BranchMergeListParams": {
+      "additionalProperties": false,
+      "properties": {
+        "project_id": {
+          "pattern": "^[a-z][a-z0-9-]{0,31}$",
+          "title": "Project Id",
+          "type": "string"
+        }
+      },
+      "required": [
+        "project_id"
+      ],
+      "title": "BranchMergeListParams",
+      "type": "object"
+    },
+    "BranchMergeListResult": {
+      "additionalProperties": false,
+      "properties": {
+        "merges": {
+          "items": {
+            "$ref": "#/$defs/BranchMerge"
+          },
+          "title": "Merges",
+          "type": "array"
+        }
+      },
+      "required": [
+        "merges"
+      ],
+      "title": "BranchMergeListResult",
+      "type": "object"
+    },
+    "BranchMergeRenewParams": {
+      "additionalProperties": false,
+      "properties": {
+        "ticket_id": {
+          "pattern": "^[a-z][a-z0-9-]{0,31}$",
+          "title": "Ticket Id",
+          "type": "string"
+        }
+      },
+      "required": [
+        "ticket_id"
+      ],
+      "title": "BranchMergeRenewParams",
+      "type": "object"
+    },
+    "BranchMergeRenewResult": {
+      "additionalProperties": false,
+      "properties": {
+        "blocked": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/MergeBlocked"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null
+        },
+        "checked": {
+          "title": "Checked",
+          "type": "boolean"
+        },
+        "merge_sha": {
+          "anyOf": [
+            {
+              "pattern": "^[0-9a-f]{40}(?:[0-9a-f]{24})?$",
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Merge Sha"
+        },
+        "sources": {
+          "items": {
+            "$ref": "#/$defs/BranchMergeSource"
+          },
+          "title": "Sources",
+          "type": "array"
+        },
+        "state": {
+          "enum": [
+            "preparing",
+            "ready",
+            "merged",
+            "stale",
+            "discarded"
+          ],
+          "title": "State",
+          "type": "string"
+        },
+        "target_branch": {
+          "title": "Target Branch",
+          "type": "string"
+        },
+        "target_sha": {
+          "pattern": "^[0-9a-f]{40}(?:[0-9a-f]{24})?$",
+          "title": "Target Sha",
+          "type": "string"
+        },
+        "ticket_id": {
+          "pattern": "^[a-z][a-z0-9-]{0,31}$",
+          "title": "Ticket Id",
+          "type": "string"
+        },
+        "ticket_state": {
+          "enum": [
+            "queued",
+            "running",
+            "needs_you",
+            "failed",
+            "done",
+            "cancelled"
+          ],
+          "title": "Ticket State",
+          "type": "string"
+        }
+      },
+      "required": [
+        "ticket_id",
+        "state",
+        "ticket_state",
+        "target_branch",
+        "target_sha",
+        "sources",
+        "checked"
+      ],
+      "title": "BranchMergeRenewResult",
+      "type": "object"
+    },
+    "BranchMergeSource": {
+      "additionalProperties": false,
+      "properties": {
+        "inside": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Inside"
+        },
+        "name": {
+          "title": "Name",
+          "type": "string"
+        },
+        "now": {
+          "anyOf": [
+            {
+              "enum": [
+                "same",
+                "moved",
+                "gone"
+              ],
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Now"
+        },
+        "sha": {
+          "pattern": "^[0-9a-f]{40}(?:[0-9a-f]{24})?$",
+          "title": "Sha",
+          "type": "string"
+        },
+        "state": {
+          "anyOf": [
+            {
+              "enum": [
+                "done",
+                "current",
+                "waiting"
+              ],
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "State"
+        }
+      },
+      "required": [
+        "name",
+        "sha"
+      ],
+      "title": "BranchMergeSource",
+      "type": "object"
+    },
+    "BranchRefusal": {
+      "additionalProperties": false,
+      "properties": {
+        "name": {
+          "title": "Name",
+          "type": "string"
+        },
+        "reason": {
+          "enum": [
+            "encoding",
+            "name",
+            "symbolic",
+            "not_commit",
+            "missing",
+            "moved",
+            "integration",
+            "ticket",
+            "destination",
+            "duplicate",
+            "contained",
+            "unrelated",
+            "filters"
+          ],
+          "title": "Reason",
+          "type": "string"
+        }
+      },
+      "required": [
+        "name",
+        "reason"
+      ],
+      "title": "BranchRefusal",
+      "type": "object"
+    },
+    "BranchRow": {
+      "additionalProperties": false,
+      "properties": {
+        "ahead": {
+          "anyOf": [
+            {
+              "type": "integer"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Ahead"
+        },
+        "behind": {
+          "anyOf": [
+            {
+              "type": "integer"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Behind"
+        },
+        "checked_out": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Checked Out"
+        },
+        "date": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Date"
+        },
+        "dirty": {
+          "title": "Dirty",
+          "type": "boolean"
+        },
+        "name": {
+          "title": "Name",
+          "type": "string"
+        },
+        "sha": {
+          "anyOf": [
+            {
+              "pattern": "^[0-9a-f]{40}(?:[0-9a-f]{24})?$",
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Sha"
+        },
+        "source_reason": {
+          "anyOf": [
+            {
+              "enum": [
+                "encoding",
+                "name",
+                "symbolic",
+                "not_commit",
+                "missing",
+                "moved",
+                "integration",
+                "ticket",
+                "destination",
+                "duplicate",
+                "contained",
+                "unrelated",
+                "filters"
+              ],
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Source Reason"
+        },
+        "subject": {
+          "title": "Subject",
+          "type": "string"
+        },
+        "target_reason": {
+          "anyOf": [
+            {
+              "enum": [
+                "encoding",
+                "name",
+                "symbolic",
+                "not_commit",
+                "missing",
+                "moved",
+                "integration",
+                "ticket",
+                "destination",
+                "duplicate",
+                "contained",
+                "unrelated",
+                "filters"
+              ],
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Target Reason"
+        }
+      },
+      "required": [
+        "name",
+        "subject",
+        "dirty"
+      ],
+      "title": "BranchRow",
+      "type": "object"
+    },
+    "BranchTip": {
+      "additionalProperties": false,
+      "properties": {
+        "name": {
+          "maxLength": 255,
+          "minLength": 1,
+          "title": "Name",
+          "type": "string"
+        },
+        "sha": {
+          "pattern": "^[0-9a-f]{40}(?:[0-9a-f]{24})?$",
+          "title": "Sha",
+          "type": "string"
+        }
+      },
+      "required": [
+        "name",
+        "sha"
+      ],
+      "title": "BranchTip",
+      "type": "object"
+    },
     "Bundle": {
       "additionalProperties": false,
       "properties": {
@@ -3373,6 +4236,21 @@
     "MergeErrorData": {
       "additionalProperties": false,
       "properties": {
+        "branches": {
+          "anyOf": [
+            {
+              "items": {
+                "$ref": "#/$defs/BranchRefusal"
+              },
+              "type": "array"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Branches"
+        },
         "command": {
           "anyOf": [
             {
@@ -3420,7 +4298,10 @@
             "dirty",
             "untracked",
             "in_progress",
-            "failed"
+            "failed",
+            "branches",
+            "target_rewritten",
+            "too_many"
           ],
           "title": "Reason",
           "type": "string"
@@ -10010,6 +10891,94 @@
       },
       "result": {
         "$ref": "#/$defs/AgentSaveResult"
+      }
+    },
+    "branch.list": {
+      "errors": [
+        "BAD_STATE",
+        "LIMIT"
+      ],
+      "mutates": false,
+      "params": {
+        "$ref": "#/$defs/BranchListParams"
+      },
+      "result": {
+        "$ref": "#/$defs/BranchListResult"
+      }
+    },
+    "branch_merge.apply": {
+      "errors": [
+        "MERGE",
+        "BAD_STATE",
+        "CONFLICT"
+      ],
+      "mutates": true,
+      "params": {
+        "$ref": "#/$defs/BranchMergeApplyParams"
+      },
+      "result": {
+        "$ref": "#/$defs/BranchMergeApplyResult"
+      }
+    },
+    "branch_merge.create": {
+      "errors": [
+        "MERGE",
+        "BAD_STATE",
+        "CONFLICT"
+      ],
+      "mutates": true,
+      "params": {
+        "$ref": "#/$defs/BranchMergeCreateParams"
+      },
+      "result": {
+        "$ref": "#/$defs/BranchMergeCreateResult"
+      }
+    },
+    "branch_merge.discard": {
+      "errors": [
+        "BAD_STATE"
+      ],
+      "mutates": true,
+      "params": {
+        "$ref": "#/$defs/BranchMergeDiscardParams"
+      },
+      "result": {
+        "$ref": "#/$defs/BranchMergeDiscardResult"
+      }
+    },
+    "branch_merge.get": {
+      "errors": [
+        "BAD_STATE"
+      ],
+      "mutates": false,
+      "params": {
+        "$ref": "#/$defs/BranchMergeGetParams"
+      },
+      "result": {
+        "$ref": "#/$defs/BranchMergeGetResult"
+      }
+    },
+    "branch_merge.list": {
+      "errors": [],
+      "mutates": false,
+      "params": {
+        "$ref": "#/$defs/BranchMergeListParams"
+      },
+      "result": {
+        "$ref": "#/$defs/BranchMergeListResult"
+      }
+    },
+    "branch_merge.renew": {
+      "errors": [
+        "MERGE",
+        "BAD_STATE"
+      ],
+      "mutates": true,
+      "params": {
+        "$ref": "#/$defs/BranchMergeRenewParams"
+      },
+      "result": {
+        "$ref": "#/$defs/BranchMergeRenewResult"
       }
     },
     "chat.archive": {

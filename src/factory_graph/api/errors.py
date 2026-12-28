@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 from .. import docstore, projects, queue
+from ..branchdesk import ReadsBusy
 from ..chat import UnknownError
 from ..config import ConfigError
 from ..contracts import WorkspaceError
@@ -56,6 +57,8 @@ def translate(exc: Exception) -> RpcError | None:
             return RpcError("CONFLICT", "that is not the merge that is ready", hash=str(exc))
         case Busy():
             return RpcError("LIMIT", "another result of this project is running", what="try")
+        case ReadsBusy():
+            return RpcError("LIMIT", str(exc), what="branches")
         case WorkspaceError():
             return RpcError("BAD_STATE", str(exc), state="workspace", allowed=[])
     return None

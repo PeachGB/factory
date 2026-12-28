@@ -76,6 +76,141 @@ export interface BadStateErrorData {
   state: string;
 }
 
+export interface BranchList {
+  branches: BranchRow[];
+  target?: BranchTip | null;
+  truncated: boolean;
+}
+
+export interface BranchListParams {
+  project_id: string;
+  target?: string | null;
+}
+
+export interface BranchListResult {
+  branches: BranchRow[];
+  target?: BranchTip | null;
+  truncated: boolean;
+}
+
+export interface BranchMerge {
+  blocked?: MergeBlocked | null;
+  checked: boolean;
+  merge_sha?: string | null;
+  sources: BranchMergeSource[];
+  state: "preparing" | "ready" | "merged" | "stale" | "discarded";
+  target_branch: string;
+  target_sha: string;
+  ticket_id: string;
+  ticket_state: "queued" | "running" | "needs_you" | "failed" | "done" | "cancelled";
+}
+
+export interface BranchMergeApplyParams {
+  merge_sha: string;
+  ticket_id: string;
+}
+
+export interface BranchMergeApplyResult {
+  blocked?: MergeBlocked | null;
+  checked: boolean;
+  merge_sha?: string | null;
+  sources: BranchMergeSource[];
+  state: "preparing" | "ready" | "merged" | "stale" | "discarded";
+  target_branch: string;
+  target_sha: string;
+  ticket_id: string;
+  ticket_state: "queued" | "running" | "needs_you" | "failed" | "done" | "cancelled";
+}
+
+export interface BranchMergeCreateParams {
+  client_key: string;
+  project_id: string;
+  sources: BranchTip[];
+  target: BranchTip;
+}
+
+export interface BranchMergeCreateResult {
+  blocked?: MergeBlocked | null;
+  checked: boolean;
+  merge_sha?: string | null;
+  sources: BranchMergeSource[];
+  state: "preparing" | "ready" | "merged" | "stale" | "discarded";
+  target_branch: string;
+  target_sha: string;
+  ticket_id: string;
+  ticket_state: "queued" | "running" | "needs_you" | "failed" | "done" | "cancelled";
+}
+
+export interface BranchMergeDiscardParams {
+  ticket_id: string;
+}
+
+export interface BranchMergeDiscardResult {
+}
+
+export interface BranchMergeGetParams {
+  ticket_id: string;
+}
+
+export interface BranchMergeGetResult {
+  merge?: BranchMerge | null;
+}
+
+export interface BranchMergeListParams {
+  project_id: string;
+}
+
+export interface BranchMergeListResult {
+  merges: BranchMerge[];
+}
+
+export interface BranchMergeRenewParams {
+  ticket_id: string;
+}
+
+export interface BranchMergeRenewResult {
+  blocked?: MergeBlocked | null;
+  checked: boolean;
+  merge_sha?: string | null;
+  sources: BranchMergeSource[];
+  state: "preparing" | "ready" | "merged" | "stale" | "discarded";
+  target_branch: string;
+  target_sha: string;
+  ticket_id: string;
+  ticket_state: "queued" | "running" | "needs_you" | "failed" | "done" | "cancelled";
+}
+
+export interface BranchMergeSource {
+  inside?: string | null;
+  name: string;
+  now?: "same" | "moved" | "gone" | null;
+  sha: string;
+  state?: "done" | "current" | "waiting" | null;
+}
+
+export interface BranchRefusal {
+  name: string;
+  reason: "encoding" | "name" | "symbolic" | "not_commit" | "missing" | "moved" | "integration" | "ticket" | "destination" | "duplicate" | "contained" | "unrelated" | "filters";
+}
+
+export interface BranchRow {
+  ahead?: number | null;
+  behind?: number | null;
+  checked_out?: string | null;
+  date?: string | null;
+  dirty: boolean;
+  name: string;
+  sha?: string | null;
+  source_reason?: "encoding" | "name" | "symbolic" | "not_commit" | "missing" | "moved" | "integration" | "ticket" | "destination" | "duplicate" | "contained" | "unrelated" | "filters" | null;
+  subject: string;
+  target_reason?: "encoding" | "name" | "symbolic" | "not_commit" | "missing" | "moved" | "integration" | "ticket" | "destination" | "duplicate" | "contained" | "unrelated" | "filters" | null;
+}
+
+export interface BranchTip {
+  name: string;
+  sha: string;
+}
+
 export interface Bundle {
   agents: AgentDoc[];
   factory_graph_bundle: 1;
@@ -583,10 +718,11 @@ export interface MergeDiscardResult {
 }
 
 export interface MergeErrorData {
+  branches?: BranchRefusal[] | null;
   command?: string | null;
   files?: string[] | null;
   path?: string | null;
-  reason: "nothing" | "no_target" | "target_moved" | "dirty" | "untracked" | "in_progress" | "failed";
+  reason: "nothing" | "no_target" | "target_moved" | "dirty" | "untracked" | "in_progress" | "failed" | "branches" | "target_rewritten" | "too_many";
 }
 
 export interface MergeEventData {
@@ -1628,6 +1764,13 @@ export interface Methods {
   "agent.get": { params: AgentGetParams; result: AgentGetResult };
   "agent.list": { params: AgentListParams; result: AgentListResult };
   "agent.save": { params: AgentSaveParams; result: AgentSaveResult };
+  "branch.list": { params: BranchListParams; result: BranchListResult };
+  "branch_merge.apply": { params: BranchMergeApplyParams; result: BranchMergeApplyResult };
+  "branch_merge.create": { params: BranchMergeCreateParams; result: BranchMergeCreateResult };
+  "branch_merge.discard": { params: BranchMergeDiscardParams; result: BranchMergeDiscardResult };
+  "branch_merge.get": { params: BranchMergeGetParams; result: BranchMergeGetResult };
+  "branch_merge.list": { params: BranchMergeListParams; result: BranchMergeListResult };
+  "branch_merge.renew": { params: BranchMergeRenewParams; result: BranchMergeRenewResult };
   "chat.archive": { params: ChatArchiveParams; result: ChatArchiveResult };
   "chat.create": { params: ChatCreateParams; result: ChatCreateResult };
   "chat.messages": { params: ChatMessagesParams; result: ChatMessagesResult };
