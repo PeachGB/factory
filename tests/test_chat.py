@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import asyncio
+import json
 import threading
 import types
 from pathlib import Path
@@ -324,3 +325,34 @@ def test_dropped_proposal_note_follows_language(tmp_path: Path) -> None:
     en, _ = jobs._chat_reply(output, queue, "web", "en")
     assert es.endswith("(Descarté una propuesta que no se podía aplicar.)")
     assert en.endswith("(Dropped a proposal that could not be applied.)")
+
+
+def test_the_model_reads_what_became_of_its_proposals(store: ChatStore, queue: TicketQueue) -> None:
+    thread = store.create_thread("web")["id"]
+    made = queue.add("Exportar CSV", project_id="web").id
+    answered(store, thread, "Creá un ticket", [("ticket.create", TICKET)])
+    store.decide(store.messages(thread)[-1]["proposals"][0]["id"], "confirmed", result={"id": made})
+    answered(store, thread, "Pedile un cambio", [
+        ("ticket.change", {"id": made, "text": "con separador de miles", "now": False}),
+        ("ticket.priority", {"id": made, "priority": "high"}), ("ticket.start", {"id": made}),
+    ])
+    change, priority, _ = store.messages(thread)[-1]["proposals"]
+    queue.add_change(made, "con separador de miles")
+    store.decide(change["id"], "confirmed", result={"ticket_id": made})
+    store.decide(priority["id"], "dismissed")
+    _, job_id = store.send(thread, "¿Cómo está?")
+    project = types.SimpleNamespace(id="web", name="Web", mode="manual", checks=[])
+    task = jobs.chat_task(store, queue, store.job(job_id), project)
+
+    def section(title: str) -> Any:
+        return json.loads(task.split(f"## {title}\n\n")[1].split("\n\n## ")[0])
+
+    assert [m.get("proposals") for m in section("Conversation so far, oldest first")] == [
+        None, [{"kind": "ticket.create", "state": "confirmed", "ticket": made}],
+        None, [
+            {"kind": "ticket.change", "state": "confirmed", "ticket": made},
+            {"kind": "ticket.priority", "state": "dismissed", "ticket": made},
+            {"kind": "ticket.start", "state": "pending", "ticket": made},
+        ],
+    ]
+    assert section("Open tickets")[0]["changes_waiting"] == ["con separador de miles"]

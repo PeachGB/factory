@@ -41,6 +41,8 @@ OpenCode Go. Claude Code as builder was one single role call, not a ticket.
 - How a provider words a reached usage limit.
 - Heavy load, a dependency audit, git versions other than 2.56.1, and other file systems.
 - A branch merge with real models, or in the native window: only the demo harness and Chromium.
+- The project chat was tested with real models (glm-5.3 and Claude Haiku, 28 Dec 2026) up to a ticket created and a change requested
+  from its buttons, in Chromium. Not tested: what the agents then do with them, and the native window.
 - The MCP server with a real model that calls its tools, with OpenCode as the client, and its cards in the native window.
 
 ## Known limits, deferred on purpose
@@ -104,6 +106,8 @@ App and service:
 - The project page lists at most 200 tickets, with no way to reach the rest.
 - A chat proposal decided in another client keeps its buttons if it is older than the newest 100 messages; pressing one gives a clear
   error.
+- If a change confirmed in the chat ends up in a new ticket, the chat still names the old one; the new one is in its ticket list.
+- The chat reads every change that a ticket has waiting, with no limit on how many.
 - Some texts from the service are still in English ("abandoned by user").
 - Every command of the installed package takes about 4.5 s to start.
 

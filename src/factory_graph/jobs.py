@@ -56,6 +56,24 @@ def _ticket(ticket: Ticket) -> dict[str, Any]:
     return summary
 
 
+def _open_ticket(ticket: Ticket, queue: TicketQueue) -> dict[str, Any]:
+    waiting = [change.text[:DETAILS_CHARS] for change in queue.pending_changes(ticket)]
+    return {**_ticket(ticket), **({"changes_waiting": waiting} if waiting else {})}
+
+
+def _said(message: Mapping[str, Any]) -> dict[str, Any]:
+    """An earlier message, with what became of the proposals it made: the text alone still says "when you confirm"."""
+    said = {"author": message["author"], "text": message["text"]}
+    decided = []
+    for proposal in message["proposals"]:
+        result = proposal["result"] if isinstance(proposal["result"], Mapping) else {}
+        ticket = result.get("id") or result.get("ticket_id") or proposal["params"].get("id")
+        decided.append({
+            "kind": proposal["kind"], "state": proposal["state"], **({"ticket": ticket} if ticket else {}),
+        })
+    return {**said, "proposals": decided} if decided else said
+
+
 def _describe_templates() -> str:
     lines = []
     for name, fields in templates.FIELDS.items():
@@ -67,7 +85,7 @@ def _describe_templates() -> str:
 
 def chat_task(store: ChatStore, queue: TicketQueue, job: JobRecord, project: Any) -> str:
     history = store.history(job.input["thread_id"], job.input["message_id"])
-    *earlier, last = [{"author": m["author"], "text": m["text"]} for m in history]
+    *earlier, last = [_said(m) for m in history]
     active = queue.list(project_id=project.id, states=("queued", "running", "needs_you", "failed"), limit=MAX_OPEN)
     finished = queue.list(project_id=project.id, states=("done",), limit=MAX_FINISHED)
     return "\n\n".join((
@@ -75,7 +93,7 @@ def chat_task(store: ChatStore, queue: TicketQueue, job: JobRecord, project: Any
         "## Project\n\n" + _fence({
             "project_id": project.id, "name": project.name, "mode": project.mode, "checks": project.checks,
         }),
-        "## Open tickets\n\n" + _fence([_ticket(t) for t in active]),
+        "## Open tickets\n\n" + _fence([_open_ticket(t, queue) for t in active]),
         "## Last finished tickets\n\n" + _fence([_ticket(t) for t in finished]),
         "## Ticket templates and their fields (* is required)\n\n" + _describe_templates(),
         "## Conversation so far, oldest first\n\n" + _fence(earlier),
