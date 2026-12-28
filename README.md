@@ -7,6 +7,26 @@ integration branch. When it needs a decision, the ticket waits and you answer fr
 LangGraph runs the workflow and saves every step, so a crash or a reboot continues where it stopped.
 The queue, the agent loop, the sandbox and the git workflow are all in this package.
 
+## Screenshots
+
+![Project page with a running ticket, queued and finished tickets, and the chat panel](docs/screenshots/project.png)
+*Project page: the queue on the left and the chat assistant on the right.*
+
+![Running ticket page with its stage graph and the agent panel open](docs/screenshots/ticket.png)
+*Running ticket with its stage graph and the active agent panel.*
+
+![Pipeline editor showing the default Standard pipeline](docs/screenshots/pipeline.png)
+*Pipeline editor with the default Standard pipeline.*
+
+![Agents page listing the built-in agents](docs/screenshots/agents.png)
+*Agents list with roles, descriptions and models.*
+
+![Merge branches dialog with destination branch, branch list and merge order](docs/screenshots/merge.png)
+*Merge branches dialog for choosing branches and their order.*
+
+![Chat confirmation card proposing a new ticket with Create and Dismiss actions](docs/screenshots/chat.png)
+*Chat confirmation card before creating a proposed ticket.*
+
 ## Requirements
 
 - Linux, Python 3.11+, [uv](https://docs.astral.sh/uv/), `git` 2.44 or newer
