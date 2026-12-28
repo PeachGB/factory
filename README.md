@@ -125,7 +125,7 @@ made only when migrating from v0.
 ## Models
 
 | Roles | First choice | Fallback |
-|---|---|---|
+| --- | --- | --- |
 | lead, architect, review | your Claude login, through the `claude` command | `opencode-go/glm-5.3` |
 | security | your Claude login | `opencode-go/step-5` |
 | build, release | `opencode-go/deepseek-v4.1-flash` | none |
@@ -501,7 +501,6 @@ each to that model, `glm-5.3`, `qwen3.7-plus` and `step-5`.
 **Not tried with a real model:**
 
 - a whole ticket on the current engine, service and desktop app;
-- the default `opus` model;
 - the native harness with the Anthropic API;
 - `opencode-go/qwen3.7-plus` beyond that one call: the provider lists it only for its Messages API, and the
   default configuration calls it through chat completions;
