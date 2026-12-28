@@ -12,6 +12,9 @@
   border: 1px solid transparent; border-radius: 8px; background: none; color: inherit;
   padding: 4px 5px; font: inherit; max-width: 150px;
 }
+.stage-piece.stage-agent { width: 112px; max-width: 112px; }
+.stage-icon { position: relative; display: inline-flex; align-items: center; justify-content: center; }
+.stage-sub { display: block; width: 100%; height: 14px; line-height: 14px; font-size: 11px; color: var(--ink-2); text-align: center; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 button.stage-piece { cursor: pointer; }
 button.stage-piece:hover { border-color: var(--line-2); background: var(--sheet-2); }
 button.stage-piece:hover .stage-name { text-decoration: underline; text-underline-offset: 3px; }
@@ -32,5 +35,6 @@ button.stage-piece:hover .stage-name { text-decoration: underline; text-underlin
 .stages-compact { gap: 2px; padding: 5px 6px; }
 .stages-compact .stage { padding: 1px; }
 .stages-compact .stage-piece { padding: 0 2px; }
+.stages-compact .stage-piece.stage-agent { width: auto; max-width: none; }
 .stages-compact .stage-plate { width: 26px; height: 26px; border-radius: 6px; }
 .stages-compact .stage-mark { width: 14px; height: 14px; border-width: 1.5px; right: -3px; top: -3px; }

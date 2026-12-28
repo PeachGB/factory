@@ -1,19 +1,23 @@
-import { memo, useMemo } from "react";
+import { memo, useMemo, type KeyboardEvent } from "react";
 import {
   BaseEdge, Background, Controls, EdgeLabelRenderer, Handle, MarkerType, Position, ReactFlow, getBezierPath,
   type Connection, type Edge as FlowEdge, type EdgeProps, type Node as FlowNode, type NodeProps,
 } from "@xyflow/react";
 import "@xyflow/react/dist/style.css";
-import type { Issue, PipelineDoc } from "../api/types.gen";
-import { useText } from "../text";
+import type { AgentDoc, Issue, PipelineDoc } from "../api/types.gen";
+import { useText, visible } from "../text";
 import { RoleIcon } from "../ui/RoleIcon";
 import { Icon, type IconName } from "../ui/Icon";
 import { GROUP_PAD, MEMBER_Y, isBack, members, outcomes, positions, type Agents, type Node, type Outcome } from "./model";
+import { slotModel, type SlotModel } from "./layout";
 import "./board.css";
+
+export type BoardViewport = { x: number; y: number; zoom: number };
+type FlowAgents = Record<string, Pick<AgentDoc, "role" | "access" | "name" | "models">>;
 
 export const ICON: Record<string, IconName> = { checks: "terminal", integrate: "merge", merge: "merge", approval: "bell", question: "chat", condition: "pipe", report: "file", group: "agents" };
 
-type PieceData = { node: Node; agents: Agents; out: Outcome[]; bad: boolean; warn: boolean; count: number; locked: boolean };
+type PieceData = { node: Node; agents: FlowAgents; out: Outcome[]; bad: boolean; warn: boolean; count: number; locked: boolean; model: SlotModel | null };
 type Piece = FlowNode<PieceData, "piece" | "group">;
 type WireData = { label: string; back: boolean };
 type Wire = FlowEdge<WireData, "wire">;
@@ -40,6 +44,7 @@ const PieceView = memo(function PieceView({ data, selected }: NodeProps<Piece>) 
       <Handles out={out} inside={node.type === "agent" && !!node.group} />
       {agent ? <RoleIcon role={agent.role} size={46} /> : <span className="bp-plate"><Icon name={node.type === "agent" ? "warn" : ICON[node.type] ?? "dot"} size={22} /></span>}
       <span className="bp-name">{nodeName(node, agents, pieceName, pipelineNodeLabel)}</span>
+      {node.type === "agent" && data.model && <span className="bp-sub" title={data.model.full ? visible(data.model.full) : undefined}>{visible(data.model.short)}</span>}
       {node.type === "agent" && node.optional && <span className="bp-note">{t("boardOptional")}</span>}
     </div>
   );
@@ -71,7 +76,7 @@ const nodeTypes = { piece: PieceView, group: GroupView };
 const edgeTypes = { wire: WireView };
 
 export function toFlow(
-  doc: PipelineDoc, agents: Agents, issues: Issue[], selected: string | null, locked: boolean,
+  doc: PipelineDoc, agents: FlowAgents, issues: Issue[], selected: string | null, locked: boolean,
   outcomeName: (on: string) => string, pieceName: (id: string) => string, groupLabel: (label: string, nodeId: string) => string,
 ): { nodes: Piece[]; edges: Wire[] } {
   const at = positions(doc);
@@ -79,7 +84,11 @@ export function toFlow(
   const [bad, warn] = [flagged("error"), flagged("warning")];
   const make = (node: Node, position: { x: number; y: number }, extra: Partial<Piece> = {}): Piece => ({
     id: node.id, type: node.type === "group" ? "group" : "piece", position, selected: node.id === selected,
-    data: { node, agents, out: outcomes(node, agents), bad: bad.has(node.id), warn: warn.has(node.id), count: node.type === "group" ? members(doc, node.id).length : 0, locked },
+    data: {
+      node, agents, out: outcomes(node, agents), bad: bad.has(node.id), warn: warn.has(node.id),
+      count: node.type === "group" ? members(doc, node.id).length : 0, locked,
+      model: node.type === "agent" ? slotModel({ id: node.id, type: node.type, agent: agents[node.agent] }, []) : null,
+    },
     ariaLabel: nodeName(node, agents, pieceName, groupLabel), ...extra,
   });
   const nodes: Piece[] = [];
@@ -97,9 +106,10 @@ export function toFlow(
   return { nodes, edges };
 }
 
-export function Board({ doc, agents, issues, selected, locked, onSelect, onMove, onConnect }: {
-  doc: PipelineDoc; agents: Agents; issues: Issue[]; selected: string | null; locked: boolean;
+export function Board({ doc, agents, issues, selected, locked, onSelect, onMove, onConnect, initialViewport, onViewportChange }: {
+  doc: PipelineDoc; agents: FlowAgents; issues: Issue[]; selected: string | null; locked: boolean;
   onSelect: (id: string | null) => void; onMove: (id: string, at: { x: number; y: number }) => void; onConnect: (from: string, on: Outcome, to: string) => void;
+  initialViewport?: BoardViewport | null | undefined; onViewportChange?: ((viewport: BoardViewport) => void) | undefined;
 }) {
   const { t, outcomeName, pieceName, pipelineNodeLabel } = useText();
   const flow = useMemo(
@@ -107,24 +117,36 @@ export function Board({ doc, agents, issues, selected, locked, onSelect, onMove,
     [doc, agents, issues, selected, locked, outcomeName, pieceName, pipelineNodeLabel],
   );
   const top = (id: string | null) => { const n = doc.nodes.find((x) => x.id === id); return n?.type === "agent" && n.group ? n.group : id; };
+  const keys = (event: KeyboardEvent<HTMLDivElement>) => {
+    if (event.key !== "Enter" && event.key !== " ") return;
+    const element = (event.target as HTMLElement).closest("[data-id]");
+    const id = element?.getAttribute("data-id");
+    if (!id || !flow.nodes.some((node) => node.id === id)) return;
+    event.preventDefault();
+    onSelect(id);
+  };
   return (
-    <ReactFlow<Piece, Wire>
-      nodes={flow.nodes} edges={flow.edges} nodeTypes={nodeTypes} edgeTypes={edgeTypes} fitView fitViewOptions={{ padding: "28px", maxZoom: 1.1 }}
-      minZoom={0.3} maxZoom={1.6} nodesDraggable={!locked} nodesConnectable={!locked} deleteKeyCode={null} aria-label={t("pipelineBoardAria")}
-      onNodesChange={(changes) => {
-        // Only positions belong to the document. Applying the changes to the drawing gives the new ones.
-        if (locked) return;
-        const before = new Map(flow.nodes.map((n) => [n.id, n.position]));
-        for (const n of changes.applyTo(flow.nodes)) {
-          const old = before.get(n.id);
-          if (!n.parentId && old && (old.x !== n.position.x || old.y !== n.position.y)) onMove(n.id, { x: Math.round(n.position.x), y: Math.round(n.position.y) });
-        }
-      }}
-      onNodeClick={(_, n) => onSelect(n.id)} onPaneClick={() => onSelect(null)} onEdgeClick={(_, e) => onSelect(e.source)}
-      onConnect={(c: Connection) => { const to = top(c.target); if (c.source && to && c.sourceHandle && c.source !== to) onConnect(c.source, c.sourceHandle as Outcome, to); }}
-    >
-      <Background color="var(--line)" gap={22} />
-      <Controls showInteractive={false} />
-    </ReactFlow>
+    <div className="board-flow" onKeyDownCapture={keys}>
+      <ReactFlow<Piece, Wire>
+        nodes={flow.nodes} edges={flow.edges} nodeTypes={nodeTypes} edgeTypes={edgeTypes}
+        defaultViewport={initialViewport ?? undefined} fitView={!initialViewport} fitViewOptions={{ padding: "28px", maxZoom: 1.1 }}
+        minZoom={0.3} maxZoom={1.6} nodesDraggable={!locked} nodesConnectable={!locked} deleteKeyCode={null} aria-label={t("pipelineBoardAria")}
+        onNodesChange={(changes) => {
+          // Only positions belong to the document. Applying the changes to the drawing gives the new ones.
+          if (locked) return;
+          const before = new Map(flow.nodes.map((n) => [n.id, n.position]));
+          for (const n of changes.applyTo(flow.nodes)) {
+            const old = before.get(n.id);
+            if (!n.parentId && old && (old.x !== n.position.x || old.y !== n.position.y)) onMove(n.id, { x: Math.round(n.position.x), y: Math.round(n.position.y) });
+          }
+        }}
+        onNodeClick={(_, n) => onSelect(n.id)} onPaneClick={() => onSelect(null)} onEdgeClick={(_, e) => onSelect(e.source)}
+        onConnect={(c: Connection) => { const to = top(c.target); if (c.source && to && c.sourceHandle && c.source !== to) onConnect(c.source, c.sourceHandle as Outcome, to); }}
+        onMoveEnd={(_, viewport) => onViewportChange?.(viewport)}
+      >
+        <Background color="var(--line)" gap={22} />
+        <Controls showInteractive={false} />
+      </ReactFlow>
+    </div>
   );
 }

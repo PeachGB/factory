@@ -3,6 +3,9 @@ from __future__ import annotations
 
 from typing import Any
 
+from pydantic import ValidationError
+
+from ..docstore import instructions
 from . import schema as s
 from .server import RequestContext, RpcError, handler
 
@@ -37,8 +40,12 @@ def pipeline_get(ctx: RequestContext, params: s.PipelineGetParams) -> Any:
     body = ctx.context.queue.get_document(params.hash)
     if body is None:
         raise RpcError("NOT_FOUND", "no ticket ran that version", what="pipeline", id=params.hash)
+    agents = {
+        key: docs.live_agent(s.AgentDoc.model_validate(value))
+        for key, value in (body.get("agents") or {}).items()
+    }
     # The frozen bundle leaves layout out (it is not part of the hash); the API document requires it.
-    return {"doc": {"layout": {}, **body["pipeline"]}, "hash": params.hash, "builtin": False, "agents": body["agents"], "issues": []}
+    return {"doc": {"layout": {}, **body["pipeline"]}, "hash": params.hash, "builtin": False, "agents": agents, "issues": []}
 
 
 @handler("pipeline.validate")
@@ -88,6 +95,35 @@ def agent_get(ctx: RequestContext, params: s.AgentGetParams) -> Any:
         raise RpcError("NOT_FOUND", "agents are read by id", what="agent", id=str(params.hash))
     doc, digest, builtin, issues = ctx.context.docs.get_agent(params.id)
     return {"doc": doc, "hash": digest, "builtin": builtin, "issues": issues}
+
+
+@handler("agent.instructions")
+def agent_instructions(ctx: RequestContext, params: s.AgentInstructionsParams) -> Any:
+    docs = ctx.context.docs
+    if params.pipeline_hash is not None:
+        body = ctx.context.queue.get_document(params.pipeline_hash)
+        if body is None:
+            raise RpcError(
+                "NOT_FOUND", "no ticket ran that version",
+                what="pipeline", id=params.pipeline_hash,
+            )
+        raw = (body.get("agents") or {}).get(params.id)
+        if raw is None:
+            raise RpcError(
+                "NOT_FOUND", f"agent not found: {params.id}",
+                what="agent", id=params.id,
+            )
+        try:
+            agent = s.AgentDoc.model_validate(raw)
+        except ValidationError:
+            raise RpcError(
+                "NOT_FOUND", f"agent not found: {params.id}",
+                what="agent", id=params.id,
+            ) from None
+        skills = body.get("skills") or {}
+        return {"text": instructions(agent, skills)}
+    agent, _, _, _ = docs.get_agent(params.id)
+    return {"text": instructions(agent, docs.skills.texts())}
 
 
 @handler("agent.save")

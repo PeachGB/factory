@@ -1,16 +1,27 @@
-import { useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import { call, transport, useAction, useQuery } from "../api/client";
 import type { AgentDoc, AgentGetResult } from "../api/types.gen";
 import { useToast } from "../app/shared";
 import { format, go } from "../app/route";
+import { clearReturnPoint, getReturnPoint } from "../app/place";
 import { getLang, useText } from "../text";
 import { Icon } from "../ui/Icon";
+import { ModelPicker, MODEL_REF } from "../ui/ModelPicker";
 import { RoleIcon } from "../ui/RoleIcon";
 import { Button, Check, Dialog, Select, Tag, TextArea, TextField } from "../ui/kit";
 import { Confirm, ErrorNote, Loaded } from "../ui/kit-extra";
 import { ImportDialog } from "./ImportDialog";
 
 const slug = (name: string) => name.normalize("NFD").replace(/[\u0300-\u036f]/g, "").toLowerCase().replace(/[^a-z0-9]+/g, "-").replace(/^[^a-z]+|-+$/g, "").slice(0, 32) || "agente";
+
+export function accessCeiling(role: AgentDoc["role"]): 1 | 2 | 3 {
+  return role === "build" ? 3 : role === "qa" ? 2 : 1;
+}
+
+export function modelRowsIncomplete(doc: Pick<AgentDoc, "models" | "escalation">, role: AgentDoc["role"]): boolean {
+  const refs = accessCeiling(role) === 3 ? [...doc.models, ...doc.escalation] : doc.models;
+  return refs.some((ref) => !MODEL_REF.test(ref));
+}
 
 export function Agents({ id }: { id: string | undefined }) {
   const { t } = useText();
@@ -66,12 +77,35 @@ function Form({ got }: { got: AgentGetResult }) {
   const toast = useToast();
   const skills = useQuery("skill.list", {}, (e) => e.kind === "document").data?.skills ?? [];
   const set = (change: Partial<AgentDoc>) => setDoc((d) => ({ ...d, ...change }));
-  const back = () => go({ at: "agents" });
+  const returnPoint = getReturnPoint(got.doc.id);
+  const leaving = useRef(false);
+  const alive = useRef(false);
+  useEffect(() => {
+    alive.current = true;
+    return () => {
+      alive.current = false;
+      if (leaving.current) return;
+      // Deferred so the development-only effect replay does not clear the point on mount.
+      setTimeout(() => { if (!alive.current) clearReturnPoint(); }, 0);
+    };
+  }, []);
+  const back = () => {
+    const point = getReturnPoint(got.doc.id);
+    if (point) {
+      leaving.current = true;
+      go(point.route);
+    } else {
+      go({ at: "agents" });
+    }
+  };
+  const backLabel = returnPoint?.route.at === "pipelines" ? t("backToPipeline")
+    : returnPoint?.route.at === "ticket" ? t("backToTicket") : t("agentsBack");
   const clean = { ...doc, models: doc.models.map((m) => m.trim()).filter(Boolean), escalation: doc.escalation.map((m) => m.trim()).filter(Boolean), prompt: doc.prompt?.trim() ? doc.prompt : null };
-  const most = base.doc.role === "build" || base.doc.role === "release" ? 3 : ["qa", "security", "review"].includes(base.doc.role) ? 2 : 1;
+  const most = accessCeiling(base.doc.role);
+  const incomplete = modelRowsIncomplete(doc, base.doc.role);
   return (
     <>
-      <header><Button kind="quiet" small icon="left" onClick={back}>{t("agentsBack")}</Button></header>
+      <header><Button kind="quiet" small icon="left" onClick={back}>{backLabel}</Button></header>
       <div className="agent-top">
         <RoleIcon role={doc.role} size={76} />
         <div className="grow stack">
@@ -104,13 +138,14 @@ function Form({ got }: { got: AgentGetResult }) {
         <TextField label={t("stepsPerStage")} type="number" min={1} max={500} value={doc.max_turns} onChange={(e) => set({ max_turns: Number(e.target.value) })} />
       </div>
       {got.issues.map((i) => <div key={i.path + i.code} className="notice"><Icon name="warn" /><span className="grow">{issueText(i)}</span></div>)}
+      {incomplete && <p className="field-error" role="alert">{t("modelRowsIncomplete")}</p>}
       <ErrorNote error={act.error} />
       <footer className="form-foot">
-        <Button kind="primary" busy={act.busy} disabled={!doc.name.trim() || !clean.models.length} onClick={() => void act.run(async () => { await call("agent.save", { doc: clean, base_hash: base.hash }); toast(t("agentSaved", { name: doc.name })); back(); })}>{t("save")}</Button>
+        <Button kind="primary" busy={act.busy} disabled={!doc.name.trim() || !clean.models.length || incomplete} onClick={() => void act.run(async () => { await call("agent.save", { doc: clean, base_hash: base.hash }); toast(t("agentSaved", { name: doc.name })); back(); })}>{t("save")}</Button>
         <Button onClick={() => setCopying(true)}>{t("duplicate")}</Button>
         <Button kind="quiet" icon="export" onClick={() => void act.run(() => transport.saveExport("agent", base.doc.id, getLang()))}>{t("exportAction")}</Button>
         <span className="grow" />
-        {!got.builtin && <Confirm label={t("delete")} ask={t("deleteBuiltinAsk")} busy={act.busy} onYes={() => void act.run(async () => { await call("agent.delete", { id: base.doc.id }); back(); })} />}
+        {!got.builtin && <Confirm label={t("delete")} ask={t("deleteBuiltinAsk")} busy={act.busy} onYes={() => void act.run(async () => { await call("agent.delete", { id: base.doc.id }); clearReturnPoint(); go({ at: "agents" }); })} />}
       </footer>
       {copying && <CopyDialog doc={clean} onClose={() => setCopying(false)} />}
     </>
@@ -128,7 +163,7 @@ function CopyDialog({ doc, onClose }: { doc: AgentDoc; onClose: () => void }) {
   </Dialog>;
 }
 
-/** provider/model rows. The provider is a choice; the model is free text, because every provider has its own list. */
+/** provider/model rows. The provider is a choice and the model comes from its list or a typed id. */
 function Models({ label, value, max, onChange }: { label: string; value: string[]; max: number; onChange: (v: string[]) => void }) {
   const { t } = useText();
   const providers = useQuery("provider.list", {}, (e) => e.kind === "settings").data?.providers ?? [];
@@ -138,15 +173,11 @@ function Models({ label, value, max, onChange }: { label: string; value: string[
       {value.map((m, i) => {
         const cut = m.indexOf("/");
         const provider = cut < 0 ? m : m.slice(0, cut);
-        const model = cut < 0 ? "" : m.slice(cut + 1);
         const known = providers.find((p) => p.id === provider);
         const off = known && (known.key === "missing" || known.claude?.signed_in === false);
-        return <div className="row" key={i}>
+        return <div className="row" key={i} style={{ flexWrap: "wrap" }}>
           <span className="num muted" style={{ width: 16 }}>{i + 1}</span>
-          <select className="select" style={{ width: 170 }} aria-label={t("providerN", { n: i + 1 })} value={provider} onChange={(e) => put(i, `${e.target.value}/${model}`)}>
-            {!known && <option value={provider}>{provider || t("choose")}</option>}{providers.map((p) => <option key={p.id}>{p.id}</option>)}
-          </select>
-          <input className="input mono" aria-label={t("modelN", { n: i + 1 })} spellCheck={false} placeholder={provider === "claude-code" ? t("modelPlaceholderClaude") : t("modelPlaceholder")} value={model} onChange={(e) => put(i, `${provider}/${e.target.value}`)} />
+          <ModelPicker value={m} providers={providers} n={i + 1} onChange={(ref) => put(i, ref)} />
           {off && <Tag tone="bad" icon="key">{known.claude ? t("signedOut") : t("noKey")}</Tag>}
           <Button kind="quiet" small icon="up" aria-label={t("moveUp")} disabled={i === 0} onClick={() => onChange(value.map((x, j) => (j === i - 1 ? value[i]! : j === i ? value[i - 1]! : x)))} />
           <Button kind="quiet" small icon="trash" aria-label={t("removeModel", { m })} onClick={() => onChange(value.filter((_, j) => j !== i))} />

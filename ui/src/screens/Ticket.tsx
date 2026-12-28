@@ -1,8 +1,10 @@
-import { useEffect, useMemo, useState } from "react";
+import { useEffect, useMemo, useRef, useState } from "react";
 import { call, useAction, useQuery } from "../api/client";
 import type { Project, Run, Ticket as TicketDoc } from "../api/types.gen";
+import { getReturnPoint, setReturnPoint, takeReturnPoint } from "../app/place";
 import { usePipelineState } from "../app/shared";
 import { go } from "../app/route";
+import { AgentPanel, PiecePanel } from "../pipeline/AgentPanel";
 import { Stages } from "../pipeline/Stages";
 import { currentRuns, slotStates, type Slot } from "../pipeline/layout";
 import { useText, visible } from "../text";
@@ -18,6 +20,9 @@ import { RunView } from "./ticket/RunView";
 import { UsageView } from "./ticket/UsageView";
 
 type Tab = "activity" | "diff" | "request" | "usage";
+type TicketView = { picked: string | null; open: boolean; tab: Tab; scroll: number };
+const ticketViews = new Map<string, TicketView>();
+const PANEL_ID = "ticket-agent-panel";
 
 export function Ticket({ project, id }: { project: Project; id: string }) {
   const query = useQuery("ticket.get", { id }, (e) => e.ticket_id === id);
@@ -29,29 +34,111 @@ function Live({ project, ticket, runs, cursor, reload }: { project: Project; tic
   const manual = project.doc.mode === "manual";
   const { pipeline, error: pipelineError, reload: reloadPipeline } = usePipelineState(ticket.pipeline ? { hash: ticket.pipeline.hash } : { id: ticket.kind === "merge" ? project.doc.devops_pipeline : ticket.kind === "research" ? project.doc.research_pipeline : project.doc.pipeline }, manual || ticket.question?.kind === "approval");
   const current = useMemo(() => currentRuns(ticket, runs), [runs, ticket.generation]);
-  const [picked, setPicked] = useState<string | null>(null);
-  const [tab, setTab] = useState<Tab>("activity");
+  const [boot] = useState<TicketView>(() => {
+    let view = ticketViews.get(ticket.id) ?? { picked: null, open: false, tab: "activity" as Tab, scroll: 0 };
+    const point = getReturnPoint<TicketView>();
+    if (point && point.route.at === "ticket" && point.route.project === project.doc.id && point.route.ticket === ticket.id && point.view) view = point.view;
+    return view;
+  });
+  const [picked, setPicked] = useState<string | null>(boot.picked);
+  const [open, setOpen] = useState(boot.open);
+  const [tab, setTab] = useState<Tab>(boot.tab);
+  const scroll = useRef(boot.scroll);
+  const scrollRestored = useRef(false);
+  const viewRef = useRef<TicketView>(boot);
   const [changing, setChanging] = useState(false);
   const following = current.findLast((r) => r.state === "running")?.node ?? current.at(-1)?.node ?? null;
   const node = picked ?? following;
   const slots = pipeline?.stages.flatMap((s) => s.slots) ?? [];
   const slot = slots.find((s) => s.id === node);
+  const panelOpen = open && !!slot;
   const states = pipeline ? slotStates(pipeline.stages, ticket, current) : {};
   const state = ticketState(ticket, manual);
   const branchQuery = useQuery("branch_merge.get", ticket.kind === "merge" ? { ticket_id: ticket.id } : null, (e) => e.ticket_id === ticket.id || e.kind === "merge");
   const branchMerge = branchQuery.data?.merge ?? null;
   const branchKnown = ticket.kind !== "merge" || branchQuery.data !== undefined || branchQuery.error !== null;
   const refresh = () => { branchQuery.reload(); reload(); };
-  const pickNode = (next: string) => { setPicked(next === picked ? null : next); setTab("activity"); };
+  const focusStage = (id: string | null) => {
+    if (!id) return;
+    requestAnimationFrame(() => {
+      const button = Array.from(document.querySelectorAll<HTMLElement>("[data-stage-id]")).find((el) => el.dataset.stageId === id);
+      button?.focus();
+    });
+  };
+  const closePanel = (returnFocus: boolean) => {
+    const currentStage = node;
+    if (picked === null && currentStage) setPicked(currentStage);
+    setOpen(false);
+    if (returnFocus && currentStage) focusStage(currentStage);
+  };
+  const pickNode = (next: string) => {
+    if (open && node === next) { closePanel(false); return; }
+    setPicked(next);
+    setOpen(true);
+  };
+  const editAgent = (agentId: string) => {
+    const page = document.querySelector<HTMLElement>(".page");
+    const view: TicketView = { picked: picked ?? node, open, tab, scroll: page?.scrollTop ?? scroll.current };
+    viewRef.current = view;
+    ticketViews.set(ticket.id, view);
+    setReturnPoint({ agent: agentId, route: { at: "ticket", project: project.doc.id, ticket: ticket.id }, view });
+    go({ at: "agents", agent: agentId });
+  };
 
   useEffect(() => {
+    const point = getReturnPoint();
+    if (point && point.route.at === "ticket" && point.route.project === project.doc.id && point.route.ticket === ticket.id) takeReturnPoint();
+  }, [project.doc.id, ticket.id]);
+  useEffect(() => {
+    viewRef.current = { picked, open, tab, scroll: scroll.current };
+    ticketViews.set(ticket.id, viewRef.current);
+  }, [ticket.id, picked, open, tab]);
+  useEffect(() => {
+    if (scrollRestored.current) return;
+    if (boot.scroll && !pipeline) return;
+    const page = document.querySelector<HTMLElement>(".page");
+    if (page && boot.scroll) page.scrollTop = boot.scroll;
+    scrollRestored.current = true;
+  }, [pipeline, boot.scroll]);
+  useEffect(() => {
+    const page = document.querySelector<HTMLElement>(".page");
+    if (!page) return;
+    const onScroll = () => {
+      scroll.current = page.scrollTop;
+      viewRef.current = { ...viewRef.current, scroll: page.scrollTop };
+      ticketViews.set(ticket.id, viewRef.current);
+    };
+    page.addEventListener("scroll", onScroll, { passive: true });
+    return () => {
+      scroll.current = page.scrollTop;
+      page.removeEventListener("scroll", onScroll);
+      ticketViews.set(ticket.id, { ...viewRef.current, scroll: page.scrollTop });
+    };
+  }, [ticket.id]);
+  useEffect(() => {
     const keys = (e: KeyboardEvent) => {
-      if (e.ctrlKey || e.altKey || e.metaKey || (e.target as HTMLElement).closest("input, textarea, select, dialog")) return;
-      if (e.key === "Escape") go({ at: "project", project: project.doc.id });
+      const target = e.target as HTMLElement;
+      if (e.key === "Escape") {
+        if (target.closest("dialog")) return;
+        if (target.closest(".ticket-panel") && target.closest("input, textarea, select, [contenteditable]")) {
+          e.preventDefault();
+          target.blur();
+          return;
+        }
+        if (open) {
+          e.preventDefault();
+          closePanel(true);
+          return;
+        }
+        if (target.closest("input, textarea, select, [contenteditable]")) return;
+        go({ at: "project", project: project.doc.id });
+        return;
+      }
+      if (e.ctrlKey || e.altKey || e.metaKey || target.closest("input, textarea, select, dialog, [contenteditable]")) return;
       if (e.key === "d") setTab("diff");
       if (e.key === "l") setTab("activity");
       const at = slots[Number(e.key) - 1];
-      if (at) pickNode(at.id);
+      if (at) { e.preventDefault(); pickNode(at.id); }
     };
     addEventListener("keydown", keys);
     return () => removeEventListener("keydown", keys);
@@ -81,15 +168,31 @@ function Live({ project, ticket, runs, cursor, reload }: { project: Project; tic
       {ticket.state === "needs_you" && ticket.question && <NeedsYou ticket={ticket} project={project} runs={current} slot={slots.find((s) => s.id === ticket.question!.context.node)} onDiff={() => setTab("diff")} />}
       {branchMerge && <BranchMergeCard project={project} merge={branchMerge} ticketState={ticket.state} reload={refresh} />}
       {pipelineError && <ErrorNote error={pipelineError} retry={reloadPipeline} />}
-      {pipeline && <Stages stages={pipeline.stages} states={states} selected={node} onSelect={pickNode} label={t("homeStageOf")} />}
+      {pipeline && <Stages stages={pipeline.stages} states={states} selected={node} onSelect={pickNode} label={t("homeStageOf")} runs={current} expanded={open} panelId={PANEL_ID} />}
+      <span className="sr-only" role="status" aria-live="polite">{panelOpen && slot ? t("panelAria", { name: slot.label }) : ""}</span>
       <div className="row">
         <Segments label={t("ticketTabsAria")} value={tab} onChange={setTab} options={[["activity", t("tabActivity")], ["diff", t("tabDiff")], ["request", t("tabRequest")], ["usage", t("tabUsage")]]} />
-        {picked && tab === "activity" && ticket.state === "running" && <Button kind="quiet" small onClick={() => setPicked(null)}>{t("ticketFollowActive")}</Button>}
+        {panelOpen && picked !== null && <Button kind="quiet" small onClick={() => setPicked(null)}>{t("ticketFollowActive")}</Button>}
       </div>
-      {tab === "activity" && <Activity node={node} slot={slot} runs={current} ticket={ticket} cursor={cursor} />}
-      {tab === "diff" && <DiffView ticket={ticket} />}
-      {tab === "request" && <Request ticket={ticket} runs={current} />}
-      {tab === "usage" && <UsageView runs={runs} name={(id) => slots.find((s) => s.id === id)?.label ?? pieceName(id)} />}
+      <div className={`ticket-body ${panelOpen ? "has-panel" : ""}`}>
+        {panelOpen && slot && (
+          <aside className="ticket-panel sheet" id={PANEL_ID} aria-label={t("panelAria", { name: slot.label })}>
+            {slot.agent ? (
+              <AgentPanel key={slot.id} agent={slot.agent} mode="ticket" pipelineHash={ticket.pipeline?.hash ?? null}
+                run={current.filter((run) => run.node === slot.id).at(-1)} state={states[slot.id]} mixed={ticket.attempts > 0}
+                onEdit={() => editAgent(slot.agent!.id)} onSeeActivity={() => setTab("activity")} />
+            ) : (
+              <PiecePanel key={slot.id} type={slot.type} label={slot.label} state={states[slot.id]} onSeeActivity={() => setTab("activity")} />
+            )}
+          </aside>
+        )}
+        <div className="ticket-tab stack">
+          {tab === "activity" && <Activity node={node} slot={slot} runs={current} ticket={ticket} cursor={cursor} />}
+          {tab === "diff" && <DiffView ticket={ticket} />}
+          {tab === "request" && <Request ticket={ticket} runs={current} />}
+          {tab === "usage" && <UsageView runs={runs} name={(id) => slots.find((s) => s.id === id)?.label ?? pieceName(id)} />}
+        </div>
+      </div>
       {changing && <ChangeDialog ticket={ticket} onClose={() => setChanging(false)} />}
     </>
   );

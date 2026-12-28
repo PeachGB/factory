@@ -17,6 +17,7 @@ from .docstore import Conflict, DocStore, atomic_write
 from .integration import Integration
 from .keys import KeyRing
 from .mergeflow import MergeDesk
+from .modellist import ModelList
 from .projects import ProjectStore
 from .queue import TicketQueue
 from .trial import Trials
@@ -52,6 +53,9 @@ class Core:
         self.projects = ProjectStore(self.docs, queue)
         self.bundles = BundleStore(self.docs)
         self.keys = KeyRing.default_stores(self.config_dir)
+        self.models = ModelList(
+            lambda: self.config.providers, lambda: self.keys, self.state_dir, env=self.env,
+        )
         self.integration = Integration(self.state_dir, queue=queue)
         self.merges = MergeDesk(queue, self.integration)
         self.branches = BranchDesk(queue, self.integration)

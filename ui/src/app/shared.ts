@@ -11,7 +11,7 @@ export type PipelineState = { pipeline: LoadedPipeline | null; error: ApiError |
 /** The pipeline of a ticket is the version it started with; before that, the one its project would use now. */
 export function usePipelineState(ref: { hash: string } | { id: string } | null, manual = false): PipelineState {
   const { t, pieceName, pipelineNodeLabel } = useText();
-  const query = useQuery("pipeline.get", ref, (e) => e.kind === "document" && !!ref && "id" in ref);
+  const query = useQuery("pipeline.get", ref, (e) => e.kind === "document" && !!ref);
   const data = query.data;
   if (!data) return { pipeline: null, error: query.error, reload: query.reload };
   const all = stages(data.doc, data.agents, (n) => (n.type === "group" ? pipelineNodeLabel(n.label, n.id) : pieceName(n.type)));

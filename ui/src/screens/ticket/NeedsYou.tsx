@@ -1,6 +1,7 @@
 import { useState } from "react";
 import { call, transport, useAction, useQuery } from "../../api/client";
 import type { Project, Run, Ticket } from "../../api/types.gen";
+import { keepTyped, typedText } from "../../app/place";
 import { go } from "../../app/route";
 import { rejected, type Slot } from "../../pipeline/layout";
 import { useText, visible } from "../../text";
@@ -13,6 +14,13 @@ import { ModelText } from "../../ui/ModelText";
 export function NeedsYou({ ticket, project, runs, slot, onDiff }: { ticket: Ticket; project: Project; runs: Run[]; slot: Slot | undefined; onDiff: () => void }) {
   if (ticket.question!.kind === "approval") return <Approval ticket={ticket} project={project} runs={runs} onDiff={onDiff} />;
   return <Question ticket={ticket} slot={slot} />;
+}
+
+/** Text that survives leaving the ticket, such as going to edit the agent, and belongs to this question only. */
+function useTyped(ticket: Ticket, field: "answer" | "reject"): [string, (text: string) => void] {
+  const key = `${ticket.id}:${ticket.question!.interrupt_id ?? ""}:${field}`;
+  const [, draw] = useState(0);
+  return [typedText(key), (text) => { keepTyped(key, text); draw((n) => n + 1); }];
 }
 
 type MergeContext = {
@@ -51,9 +59,12 @@ function Question({ ticket, slot }: { ticket: Ticket; slot: Slot | undefined }) 
   const listed = merge ? merge.files.length : 0;
   const fileCount = typeof ctx.file_count === "number" && Number.isInteger(ctx.file_count) ? ctx.file_count : null;
   const moreFiles = merge && fileCount !== null && fileCount - listed > 0 ? fileCount - listed : 0;
-  const [text, setText] = useState("");
+  const [text, setText] = useTyped(ticket, "answer");
   const act = useAction();
-  const answer = (value: string) => void act.run(() => call("ticket.answer", { id: ticket.id, interrupt_id: interrupt_id ?? null, text: value }));
+  const answer = (value: string) => void act.run(async () => {
+    await call("ticket.answer", { id: ticket.id, interrupt_id: interrupt_id ?? null, text: value });
+    setText("");
+  });
   return (
     <section className="call" aria-label={t("needsYouAria")}>
       <RoleIcon role={slot?.agent?.role ?? "lead"} size={56} pose="calling" />
@@ -94,8 +105,8 @@ function Approval({ ticket, project, runs, onDiff }: { ticket: Ticket; project: 
   const warning = typeof context.warning === "string" && context.warning ? context.warning : null;
   const tree = String(context.tree ?? "");
   const files = Array.isArray(context.files) ? context.files.length : null;
-  const [rejecting, setRejecting] = useState(false);
-  const [feedback, setFeedback] = useState("");
+  const [feedback, setFeedback] = useTyped(ticket, "reject");
+  const [rejecting, setRejecting] = useState(!!feedback);
   const act = useAction();
   const verdicts = runs.filter((r) => r.output?.verdict && r.tree === tree);
   const minor = verdicts.reduce((n, r) => n + ((r.output!.findings as unknown[] | undefined)?.length ?? 0), 0);
@@ -116,7 +127,7 @@ function Approval({ ticket, project, runs, onDiff }: { ticket: Ticket; project: 
         </p>
         <Try ticket={ticket} project={project} onDiff={onDiff} />
         {rejecting ? (
-          <form className="stack" onSubmit={(e) => { e.preventDefault(); void act.run(() => call("ticket.reject", { ...base, feedback: feedback.trim() })); }}>
+          <form className="stack" onSubmit={(e) => { e.preventDefault(); void act.run(async () => { await call("ticket.reject", { ...base, feedback: feedback.trim() }); setFeedback(""); }); }}>
             <TextArea label={t("needsYouWhatChange")} autoFocus rows={3} value={feedback} maxLength={20000} onChange={(e) => setFeedback(e.target.value)} />
             <div className="row"><Button kind="call" type="submit" busy={act.busy} disabled={!feedback.trim()}>{t("needsYouReturnBuild")}</Button><Button kind="quiet" onClick={() => setRejecting(false)}>{t("back")}</Button></div>
           </form>

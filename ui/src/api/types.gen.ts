@@ -37,6 +37,15 @@ export interface AgentGetResult {
   issues: Issue[];
 }
 
+export interface AgentInstructionsParams {
+  id: string;
+  pipeline_hash?: string | null;
+}
+
+export interface AgentInstructionsResult {
+  text: string;
+}
+
 export interface AgentListParams {
 }
 
@@ -374,7 +383,7 @@ export interface EmptyErrorData {
 export interface Event {
   at: string;
   data: Record<string, unknown>;
-  kind: "created" | "claimed" | "needs_you" | "answered" | "released" | "done" | "failed" | "cancelled" | "cancel_requested" | "new_generation" | "secured" | "secure_error" | "cleanup_error" | "stage" | "run_started" | "run_finished" | "tool" | "text" | "usage" | "checks" | "change" | "project" | "document" | "settings" | "job" | "chat" | "merge" | "try" | "notice" | "retried" | "priority" | "started" | "interrupted" | "warning";
+  kind: "created" | "claimed" | "needs_you" | "answered" | "released" | "done" | "failed" | "cancelled" | "cancel_requested" | "new_generation" | "secured" | "secure_error" | "cleanup_error" | "stage" | "run_started" | "run_finished" | "tool" | "text" | "usage" | "checks" | "change" | "project" | "document" | "settings" | "job" | "chat" | "merge" | "try" | "notice" | "retried" | "priority" | "started" | "interrupted" | "warning" | "run_model";
   project_id?: string | null;
   run_id?: number | null;
   seq: number;
@@ -1121,6 +1130,24 @@ export interface ProviderListResult {
   providers: ProviderInfo[];
 }
 
+export interface ProviderModel {
+  detail?: string | null;
+  id: string;
+}
+
+export interface ProviderModelsParams {
+  id: string;
+  refresh?: boolean;
+}
+
+export interface ProviderModelsResult {
+  fetched_at?: string | null;
+  models: ProviderModel[];
+  problem?: "no_key" | "refused" | "unreachable" | "timeout" | "bad_reply" | "not_offered" | "address" | null;
+  source: "live" | "fixed" | "none";
+  truncated: boolean;
+}
+
 export interface ProviderRemoveParams {
   id: string;
 }
@@ -1257,6 +1284,10 @@ export interface RunGetResult {
   state: "running" | "ok" | "failed" | "limit" | "timeout" | "interrupted";
   tree?: string | null;
   usage: Usage[];
+}
+
+export interface RunModelEventData {
+  model: string;
 }
 
 export interface SavedDoc {
@@ -1846,6 +1877,7 @@ export interface WorkerInfo {
 export interface Methods {
   "agent.delete": { params: AgentDeleteParams; result: AgentDeleteResult };
   "agent.get": { params: AgentGetParams; result: AgentGetResult };
+  "agent.instructions": { params: AgentInstructionsParams; result: AgentInstructionsResult };
   "agent.list": { params: AgentListParams; result: AgentListResult };
   "agent.save": { params: AgentSaveParams; result: AgentSaveResult };
   "branch.list": { params: BranchListParams; result: BranchListResult };
@@ -1896,6 +1928,7 @@ export interface Methods {
   "proposal.confirm": { params: ProposalConfirmParams; result: ProposalConfirmResult };
   "proposal.dismiss": { params: ProposalDismissParams; result: ProposalDismissResult };
   "provider.list": { params: ProviderListParams; result: ProviderListResult };
+  "provider.models": { params: ProviderModelsParams; result: ProviderModelsResult };
   "provider.remove": { params: ProviderRemoveParams; result: ProviderRemoveResult };
   "provider.save": { params: ProviderSaveParams; result: ProviderSaveResult };
   "request.confirm": { params: RequestConfirmParams; result: RequestConfirmResult };
@@ -1954,6 +1987,7 @@ export type EventKind =
   | "released"
   | "retried"
   | "run_finished"
+  | "run_model"
   | "run_started"
   | "secure_error"
   | "secured"

@@ -92,6 +92,10 @@ def test_external_allowlist_and_second_hello(api: Api, tmp_path: Path) -> None:
             with pytest.raises(RpcError) as caught:
                 ext.call(method, {})
             assert caught.value.kind == "UNKNOWN_METHOD", method
+        for method in ("provider.models", "agent.instructions"):
+            with pytest.raises(RpcError) as caught:
+                ext.call(method, {})
+            assert caught.value.kind == "UNKNOWN_METHOD", method
         # A second hello without external does not turn the connection into an app one.
         ext.call("system.hello", {"client": "x", "version": "1", "notify": False})
         with pytest.raises(RpcError) as caught:

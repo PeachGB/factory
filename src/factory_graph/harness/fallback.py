@@ -16,6 +16,7 @@ from ..contracts import (
     Capabilities,
     Harness,
     ModelRef,
+    Progress,
     RoleRequest,
     RoleResult,
     Status,
@@ -83,6 +84,7 @@ class FallbackHarness:
         down_until: dict[str, float] | None = None,
         *,
         clock: Callable[[], float] | None = None,
+        progress: Callable[[Progress], None] | None = None,
     ) -> None:
         self.chain = list(chain)
         self.max_handovers = max(0, int(max_handovers))
@@ -90,7 +92,18 @@ class FallbackHarness:
         self.records_dir = Path(records_dir) if records_dir is not None else None
         self.redact = redact or (lambda text: text)
         self.clock = clock
+        self.progress = progress
         self._down_until: dict[str, float] = down_until if down_until is not None else {}
+
+    def _emit_model(self, session_id: str, ref: ModelRef) -> None:
+        if self.progress is None:
+            return
+        try:
+            self.progress(Progress(
+                session_id=session_id, kind="model", data={"model": ref.model},
+            ))
+        except Exception:
+            pass
 
     def _now(self) -> float:
         return self.clock() if self.clock is not None else time.monotonic()
@@ -315,6 +328,7 @@ class FallbackHarness:
                 session_id=session_id,
                 task=task,
             )
+            self._emit_model(session_id, ref)
             try:
                 result = harness.run(current)
             except Exception as exc:

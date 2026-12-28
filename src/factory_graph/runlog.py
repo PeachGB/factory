@@ -523,7 +523,7 @@ class Recorder:
             try:
                 key = str(event.session_id).partition(".h")[0]
                 row = self._conn.execute(
-                    "SELECT id, ticket_id FROM runs WHERE key = ?", (key,),
+                    "SELECT id, ticket_id, state FROM runs WHERE key = ?", (key,),
                 ).fetchone()
                 if row is None:
                     logger.debug("runlog: progress for unknown run %r", key)
@@ -531,6 +531,21 @@ class Recorder:
                 run_id = int(row["id"])
                 ticket_id = str(row["ticket_id"])
                 data = self._prepare_data(event.kind, event.data)
+                if event.kind == "model":
+                    if row["state"] != "running":
+                        return
+                    model = data.get("model")
+                    if not isinstance(model, str) or not model:
+                        return
+                    self._conn.execute(
+                        "UPDATE runs SET model = ? WHERE id = ? AND state = 'running'",
+                        (model, run_id),
+                    )
+                    self._enqueue_locked(
+                        "run_model", {"model": model},
+                        ticket_id=ticket_id, project_id=None, run_id=run_id,
+                    )
+                    return
                 if event.kind == "usage":
                     model = str(data.get("model") or "unknown")
                     values = self._pending_usage.setdefault((run_id, model), [0, 0, 0, 0])

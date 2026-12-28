@@ -104,7 +104,7 @@ EventKind = Literal[
     "cleanup_error", "stage", "run_started", "run_finished", "tool", "text",
     "usage", "checks", "change", "project", "document", "settings", "job",
     "chat", "merge", "try", "notice", "retried", "priority", "started",
-    "interrupted", "warning",
+    "interrupted", "warning", "run_model",
 ]
 
 
@@ -1061,6 +1061,15 @@ class AgentGetResult(_Strict):
     issues: list[Issue]
 
 
+class AgentInstructionsParams(_Strict):
+    id: Id
+    pipeline_hash: Hash | None = None
+
+
+class AgentInstructionsResult(_Strict):
+    text: str
+
+
 class AgentSaveParams(_Strict):
     doc: AgentDoc
     base_hash: Hash | None = None
@@ -1292,6 +1301,27 @@ class ProviderListParams(_Strict):
 
 class ProviderListResult(_Strict):
     providers: list[ProviderInfo]
+
+
+class ProviderModel(_Strict):
+    id: str
+    detail: str | None = None
+
+
+class ProviderModelsParams(_Strict):
+    id: Id
+    refresh: bool = False
+
+
+class ProviderModelsResult(_Strict):
+    models: list[ProviderModel]
+    source: Literal["live", "fixed", "none"]
+    fetched_at: Timestamp | None = None
+    truncated: bool
+    problem: Literal[
+        "no_key", "refused", "unreachable", "timeout", "bad_reply",
+        "not_offered", "address",
+    ] | None = None
 
 
 class ProviderSaveParams(_Strict):
@@ -1812,6 +1842,10 @@ class TryEventData(_Strict):
     output: str | None = None
 
 
+class RunModelEventData(_Strict):
+    model: str
+
+
 class NoticeEventData(_Strict):
     level: Literal["info", "attention", "error"]
     code: NoticeCode
@@ -1841,6 +1875,7 @@ EVENT_DATA: dict[str, type[BaseModel]] = {
     "stage": StageEventData,
     "run_started": Run,
     "run_finished": Run,
+    "run_model": RunModelEventData,
     "tool": ToolEventData,
     "text": TextEventData,
     "usage": UsageEventData,
@@ -2000,6 +2035,9 @@ METHODS: dict[str, Method] = {
     ),
     "agent.list": Method(AgentListParams, AgentListResult, (), False),
     "agent.get": Method(AgentGetParams, AgentGetResult, ("NOT_FOUND",), False),
+    "agent.instructions": Method(
+        AgentInstructionsParams, AgentInstructionsResult, ("NOT_FOUND",), False,
+    ),
     "agent.save": Method(
         AgentSaveParams, AgentSaveResult, ("CONFLICT", "INVALID_DOCUMENT"), True,
     ),
@@ -2013,6 +2051,9 @@ METHODS: dict[str, Method] = {
     ),
     "import.apply": Method(ImportApplyParams, ImportApplyResult, ("CONFLICT",), True),
     "provider.list": Method(ProviderListParams, ProviderListResult, (), False),
+    "provider.models": Method(
+        ProviderModelsParams, ProviderModelsResult, ("NOT_FOUND",), False,
+    ),
     "provider.save": Method(
         ProviderSaveParams, ProviderSaveResult, ("PINNED", "INVALID_DOCUMENT"), True,
     ),

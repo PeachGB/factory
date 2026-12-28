@@ -1,10 +1,12 @@
-import { useEffect, useMemo, useState } from "react";
+import { useEffect, useMemo, useRef, useState } from "react";
 import { call, transport, useAction, useQuery } from "../api/client";
 import { toApiError, type ApiError } from "../api/transport";
 import type { AgentDoc, Issue, PipelineDoc, PipelineGetResult, PipelineRow } from "../api/types.gen";
+import { clearDraft, draft, getReturnPoint, saveDraft, setReturnPoint, takeReturnPoint } from "../app/place";
 import { usePipeline, useToast } from "../app/shared";
 import { format, go } from "../app/route";
-import { Board, nodeName } from "../pipeline/Board";
+import { AgentPanel } from "../pipeline/AgentPanel";
+import { Board, nodeName, type BoardViewport } from "../pipeline/Board";
 import { connect, insertAfter, insertBeside, isBack, outcomes, remove, setAgent, target, update, writes, type NewNode, type Node } from "../pipeline/model";
 import { Stages } from "../pipeline/Stages";
 import { getLang, useText } from "../text";
@@ -14,6 +16,9 @@ import { Confirm, ErrorNote, Loaded, Skeleton } from "../ui/kit-extra";
 import { ImportDialog } from "./ImportDialog";
 
 const toId = (name: string) => name.normalize("NFD").replace(/[\u0300-\u036f]/g, "").toLowerCase().replace(/[^a-z0-9]+/g, "-").replace(/^[^a-z]+|-+$/g, "").slice(0, 32) || "pipeline";
+
+type EditorView = { selected: string | null; viewport: BoardViewport | null };
+const editorViews = new Map<string, EditorView>();
 
 export function Pipelines({ id }: { id: string | undefined }) {
   const { t } = useText();
@@ -78,12 +83,21 @@ function Edit({ id }: { id: string }) {
 
 function Editor({ got, agentDocs }: { got: PipelineGetResult; agentDocs: Record<string, AgentDoc> }) {
   const { t, pipelineName, issueText } = useText();
-  const [base, setBase] = useState(got);
-  const [past, setPast] = useState<PipelineDoc[]>([]);
-  const [doc, setDocNow] = useState(got.doc);
-  const [selected, setSelected] = useState<string | null>(null);
+  const [boot] = useState(() => {
+    const saved = draft(got.doc.id);
+    let view: EditorView | null = editorViews.get(got.doc.id) ?? null;
+    const point = getReturnPoint<EditorView>();
+    if (point && point.route.at === "pipelines" && point.route.pipeline === got.doc.id && point.view) view = point.view;
+    return { saved, view };
+  });
+  const [base, setBase] = useState(boot.saved?.base ?? got);
+  const [past, setPast] = useState<PipelineDoc[]>(boot.saved?.past ?? []);
+  const [doc, setDocNow] = useState<PipelineDoc>(boot.saved?.doc ?? got.doc);
+  const [selected, setSelected] = useState<string | null>(boot.view?.selected ?? null);
+  const [restored, setRestored] = useState(!!boot.saved);
   const [issues, setIssues] = useState<Issue[]>(got.issues);
   const [naming, setNaming] = useState(false);
+  const viewport = useRef<BoardViewport | null>(boot.view?.viewport ?? null);
   const act = useAction();
   const toast = useToast();
   const agents = useMemo(() => ({ ...got.agents, ...agentDocs }), [got.agents, agentDocs]);
@@ -92,7 +106,35 @@ function Editor({ got, agentDocs }: { got: PipelineGetResult; agentDocs: Record<
   const changed = JSON.stringify(doc) !== JSON.stringify(base.doc);
   const errors = issues.filter((i) => i.severity === "error");
   const shownName = base.builtin && doc.name === base.doc.name ? pipelineName({ id: base.doc.id, name: doc.name, builtin: true }) : doc.name;
+  const node = doc.nodes.find((n) => n.id === selected);
+  const removable = (n: Node) => n.type !== "integrate" && n.type !== "report" && n.type !== "merge";
+  const select = (next: string | null) => {
+    setSelected(next);
+    editorViews.set(got.doc.id, { selected: next, viewport: viewport.current });
+  };
+  const rememberViewport = (next: BoardViewport) => {
+    viewport.current = next;
+    editorViews.set(got.doc.id, { selected, viewport: next });
+  };
+  const discard = () => {
+    clearDraft(got.doc.id);
+    setBase(got);
+    setPast([]);
+    setDocNow(got.doc);
+    setIssues(got.issues);
+    setRestored(false);
+    if (selected && !got.doc.nodes.some((n) => n.id === selected)) select(null);
+  };
 
+  useEffect(() => {
+    const point = getReturnPoint();
+    if (point && point.route.at === "pipelines" && point.route.pipeline === got.doc.id) takeReturnPoint();
+  }, [got.doc.id]);
+  useEffect(() => { editorViews.set(got.doc.id, { selected, viewport: viewport.current }); }, [got.doc.id, selected]);
+  useEffect(() => { saveDraft(got.doc.id, { base, doc, past }); }, [got.doc.id, base, doc, past]);
+  useEffect(() => {
+    if (restored && JSON.stringify(doc) === JSON.stringify(base.doc)) setRestored(false);
+  }, [restored, doc, base]);
   useEffect(() => {
     let live = true;
     const timer = setTimeout(() => void call("pipeline.validate", { doc }).then((r) => live && setIssues(r.issues), () => {}), 250);
@@ -100,24 +142,37 @@ function Editor({ got, agentDocs }: { got: PipelineGetResult; agentDocs: Record<
   }, [doc]);
   useEffect(() => {
     const keys = (e: KeyboardEvent) => {
-      if ((e.target as HTMLElement).closest("input, textarea, select, dialog")) return;
+      const target = e.target as HTMLElement;
+      if (e.key === "Escape") {
+        if (target.closest("dialog")) return;
+        if (target.closest(".pipe-side") && target.closest("input, textarea, select, [contenteditable]")) { e.preventDefault(); target.blur(); return; }
+        if (!target.closest("input, textarea, select, [contenteditable]")) select(null);
+        return;
+      }
+      if (target.closest("input, textarea, select, dialog, [contenteditable]")) return;
       if (e.key === "z" && e.ctrlKey) { e.preventDefault(); undo(); }
-      if (e.key === "Delete" && node && removable(node)) { setDoc(remove(doc, node.id, agents)); setSelected(null); }
-      if (e.key === "Escape") setSelected(null);
+      if (e.key === "Delete" && node && removable(node) && !target.closest(".pipe-side, button, a")) { setDoc(remove(doc, node.id, agents)); select(null); }
     };
     addEventListener("keydown", keys);
     return () => removeEventListener("keydown", keys);
   });
 
-  const node = doc.nodes.find((n) => n.id === selected);
-  const removable = (n: Node) => n.type !== "integrate" && n.type !== "report" && n.type !== "merge";
   const save = (as?: { id: string; name: string }) => void act.run(async () => {
     const next = as ? { ...doc, ...as } : doc;
     const { hash } = await call("pipeline.save", { doc: next, base_hash: as ? null : base.hash });
+    clearDraft(got.doc.id);
+    if (as) clearDraft(as.id);
+    setRestored(false);
     toast(t("pipelineSaved", { name: next.name }));
     if (as) { setNaming(false); go({ at: "pipelines", pipeline: as.id }); } else { setBase({ ...base, doc: next, hash }); setPast([]); }
   });
-  const pick = (r: { doc: PipelineDoc; id: string }) => { setDoc(r.doc); setSelected(r.id); };
+  const pick = (r: { doc: PipelineDoc; id: string }) => { setDoc(r.doc); select(r.id); };
+  const editAgent = (agentId: string) => {
+    const view: EditorView = { selected, viewport: viewport.current };
+    editorViews.set(got.doc.id, view);
+    setReturnPoint({ agent: agentId, route: { at: "pipelines", pipeline: got.doc.id }, view });
+    go({ at: "agents", agent: agentId });
+  };
 
   return (
     <>
@@ -128,21 +183,23 @@ function Editor({ got, agentDocs }: { got: PipelineGetResult; agentDocs: Record<
         <Button small onClick={undo} disabled={!past.length} title="Ctrl+Z">{t("pipelineUndo")}</Button>
         <Button small onClick={() => setDoc({ ...doc, layout: {} })} disabled={!Object.keys(doc.layout).length}>{t("pipelineArrange")}</Button>
         <Button small icon="export" onClick={() => void act.run(() => transport.saveExport("pipeline", base.doc.id, getLang()))}>{t("exportAction")}</Button>
-        {!base.builtin && <Confirm small label={t("delete")} ask={t("pipelineDeleteAsk")} busy={act.busy} onYes={() => void act.run(async () => { await call("pipeline.delete", { id: base.doc.id }); go({ at: "pipelines" }); })} />}
+        {!base.builtin && <Confirm small label={t("delete")} ask={t("pipelineDeleteAsk")} busy={act.busy} onYes={() => void act.run(async () => { await call("pipeline.delete", { id: base.doc.id }); clearDraft(got.doc.id); editorViews.delete(got.doc.id); go({ at: "pipelines" }); })} />}
         <Button small onClick={() => setNaming(true)}>{base.builtin ? t("pipelineSaveCopy") : t("pipelineSaveAs")}</Button>
         {!base.builtin && <Button small kind="primary" busy={act.busy} disabled={!changed || errors.length > 0} onClick={() => save()}>{t("save")}</Button>}
       </header>
+      {restored && <div className="notice draft-notice"><Icon name="edit" /><span className="grow">{t("draftRestored")}</span><Button small onClick={discard}>{t("draftDiscard")}</Button></div>}
       <ErrorNote error={act.error} />
       <div className="pipe-body">
         <div className="board">
-          <Board doc={doc} agents={agents} issues={issues} selected={selected} locked={false} onSelect={setSelected}
+          <Board doc={doc} agents={agents} issues={issues} selected={selected} locked={false} onSelect={select}
+            initialViewport={boot.view?.viewport ?? null} onViewportChange={rememberViewport}
             onMove={(id, at) => setDocNow((d) => ({ ...d, layout: { ...d.layout, [id]: at } }))} onConnect={(from, on, to) => setDoc(connect(doc, from, on, to))} />
         </div>
         <aside className="pipe-side sheet" aria-label={t("inspectorAria")}>
-          {node ? <Inspector key={node.id} doc={doc} node={node} agents={agents} setDoc={setDoc} pick={pick} onRemove={removable(node) ? () => { setDoc(remove(doc, node.id, agents)); setSelected(null); } : undefined} onSelect={setSelected} />
+          {node ? <Inspector key={node.id} doc={doc} node={node} agents={agents} setDoc={setDoc} pick={pick} onEditAgent={editAgent} onRemove={removable(node) ? () => { setDoc(remove(doc, node.id, agents)); select(null); } : undefined} onSelect={select} />
             : <General doc={doc} agents={agents} setDoc={setDoc} builtin={base.builtin && doc.name === base.doc.name} />}
           {issues.length > 0 && <section className="issues"><h3>{errors.length ? t("issuesBlocking") : t("issuesNotes")}</h3>
-            {issues.map((i, n) => <button key={n} type="button" className={`issue-${i.severity}`} onClick={() => i.node_id && setSelected(i.node_id)}><Icon name="warn" /><span className="wrap-anywhere">{issueText(i)}</span></button>)}</section>}
+            {issues.map((i, n) => <button key={n} type="button" className={`issue-${i.severity}`} onClick={() => i.node_id && select(i.node_id)}><Icon name="warn" /><span className="wrap-anywhere">{issueText(i)}</span></button>)}</section>}
         </aside>
       </div>
       {naming && <SaveAs name={base.builtin ? `${shownName} 2` : `${doc.name} 2`} busy={act.busy} blocked={errors.length > 0} error={<ErrorNote error={act.error} />} onClose={() => { setNaming(false); act.clear(); }} onSave={save} />}
@@ -173,10 +230,10 @@ function General({ doc, agents, setDoc, builtin }: { doc: PipelineDoc; agents: R
   </>;
 }
 
-function Inspector({ doc, node, agents, setDoc, pick, onRemove, onSelect }: {
-  doc: PipelineDoc; node: Node; agents: Record<string, AgentDoc>; setDoc: (d: PipelineDoc) => void; pick: (r: { doc: PipelineDoc; id: string }) => void; onRemove: (() => void) | undefined; onSelect: (id: string) => void;
+function Inspector({ doc, node, agents, setDoc, pick, onRemove, onSelect, onEditAgent }: {
+  doc: PipelineDoc; node: Node; agents: Record<string, AgentDoc>; setDoc: (d: PipelineDoc) => void; pick: (r: { doc: PipelineDoc; id: string }) => void; onRemove: (() => void) | undefined; onSelect: (id: string) => void; onEditAgent: (id: string) => void;
 }) {
-  const { t, roleName, pieceName, whenName, builtinDescription, pipelineNodeLabel } = useText();
+  const { t, roleName, pieceName, whenName, pipelineNodeLabel } = useText();
   const agent = node.type === "agent" ? agents[node.agent] : undefined;
   const usable = Object.values(agents).filter((a) => a.role !== "chat" && a.role !== "intake").sort((a, b) => a.name.localeCompare(b.name));
   const inGroup = node.type === "agent" && !!node.group;
@@ -190,20 +247,19 @@ function Inspector({ doc, node, agents, setDoc, pick, onRemove, onSelect }: {
   };
   const hasForward = outcomes(node, agents).some((on) => !isBack(on));
   const about = node.type === "checks" ? t("aboutChecks") : node.type === "approval" ? t("aboutApproval") : node.type === "integrate" ? t("aboutIntegrate") : node.type === "merge" ? t("aboutMerge") : node.type === "report" ? t("aboutReport") : node.type === "group" ? t("aboutGroup") : null;
-  return <>
-    <header className="row"><h2 className="grow">{nodeName(node, agents, pieceName, pipelineNodeLabel)}</h2>{onRemove && <Button small kind="danger" icon="trash" onClick={onRemove}>{t("removePiece")}</Button>}</header>
-    {about && <p className="muted">{about}</p>}
-    {node.type === "agent" && <>
-      <Select label={t("agentLabel")} value={node.agent} onChange={(e) => setDoc(setAgent(doc, node.id, e.target.value, agents))}>
-        {!agent && <option value={node.agent}>{t("agentMissing", { id: node.agent })}</option>}
-        {(inGroup ? verdicts : usable).map((a) => <option key={a.id} value={a.id}>{a.name}, {roleName(a.role).toLowerCase()}</option>)}
-      </Select>
-      {agent && <p className="small muted">{builtinDescription(agent, true)} <a href={format({ at: "agents", agent: agent.id })}>{t("seeAgent")}</a></p>}
-      {!writes(agent) && agent?.role !== "lead" && <Check checked={node.optional} onChange={(optional) => setDoc(update(doc, node.id, { optional }))}>{t("leaderOptional")}</Check>}
-    </>}
+  const agentFields = node.type === "agent" ? <>
+    <Select label={t("agentLabel")} value={node.agent} onChange={(e) => setDoc(setAgent(doc, node.id, e.target.value, agents))}>
+      {!agent && <option value={node.agent}>{t("agentMissing", { id: node.agent })}</option>}
+      {(inGroup ? verdicts : usable).map((a) => <option key={a.id} value={a.id}>{a.name}, {roleName(a.role).toLowerCase()}</option>)}
+    </Select>
+    {!writes(agent) && agent?.role !== "lead" && <Check checked={node.optional} onChange={(optional) => setDoc(update(doc, node.id, { optional }))}>{t("leaderOptional")}</Check>}
+  </> : null;
+  const pieceFields = <>
     {node.type === "group" && <TextField label={t("nameLabel")} maxLength={40} value={node.label} onChange={(e) => setDoc(update(doc, node.id, { label: e.target.value }))} />}
     {node.type === "question" && <TextArea label={t("questionPromptLabel")} hint={t("questionPromptHint")} value={node.text} onChange={(e) => setDoc(update(doc, node.id, { text: e.target.value }))} />}
     {node.type === "condition" && <Condition node={node} onChange={(test) => setDoc(update(doc, node.id, { test }))} />}
+  </>;
+  const tail = <>
     {(hasForward || inGroup || parallel) && <Select label={t("addPieceLabel")} value="" onChange={(e) => e.target.value && add(e.target.value)}>
       <option value="">{t("addPieceChoose")}</option>
       {hasForward && <optgroup label={t("addPieceAfter")}>
@@ -217,6 +273,24 @@ function Inspector({ doc, node, agents, setDoc, pick, onRemove, onSelect }: {
       {!target(doc, node.id, on) && <option value="">{t("notConnected")}</option>}{tops.map((n) => <option key={n.id} value={n.id}>{nodeName(n, agents, pieceName, pipelineNodeLabel)}</option>)}
     </Select>)}
     {inGroup && <Button small kind="quiet" onClick={() => onSelect((node as { group: string }).group)}>{t("seeGroup")}</Button>}
+  </>;
+  if (node.type === "agent" && agent) {
+    return (
+      <AgentPanel agent={agent} mode="editor" onEdit={() => onEditAgent(agent.id)}
+        action={onRemove && <Button small kind="danger" icon="trash" onClick={onRemove}>{t("removePiece")}</Button>}>
+        <div className="stack agent-controls">
+          {agentFields}
+          {tail}
+        </div>
+      </AgentPanel>
+    );
+  }
+  return <>
+    <header className="row"><h2 className="grow">{nodeName(node, agents, pieceName, pipelineNodeLabel)}</h2>{onRemove && <Button small kind="danger" icon="trash" onClick={onRemove}>{t("removePiece")}</Button>}</header>
+    {about && <p className="muted">{about}</p>}
+    {agentFields}
+    {pieceFields}
+    {tail}
   </>;
 }
 

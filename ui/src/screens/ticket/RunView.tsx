@@ -2,7 +2,7 @@ import { useEffect, useLayoutEffect, useRef, useState } from "react";
 import { call, transport } from "../../api/client";
 import { toApiError, type ApiError } from "../../api/transport";
 import type { AgentDoc, Event, Run } from "../../api/types.gen";
-import { rejected } from "../../pipeline/layout";
+import { rejected, slotModel } from "../../pipeline/layout";
 import { useText, visible } from "../../text";
 import { Icon } from "../../ui/Icon";
 import { RoleIcon } from "../../ui/RoleIcon";
@@ -14,6 +14,7 @@ export function RunView({ run, name, agent, cursor }: { run: Run; name: string; 
   const { t, runState, handoverText, lasted, backendText } = useText();
   const now = useNow(run.state === "running" ? 1000 : 60_000);
   const state = rejected(run) ? { text: run.role ? t("runRejected") : t("runDidNotPass"), tone: "bad" as const, icon: "cross" as const } : run.output?.verdict === "accept" ? { text: t("runAccepted"), tone: "ok" as const, icon: "check" as const } : runState(run.state);
+  const model = slotModel({ id: run.node, type: "agent", agent }, [run]);
   return (
     <div className="run">
       <section className="stack run-result">
@@ -21,7 +22,7 @@ export function RunView({ run, name, agent, cursor }: { run: Run; name: string; 
           {agent && <RoleIcon role={agent.role} size={48} pose={run.state === "running" ? "working" : "idle"} />}
           <div className="grow">
             <h2>{name}</h2>
-            <p className="small muted">{run.model && <><span className="mono">{run.model}</span>, </>}{lasted(run.started_at, run.ended_at, now)}{run.resumes > 0 && `, ${t("runResumed", { n: run.resumes })}`}</p>
+            <p className="small muted">{model?.short && <><span title={visible(model.full)}>{visible(model.short)}</span>, </>}{lasted(run.started_at, run.ended_at, now)}{run.resumes > 0 && `, ${t("runResumed", { n: run.resumes })}`}</p>
           </div>
           <Tag tone={state.tone} icon={state.icon}>{state.text}</Tag>
         </header>

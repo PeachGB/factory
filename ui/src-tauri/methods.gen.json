@@ -1,6 +1,7 @@
 [
   "agent.delete",
   "agent.get",
+  "agent.instructions",
   "agent.list",
   "agent.save",
   "branch.list",
@@ -51,6 +52,7 @@
   "proposal.confirm",
   "proposal.dismiss",
   "provider.list",
+  "provider.models",
   "provider.remove",
   "provider.save",
   "request.confirm",

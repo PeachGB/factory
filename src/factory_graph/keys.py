@@ -401,3 +401,13 @@ class KeyRing:
             if store.get(name):
                 return store.name
         return None
+
+    def get(self, name: str) -> str | None:
+        name = validate_name(name)
+        for store in self.stores:
+            if not store.available():
+                continue
+            value = store.get(name)
+            if value:
+                return value
+        return None

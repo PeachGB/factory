@@ -352,7 +352,7 @@ In `contracts.py`:
 @dataclass(frozen=True)
 class Progress:
     session_id: str
-    kind: Literal["tool", "text", "usage"]
+    kind: Literal["tool", "text", "usage", "model"]
     data: Mapping[str, Any]
 
 # HarnessDeps, last field, so existing constructors keep working:
@@ -362,6 +362,7 @@ class Progress:
 - `tool` comes from **`_ToolBox.call`** only, once per finished call. Native and Claude share the dispatcher, so every provider reports the same way.
   Data: `{name, args, ok, note?, result, ms}`. `args` of `write_file` and `edit_file` carry sizes, not contents.
 - `text` `{text}` and `usage` `{model, input_tokens, output_tokens, cache_read_tokens}` come from the harness, per model reply (Claude: `usage` once, from the final result).
+- `model` `{model}` comes from `FallbackHarness.run`, which emits it with `ref.model` (without the provider) just before every `harness.run`. It covers first choice, fallback, escalation and resume. `App._chain` passes `progress=self._progress` to both primary and escalated harnesses.
 - Harness rule 4, new: *progress is advisory*. The callback never raises or blocks; a harness must behave the same without it. Rules 1 to 3 do not change, and a harness that
   reports nothing is valid: the engine still writes the run record from `RoleResult`.
 - `FallbackHarness` renames sessions to `<id>.h1`; the recorder maps with `session_id.partition(".h")[0]`. Node and ticket ids contain no dot.
@@ -382,6 +383,7 @@ class Recorder:
 A SQLite error in the recorder is logged and swallowed: losing a log line must not fail a ticket. Buffered for at most 250 ms or 50 events, one transaction per flush,
 `PRAGMA synchronous = NORMAL` on this connection. Run records flush immediately. When a worker releases or a claim recovers a ticket, its `running` runs become `interrupted`.
 If the harness sent no `usage`, `run_finished` stores `RoleResult.usage`.
+For a `model` progress event, `Recorder.progress` updates `runs.model` and enqueues `run_model {model}` only while the run state is `running`; a late event after finish or interrupt changes nothing. `run_started` clears the model on a resumed run, and `run_finished` remains the final word.
 
 ### 2.3 Event kinds
 
@@ -390,6 +392,7 @@ If the harness sent no `usage`, `run_finished` stores `RoleResult.usage`.
 | existing ticket kinds (`created`, `claimed`, `needs_you`, `answered`, `released`, `done`, `failed`, ...) | unchanged | |
 | `stage` | `{node, round}` | yes |
 | `run_started`, `run_finished` | the `Run` record of section 3 | yes |
+| `run_model` | `{model}`: the model a fallback chain is about to run | yes |
 | `tool`, `text`, `usage` | as 2.1 | yes |
 | `checks` | `{passed, exit_code, timed_out, commands, output}` | yes |
 | `change` | `{id, state, effect?, new_ticket_id?}` | |
@@ -576,6 +579,7 @@ Server notification: `{"method":"event.batch","params":{subscription, events, cu
 | `pipeline.delete` | `{id}` | `{}` | `IN_USE` by a project or a default |
 | `pipeline.set_default` | `{kind, id}` | `{}` | `INVALID_DOCUMENT` |
 | `agent.list` / `get` / `save` / `delete` | same shapes, `AgentDoc` | | `delete`: `IN_USE` by a pipeline |
+| `agent.instructions` | `{id, pipeline_hash?}` | `{text}` | `NOT_FOUND` |
 | `skill.list` | `{}` | `{skills:{id, name, description, hash, origin}[]}` | |
 | `skill.get` | `{id}` | `{id, text, hash, origin}` | |
 | `skill.delete` | `{id}` | `{}` | `IN_USE` |
@@ -585,6 +589,7 @@ Server notification: `{"method":"event.batch","params":{subscription, events, cu
 
 Built-in documents have reserved ids and cannot be deleted; saving a built-in *agent* creates an override, and deleting the override restores it. Saving a built-in *pipeline* id is refused: save under a new id.
 `agent.save` re-validates every pipeline that uses the agent and refuses with `INVALID_DOCUMENT` if one would break.
+`pipeline.get {hash}` returns each stored agent through `docs.live_agent`, so models, escalation, `escalate_after`, effort and limits are current while the pipeline, prompt, access and skills remain frozen. `agent.instructions` returns `docstore.instructions(agent, skills)`: the current agent and current skill texts without a hash, or the frozen agent and skill texts from the bundle with `pipeline_hash`. An unknown agent or hash is `NOT_FOUND`. `pipeline.get` and `agent.instructions` write nothing and emit no event; like `provider.models`, they are outside the `external.*` prefix and external connections receive `UNKNOWN_METHOD`.
 
 Bundle: `{"factory_graph_bundle": 1, "pipelines": PipelineDoc[], "agents": AgentDoc[], "skills": {id, text}[]}`.
 `ImportPreview = {preview_hash, items:{kind, id, action:"create"|"replace", name}[], access:{agent, from?, to}[], models:{agent, from:str[], to:str[], sends_code_to:str[]}[],
@@ -601,6 +606,7 @@ A folder with `SKILL.md` is imported by the bridge, which reads that one file an
 | Method | Params | Result | Errors |
 |---|---|---|---|
 | `provider.list` | `{}` | `{providers:{id, harness, kind?, base_url?, api_key_env?, key:"present"\|"missing"\|"not_needed", key_store?, claude?:{binary_exists, signed_in}, pinned}[]}` | |
+| `provider.models` | `{id, refresh?:bool=false}` | `{models:{id, detail?}[], source:"live"\|"fixed"\|"none", fetched_at?, truncated, problem?}` | `NOT_FOUND` |
 | `provider.save` | `{id, kind:"openai"\|"anthropic", base_url?, api_key_env, session_header?, supports_reasoning_effort?}` | provider | `PINNED`, `INVALID_DOCUMENT` |
 | `provider.remove` | `{id}` | `{}` | `IN_USE`, `PINNED` |
 | `key.set` | `{name, value}` | `{name, store}` | `KEYS` |
@@ -608,6 +614,12 @@ A folder with `SKILL.md` is imported by the bridge, which reads that one file an
 
 There is no method that returns a key, a part of it or its length. `base_url` must be `https`, or `http` to a loopback host. `harness` and `binary` cannot be set here: they name code to run.
 Changing the `base_url` of a provider that has a key also clears the key, so a stored key is never sent to a new address without the user typing it again.
+
+**Model lists (`modellist.py`, `provider.models`).** Only an unknown provider id is an RPC error (`NOT_FOUND`); every other outcome is a result with `source`, `fetched_at`, `truncated` and at most one `problem` word: `no_key`, `refused` (401, 403), `unreachable` (connection, 429, 5xx), `timeout`, `bad_reply` (redirect, size, encoding, shape), `not_offered` (404, 405, or a harness that is neither native nor claude-code) or `address` (fails `_safe_url`). A native failure without an earlier list is `source: "none"` with no models. A Claude Code failure is `source: "fixed"` with `opus, sonnet, haiku, fable, claude-opus-5-6, claude-sonnet-5-6, claude-haiku-5-5, claude-fable-5-2` and `problem` set; a failure after an earlier list in memory returns that list, its original `fetched_at` and the problem (`source` stays the earlier list's source).
+
+- **Requests.** openai kind: `GET {base_url or https://api.openai.com/v1}/models` with `Authorization: Bearer`; items with a text `type` in `embedding`, `image`, `video`, `transcription`, `speech` or `decision` are left out, and absent/unknown types are listed. anthropic kind: `GET {base_url or https://api.anthropic.com}/v1/models?limit=1000`, `Authorization: Bearer`, `anthropic-version: 2026-10-21`; `has_more` sets `truncated`; with `credentials = "sdk"` it reads `ANTHROPIC_API_KEY`, then `ANTHROPIC_AUTH_TOKEN`, from `KeyRing.get`. claude-code: runs the configured binary or `claude` with `-p --input-format stream-json --output-format stream-json --verbose --restricted --strict-mcp-config --tools "" --no-session-persistence --disable-slash-commands --no-chrome`, one `control_request` initialize line on stdin and EOF, then reads `response.response.models[]`: each `value` except `default` (with `resolvedModel` as `detail`), then each distinct `resolvedModel` as a pinned id. A missing binary returns the fixed list with problem `unreachable`.
+- **Cache, limits and concurrency.** One in-memory entry per provider for 10 minutes; `refresh` skips it. `provider.save`, `provider.remove`, `key.set` and `key.clear` clear the cache and raise a generation number; a reply that started before the change is returned to its callers but not stored. Failures are not cached. One fetch is in flight per provider; other callers wait for it. The handler is `async` and the fetch runs in a daemon thread; connect timeout 5 s, total 10 s checked for each chunk, handler waits at most 12 s, raw body at most 4 MiB, at most 2,000 models; the CLI call has 10 s and 1 MiB and uses `proc.run` with `_filtered_env()` and `cwd=state_dir`.
+- **Security.** Only a configured provider is contacted, only by id (never an address from the caller). A native provider is contacted only with a stored key: no key means no request and no socket. `_safe_url` is checked again because a `config.toml` address never passed `provider.save`. Redirects are refused, including to the same host. Requests ask for `Accept-Encoding: identity`, read raw chunks, reject any `Content-Encoding`, cap the size and catch `ValueError`/`RecursionError` from JSON. Ids are 1 to 200 characters with no whitespace, control, direction or invisible characters (`external.hidden`), deduplicated; `detail` over 120 characters or with hidden characters becomes `null`; an item whose id or detail changes under `SecretStore({name: key}).redact` is omitted. Errors carry only the problem word; logs never contain the body, headers, exception text or key (an unexpected failure logs only provider id and exception class). The method writes nothing and emits no event. External (MCP) connections get `UNKNOWN_METHOD`, covered by the allowlist test.
 
 ### 3.10 Chat
 
@@ -871,6 +883,7 @@ The members share harness objects and the workspace. `GitWorkspace` keeps per-ca
 - A **bundle** is `{"pipeline": doc without layout, "agents": {id: AgentDoc}, "skills": {id: text}}`, as canonical JSON (`sort_keys`, separators `,` `:`, `ensure_ascii=False`), hash = sha256 hex. Stored in `documents`, never updated.
 - The worker resolves the project's pipeline at the ticket's **first claim**, validates it, stores the bundle and `tickets.pipeline_hash`. Later edits do not touch the ticket.
 - Frozen by the bundle: pipeline, base roles, access, prompts, skills. **Read live** from the agent document: `models`, `escalation`, `escalate_after`, `effort`, `timeout_s`, `max_turns`, so a user can fix "no key" or "unknown model" and go on. If the agent is gone or its role changed, the frozen values are used.
+- `pipeline.get {hash}` passes each stored agent through `docs.live_agent`, and `agent.instructions {id, pipeline_hash}` composes the frozen prompt and skills from the same bundle, so the API shows the same live model fields and frozen instructions that the worker uses.
 - `pipeline_hash IS NULL` with an existing checkpoint: a ticket from before this version. It runs on `classic`.
 - A retry that starts a new generation takes the current version.
 
@@ -1156,6 +1169,7 @@ Same user, other programs: out of scope, as in the README (they can read our mem
 | Keys | read back, logged, sent elsewhere | 1.4; params of `key.set` are never logged; key cleared when `base_url` changes; test: a canary key set over the API appears in no file, log, event, argv or child environment |
 | Import | more access, new commands, other providers | the format cannot carry commands, network, paths or providers; access capped by role; full text of prompts and skills in the preview; `preview_hash` |
 | | hostile file | strict models, 1 MiB, JSON only, ids by pattern (no paths), built-in ids refused |
+| Model lists | opening a screen contacts a provider; key sent to a chosen or redirected host; hostile reply; key echoed or logged; invisible text | only configured provider ids and stored keys, no key means no request; `_safe_url` rechecked; redirects refused; raw chunks with `Accept-Encoding: identity`, any `Content-Encoding` refused, 4 MiB and 2,000-model caps; parser errors caught; ids/details filtered for whitespace, control and invisible characters and key redaction; errors only carry the problem word, logs never carry body, headers, exception text or key; external connections get `UNKNOWN_METHOD` |
 | Model text in the webview | script, remote image, look-alike UI | React text or `react-markdown` without raw HTML, `img` removed; lint rule against `dangerouslySetInnerHTML`; CSP below; bidi and control characters shown as escapes in diffs, commands and file names |
 | | links | only `http`/`https`, no credentials in the URL; the UI shows the full address before `open_link` |
 | | a question that asks for a key or password | text of a model is always framed as from the agent; keys are only typed in Settings |
@@ -1204,10 +1218,10 @@ Chromium drives the real UI against a real service with `--harness demo`.
 | `harness/claude_code.py` ext, `mcp_server.py`, `mcp_relay.py` | WP2 | section 7 |
 | `sandbox.py` ext | WP3 | path rule, `argv()` |
 | `db.py` new, `queue.py` ext | WP4 | schema, migration, `claim(id)`, `start`, answers with a decision, changes, change tickets |
-| `runlog.py` new; `harness/tools.py`, `native.py` ext | WP5 | section 2 |
+| `runlog.py` new; `harness/tools.py`, `native.py` ext | WP5 | section 2; model progress and `run_model` |
 | `harness/demo.py` new | WP5 | scripted harness that really edits files, with delays; `[reject]`, `[question]`, `[limit]`, `[slow]` in the title choose the path |
 | `api/schema.py`, `api/server.py` new | WP6 | 3.1 to 3.3, all models, transport, subscriptions |
-| `keys.py` new, `secrets.py` ext | WP7 | 1.4 |
+| `keys.py` new, `secrets.py` ext | WP7 | 1.4; `KeyRing.get` for model lists |
 | `service.py`, `scheduler.py`, `notify.py`, `unit.py` new | WP8 | 1.1 to 1.3, 3.12, retention |
 | `worker.py`, `app.py`, `cli.py` ext | WP9 | supervised worker, recorder wiring, bundle loading, `RLock`, job entry; later stages through this owner |
 | `docstore.py`, `projects.py`, `api/h_projects.py`, `api/h_tickets.py`, `api/h_system.py` new | WP10 | handlers for 3.4 to 3.7 |
@@ -1224,10 +1238,14 @@ Chromium drives the real UI against a real service with `--harness demo`.
 | `agents.py`, `agents/builtin.json`, `skills.py`, `bundle.py`, `api/h_docs.py`, `api/h_providers.py` | WP22 | section 5, 3.8, 3.9 |
 | `ui/src/screens/agents/**`, import dialogs, provider screen | WP23 | |
 | `packaging/arch/**` | WP24 | |
+| `modellist.py` new, `core.py` ext; `keys.py`, `api/h_providers.py`, `api/h_docs.py`, `api/schema.py`, `contracts.py`, `harness/fallback.py`, `app.py`, `runlog.py` ext; `tests/test_modellist.py` new, `tests/test_api_schema.py` ext, `tests/test_external.py` ext; generated `ui/src/api/schema.gen.json`, `ui/src/api/types.gen.ts`, `ui/src-tauri/methods.gen.json` | S | feature 3 and 4 service: `provider.models`, `agent.instructions`, live models in `pipeline.get {hash}`, `model` progress and `run_model`, security rules of 3.8 and 3.9 |
+| `ui/src/ui/ModelPicker.tsx` new, `ModelPicker.test.ts` new, `modelName.ts` new, `modelName.test.ts` new, `ui/src/app/place.ts` new, `place.test.ts` new, `screens/Agents.tsx` ext, `Agents.test.ts` new, `screens/Chat.tsx` ext, `Chat.test.ts` new, `screens/chatSession.ts` ext, `styles/ui.css` ext, `text/index.ts` ext, `text/index.test.ts` ext | U1 | feature 3 pickers, shared model short names, picker texts, provider-change clearing, drafts and return point |
+| `ui/src/pipeline/AgentPanel.tsx` new, `Board.tsx` ext, `Stages.tsx` ext, `layout.ts` ext, `layout.test.ts` ext, `board.css` ext, `stages.css` ext, `screens/Pipelines.tsx` ext, `screens/Ticket.tsx` ext, `screens/ticket/RunView.tsx` ext, `styles/app.css` ext, `app/shared.ts` ext, `api/client.ts` ext | U2 | feature 4 agent panel, model under each name, `run_model` reloads, draft restore and view return |
+| `ui/e2e/models.mjs` new, `ui/e2e/agent-panel.mjs` new, `.handoff/models/shots/`, `.handoff/agent-panel/shots/` | D | browser checks and screenshots for features 3 and 4 |
 | `external.py` new, `api/h_external.py` new, `tests/test_external.py` new | MCP-A | service requests table use, 3.13, 8.1 |
 | `entry.py` new, `mcp_stdio.py` new, `cli.py` ext, `pyproject.toml` ext, `tests/test_mcp_stdio.py` new | MCP-B | stdio MCP process and tools |
 | `ui/src/screens/Requests.tsx` new, `Requests.test.ts` new, `App.tsx` ext, `ProjectHome.tsx` ext, `Ticket.tsx` ext, `ui/src/text/index.ts` ext, `ui/e2e/requests.mjs` new | MCP-C | request cards, texts and browser check |
-| `README.md` ext, `docs/ARCHITECTURE.md` ext, `docs/STATUS.md` ext | MCP-D | external chats documentation |
+| `README.md` ext, `docs/ARCHITECTURE.md` ext, `docs/STATUS.md` ext | MCP-D, D | external chats documentation; features 3 and 4 model lists, picker, agent panel and run model documentation (`STATUS.md` belongs to the lead) |
 
 Handlers register with `@handler("ticket.create")` in their own module; `server.py` imports the list. So no two packages edit one dispatch table. A change to a file of another owner is a request to that owner, not an edit.
 

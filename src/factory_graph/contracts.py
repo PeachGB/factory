@@ -91,7 +91,7 @@ class RoleResult:
 class Progress:
     """One advisory progress event from a harness."""
     session_id: str
-    kind: Literal["tool", "text", "usage"]
+    kind: Literal["tool", "text", "usage", "model"]
     data: Mapping[str, Any]
 
 

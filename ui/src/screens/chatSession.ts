@@ -1,8 +1,6 @@
 /** Shared thread creation and ordered model/send work for the chat composer. */
-export function splitModel(ref: string): { provider: string; model: string } {
-  const cut = ref.indexOf("/");
-  return cut < 0 ? { provider: ref, model: "" } : { provider: ref.slice(0, cut), model: ref.slice(cut + 1) };
-}
+import { splitModel } from "../ui/modelName";
+export { splitModel };
 
 export function modelForProvider(provider: string, defaultModel: string): string {
   if (!provider) return "";

@@ -302,6 +302,55 @@ describe("merge ticket titles", () => {
   });
 });
 
+describe("models and agent panel copy", () => {
+  it("has both language texts for every key of both designs", () => {
+    const es = createText("es");
+    const en = createText("en");
+    const cases: [Parameters<typeof es.t>[0], string, string][] = [
+      ["modelChoose", "Elegí un modelo", "Choose a model"],
+      ["modelSearch", "Buscar o escribir un modelo", "Search or type a model"],
+      ["modelUse", "Usar \"{text}\"", "Use \"{text}\""],
+      ["modelNotListed", "No está en la lista del proveedor", "Not in the provider's list"],
+      ["modelLoading", "Pidiendo la lista…", "Getting the list…"],
+      ["modelRefresh", "Actualizar", "Refresh"],
+      ["modelFixed", "Lista fija: Claude Code no devolvió la suya.", "Fixed list: Claude Code did not return its own."],
+      ["modelMore", "Hay {n} más: escribí para filtrar", "{n} more: type to filter"],
+      ["modelTruncated", "La lista está recortada.", "The list is cut short."],
+      ["modelOld", "Lista de {ago}.", "List from {ago}."],
+      ["modelRowsIncomplete", "Elegí un modelo en cada fila", "Choose a model in every row"],
+      ["modelNoKey", "Falta la key de este proveedor. Cargala en Ajustes o escribí el modelo.", "This provider has no key. Add it in Settings or type the model."],
+      ["modelRefused", "El proveedor rechazó la key. Revisala en Ajustes.", "The provider refused the key. Check it in Settings."],
+      ["modelUnreachable", "No se pudo contactar al proveedor. Podés escribir el modelo.", "Could not reach the provider. You can type the model."],
+      ["modelTimeout", "El proveedor tardó demasiado. Podés escribir el modelo.", "The provider took too long. You can type the model."],
+      ["modelBadReply", "El proveedor devolvió algo que no es una lista de modelos.", "The provider returned something that is not a model list."],
+      ["modelNotOffered", "Este proveedor no ofrece una lista. Escribí el modelo.", "This provider offers no list. Type the model."],
+      ["modelAddress", "La dirección del proveedor no es segura: tiene que ser https.", "The provider's address is not safe: it must be https."],
+      ["panelAria", "Detalle de {name}", "Details of {name}"],
+      ["panelEdit", "Editar en Agentes", "Edit in Agents"],
+      ["panelFallback", "si no está disponible el anterior", "if the previous one is unavailable"],
+      ["panelEscalation", "Refuerzo, después de {n} rechazos", "Backup, after {n} rejections"],
+      ["panelAccessHint", "El tope lo pone el rol.", "The role sets the ceiling."],
+      ["panelInstructions", "Instrucciones que recibe", "Instructions it receives"],
+      ["panelNoSkills", "Sin skills", "No skills"],
+      ["panelSkillGone", "{id} (ya no existe)", "{id} (no longer exists)"],
+      ["panelMixed", "Modelos y esfuerzo: los que el agente tiene ahora. Permisos, instrucciones y skills: los del comienzo de este ticket.", "Models and effort: what the agent has now. Permissions, instructions and skills: from the start of this ticket."],
+      ["panelLastOutput", "Última entrega", "Last output"],
+      ["panelNoOutput", "Todavía no entregó nada.", "Nothing delivered yet."],
+      ["panelFindingsOne", "observación", "finding"],
+      ["panelFindingsMany", "observaciones", "findings"],
+      ["panelSeeActivity", "Ver la actividad", "See the activity"],
+      ["draftRestored", "Recuperamos tus cambios sin guardar.", "Your unsaved changes were restored."],
+      ["draftDiscard", "Descartar", "Discard"],
+      ["backToPipeline", "Volver al pipeline", "Back to the pipeline"],
+      ["backToTicket", "Volver al ticket", "Back to the ticket"],
+    ];
+    for (const [key, expectedEs, expectedEn] of cases) {
+      expect(es.t(key), `es ${key}`).toBe(expectedEs);
+      expect(en.t(key), `en ${key}`).toBe(expectedEn);
+    }
+  });
+});
+
 describe("error copy", () => {
   it("translates bridge errors in both languages", () => {
     const es = createText("es");

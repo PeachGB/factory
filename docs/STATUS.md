@@ -21,6 +21,7 @@ Every part below ended with an independent ACCEPT. Most were rejected at least o
 | Arch package and service start | `rev-arch.md` | Clean `makepkg`; run at its real `/usr` paths in a sandbox |
 | Merge the user's own local branches, and the new merge step of every ticket | `merge-branches/sec-3.md`, `merge-branches/rev-3.md`, both round 7 | General and security reviews with reproductions; thousands of random merges compared with plain git; QA in Chromium with the demo harness |
 | MCP server for chats outside the app: requests that the user confirms | `mcp/sec-1.md`, `mcp/rev-1.md` | General and security reviews; QA with an installed copy, real Claude Code and Codex clients with throwaway configurations |
+| Model lists from each provider, the agent panel, and the model under each agent's name | `models/sec-1.md`, `models/rev-1.md` | General and security reviews; browser scripts with fake providers (`ui/e2e/models.mjs`, `agent-panel.mjs`); real lists from OpenCode Go and Claude Code |
 
 QA clicked these for real in the native window: add project, "Probar", merge apply, import apply, save an agent, and more than 20
 desktop notifications (dunst). Its report is `~/.cache/factory-graph-qa/report.md`. Screens changed after c21b9ec (chat proposals,
@@ -43,6 +44,8 @@ OpenCode Go. Claude Code as builder was one single role call, not a ticket.
 - A branch merge with real models, or in the native window: only the demo harness and Chromium.
 - The project chat was tested with real models (glm-5.3 and Claude Haiku, 28 Dec 2026) up to a ticket created and a change requested
   from its buttons, in Chromium. Not tested: what the agents then do with them, and the native window.
+- The model list of the Anthropic API with a real key, and the model list and agent panel in the native window.
+- The model shown under an agent when a real provider reaches its limit: only with the demo harness.
 - The MCP server with a real model that calls its tools, with OpenCode as the client, and its cards in the native window.
 
 ## Known limits, deferred on purpose
@@ -106,6 +109,19 @@ App and service:
 - The project page lists at most 200 tickets, with no way to reach the rest.
 - A chat proposal decided in another client keeps its buttons if it is older than the newest 100 messages; pressing one gives a clear
   error.
+- After a save conflict the pipeline editor says to open it again to see the current version, but that brings the draft back: the
+  current version appears with "Descartar", and it is the one read when the editor was opened. Saving over a newer one is refused.
+- If two providers of one agent offer a model with the same name, the hover text can name the wrong one of the two.
+- What is typed for a ticket's question is kept until the window closes, not after. After cancel and retry, or in a
+  repeated "no provider available" question, the old unsent text can show again; it is never sent by itself.
+- In the pipeline editor the red return lines are drawn over their own labels.
+- Claude Code reports `opus` and not a version, so an agent set to `opus` shows "Opus" without a number.
+- A model list request has no upper limit in time if the provider sends its answer very slowly, or endless "100 Continue" answers: then
+  it keeps one processor core busy until the provider closes or the service restarts. Only a provider that the user added can do it.
+- Smaller points of the model lists (`models/sec-1.md`): if a provider's address and key are both replaced within the instant between
+  reading one and the other, the new key goes to the old address; the HTTP library would log a provider's status line at log level
+  INFO, which the service does not use; a very long list (270,000 names) costs a few seconds of processor before it is cut at 2,000.
+- The one-second wait of the chat's buttons has no automatic test; it was measured by hand in Chromium.
 - If a change confirmed in the chat ends up in a new ticket, the chat still names the old one; the new one is in its ticket list.
 - The chat reads every change that a ticket has waiting, with no limit on how many.
 - Some texts from the service are still in English ("abandoned by user").

@@ -1,13 +1,16 @@
 .board { position: relative; flex: 1; min-width: 0; min-height: 0; border: 1px solid var(--line-2); border-radius: 10px; background: var(--sheet); overflow: hidden; }
+.board-flow { width: 100%; height: 100%; }
 .board .react-flow { background: transparent; user-select: none; }
 .board .react-flow__attribution { background: transparent; }
 .board .react-flow__attribution a { color: var(--ink-2); }
-.bp { position: relative; width: 98px; height: 92px; display: flex; flex-direction: column; align-items: center; justify-content: flex-end; gap: 4px; border-radius: 9px; padding-bottom: 3px; cursor: pointer; }
-.bp::before { content: ""; position: absolute; inset: 0; border-radius: 9px; border: 2px solid transparent; pointer-events: none; }
+.bp { position: relative; width: 98px; height: 92px; display: flex; flex-direction: column; align-items: center; justify-content: flex-end; gap: 3px; border-radius: 9px; padding-bottom: 3px; cursor: pointer; }
+.bp::before { content: ""; position: absolute; inset: 0; z-index: 0; border-radius: 9px; border: 2px solid transparent; pointer-events: none; }
 .bp-optional .role-icon { opacity: 0.62; }
-.bp-name { font-size: 12.5px; line-height: 1.3; font-weight: 660; background: var(--sheet-2); color: var(--ink); border: 1px solid var(--line); padding: 1px 7px; border-radius: 4px; max-width: 100%; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
-.bp-note { position: absolute; top: 100%; font-size: 11px; color: var(--ink-2); white-space: nowrap; }
-.bp-plate { display: grid; place-items: center; width: 46px; height: 46px; margin-bottom: 4px; border-radius: 9px; background: var(--sheet-2); color: var(--ink); border: 1px solid var(--line-2); }
+.bp-name { position: relative; z-index: 1; font-size: 12.5px; line-height: 1.3; font-weight: 660; background: var(--sheet-2); color: var(--ink); border: 1px solid var(--line); padding: 1px 7px; border-radius: 4px; max-width: 100%; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.bp-sub { position: relative; z-index: 1; display: block; max-width: 90px; height: 13px; line-height: 13px; font-size: 11px; color: var(--ink-2); text-align: center; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.bp > .role-icon { z-index: 1; }
+.bp-note { position: absolute; top: 100%; z-index: 1; font-size: 11px; color: var(--ink-2); white-space: nowrap; }
+.bp-plate { position: relative; z-index: 1; display: grid; place-items: center; width: 46px; height: 46px; margin-bottom: 4px; border-radius: 9px; background: var(--sheet-2); color: var(--ink); border: 1px solid var(--line-2); }
 .bp:hover::before { border-color: var(--blue); }
 .bp-selected::before, .bp-group.bp-selected { border-color: var(--blue) !important; background: var(--blue-wash); }
 .bp-warn::before { border-color: var(--run); }

@@ -7,10 +7,19 @@ import { useText, visible } from "../text";
 import { Icon } from "../ui/Icon";
 import { RoleIcon } from "../ui/RoleIcon";
 import { applyDecidedProposals, mergeChatMessages, rememberMessages } from "./chatHistory";
-import { ChatCoordinator, hasGenerating, modelForProvider, splitModel } from "./chatSession";
+import { ChatCoordinator, hasGenerating, modelForProvider } from "./chatSession";
 import { Button, Tag, TextField } from "../ui/kit";
 import { Confirm, ErrorNote, Loaded, Skeleton } from "../ui/kit-extra";
+import { ModelPicker } from "../ui/ModelPicker";
+import { splitModel } from "../ui/modelName";
 import { ModelText } from "../ui/ModelText";
+import { useStill } from "../ui/useStill";
+
+export function modelPick(ref: string, currentProvider: string, defaultModel: string): { provider: string; model: string; save: boolean } {
+  const next = splitModel(ref);
+  const model = next.provider !== currentProvider ? modelForProvider(next.provider, defaultModel) : next.model;
+  return { provider: next.provider, model, save: model !== "" };
+}
 
 export function Chat({ project }: { project: Project }) {
   const { t, dateTime } = useText();
@@ -76,11 +85,11 @@ export function Chat({ project }: { project: Project }) {
   const saveModel = (nextProvider: string, nextModel: string, reset = false) => {
     void modelAct.run(() => coordinator.current!.saveModel(nextProvider, nextModel, reset));
   };
-  const changeProvider = (nextProvider: string) => {
-    setProvider(nextProvider);
-    const nextModel = modelForProvider(nextProvider, defaultModel);
-    setModelName(nextModel);
-    if (nextModel) saveModel(nextProvider, nextModel);
+  const pickModel = (ref: string) => {
+    const next = modelPick(ref, provider, defaultModel);
+    setProvider(next.provider);
+    setModelName(next.model);
+    if (next.save) saveModel(next.provider, next.model);
   };
   const archive = () => {
     if (!current) return;
@@ -123,16 +132,9 @@ export function Chat({ project }: { project: Project }) {
       <div className="chat-model">
         <span className="field-label">{t("chatModelLabel")}</span>
         <div className="row" style={{ flexWrap: "wrap", gap: 6 }}>
-          <select className="select" style={{ width: 185 }} aria-label={t("chatModelProvider")} value={provider}
-            onChange={(e) => changeProvider(e.target.value)}>
-            {!providers.some((p) => p.id === provider) && provider && <option value={provider}>{provider}</option>}
-            {providers.map((p) => <option key={p.id} value={p.id}>{providerLabel(p.id)}</option>)}
-          </select>
-          <input className="input mono" style={{ width: 140 }} aria-label={t("chatModelName")} spellCheck={false}
-            placeholder={provider === "claude-code" ? t("modelPlaceholderClaude") : t("modelPlaceholder")}
-            value={modelName} onChange={(e) => setModelName(e.target.value)}
-            onBlur={() => { if (`${provider}/${modelName.trim()}` !== effectiveModel) saveModel(provider, modelName); }}
-            onKeyDown={(e) => { if (e.key === "Enter") { e.preventDefault(); saveModel(provider, modelName); } }} />
+          <ModelPicker value={provider ? `${provider}/${modelName}` : ""} providers={providers} n={1}
+            providerAria={t("chatModelProvider")} modelAria={t("chatModelName")}
+            optionLabel={(p) => providerLabel(p.id)} onChange={pickModel} />
           {currentInfo?.model && <Button small kind="quiet" onClick={() => saveModel(provider, "", true)}>{t("chatModelReset")}</Button>}
           {provider && providerOff(provider) && <Tag tone="bad" icon="key">{t("chatModelUnavailable")}</Tag>}
         </div>
@@ -160,6 +162,8 @@ function Thread({ project, thread, text, setText, submit, sendBusy, sent, modelR
   const [olderError, setOlderError] = useState<ApiError | null>(null);
   const act = useAction();
   const box = useRef<HTMLDivElement>(null);
+  const lines = useRef<HTMLDivElement>(null);
+  const still = useStill(lines);
   const stick = useRef(true);
   const prepend = useRef<{ height: number; top: number } | null>(null);
   const alive = useRef(true);
@@ -218,6 +222,7 @@ function Thread({ project, thread, text, setText, submit, sendBusy, sent, modelR
           stick.current = target.scrollHeight - target.scrollTop - target.clientHeight < 40;
           if (target.scrollTop < 40 && canOlder && !loadingOlder) loadOlder();
         }}>
+        <div className="chat-lines-in" ref={lines}>
         {!messages.length && !query.loading && !older.length && (
           <div className="chat-hello">
             <RoleIcon role="chat" size={56} />
@@ -228,10 +233,11 @@ function Thread({ project, thread, text, setText, submit, sendBusy, sent, modelR
         {query.loading && !messages.length && <Skeleton lines={3} />}
         {loadingOlder && <p className="muted small" role="status">{t("chatLoadingOlder")}</p>}
         {olderError && <ErrorNote error={olderError} retry={loadOlder} />}
-        {messages.map((m) => <Message key={m.id} m={m} project={project} onDecided={rememberDecided} />)}
-        {thinking && <p className="row muted small" role="status"><Icon name="spin" />{t("chatThinking")}<Button kind="quiet" small onClick={() => stop(job!.id)}>{t("chatStop")}</Button></p>}
+        {messages.map((m) => <Message key={m.id} m={m} project={project} still={still} onDecided={rememberDecided} />)}
+        {thinking && <p className="row muted small" role="status"><Icon name="spin" />{t("chatThinking")}<Button kind="quiet" small disabled={!still} onClick={() => stop(job!.id)}>{t("chatStop")}</Button></p>}
         {job?.state === "failed" && <div className="notice notice-bad"><Icon name="warn" /><span className="grow wrap-anywhere small">{t("chatFailed")} {backendText(job.error ?? "")}</span>{lastUser && <Button small busy={sendBusy} onClick={() => submit(lastUser.text)}>{t("retry")}</Button>}</div>}
         <ErrorNote error={act.error} />
+        </div>
       </div>
       <form className="chat-form" onSubmit={(e) => { e.preventDefault(); if (text.trim() && modelReady && !thinking && !sendBusy) submit(); }}>
         <textarea className="textarea" aria-label={t("chatMessageAria")} rows={2} placeholder={t("chatMessagePlaceholder")} value={text} maxLength={30000} onChange={(e) => setText(e.target.value)}
@@ -242,18 +248,18 @@ function Thread({ project, thread, text, setText, submit, sendBusy, sent, modelR
   );
 }
 
-function Message({ m, project, onDecided }: { m: ChatMessage; project: Project; onDecided: (proposal: Proposal) => void }) {
+function Message({ m, project, still, onDecided }: { m: ChatMessage; project: Project; still: boolean; onDecided: (proposal: Proposal) => void }) {
   const { t } = useText();
   return (
     <article className={`message message-${m.author}`}>
       <span className="sr-only">{m.author === "user" ? t("chatYou") : t("chatFactory")}</span>
       {m.author === "user" ? <p className="wrap-anywhere selectable" style={{ whiteSpace: "pre-wrap" }}>{m.text}</p> : <ModelText>{m.text}</ModelText>}
-      {m.proposals.map((p) => <ProposalCard key={p.id} p={p} project={project} onDecided={onDecided} />)}
+      {m.proposals.map((p) => <ProposalCard key={p.id} p={p} project={project} still={still} onDecided={onDecided} />)}
     </article>
   );
 }
 
-function ProposalCard({ p, project, onDecided }: { p: Proposal; project: Project; onDecided: (proposal: Proposal) => void }) {
+function ProposalCard({ p, project, still, onDecided }: { p: Proposal; project: Project; still: boolean; onDecided: (proposal: Proposal) => void }) {
   const { t, priorityName, templateName, ticketTitle } = useText();
   const act = useAction();
   const params = p.params as { title?: string; template?: string; priority?: string; fields?: Record<string, unknown>; assumptions?: string[]; text?: string; id?: string; start?: boolean; now?: boolean };
@@ -300,14 +306,14 @@ function ProposalCard({ p, project, onDecided }: { p: Proposal; project: Project
     <section className="proposal" aria-label={what(p.kind)[0]}>
       <h3>{what(p.kind)[0]}</h3>
       {params.id && <p className="wrap-anywhere">«{target.data ? visible(ticketTitle(target.data.ticket.title, target.data.ticket.kind)) : params.id}»</p>}
-      {params.title !== undefined && (pending ? <TextField label={t("proposalTitleLabel")} value={title} onChange={(e) => setTitle(e.target.value)} /> : <p><strong className="wrap-anywhere">{params.title}</strong></p>)}
+      {params.title !== undefined && (pending ? <TextField label={t("proposalTitleLabel")} value={title} onChange={(e) => setTitle(e.target.value)} hint={visible(title) !== title ? <span className="wrap-anywhere">{visible(title)}</span> : undefined} /> : <p><strong className="wrap-anywhere">{visible(params.title)}</strong></p>)}
       <p className="small muted">{stateText}</p>
-      {params.text && <p className="well wrap-anywhere">{params.text}</p>}
+      {params.text && <p className="well wrap-anywhere">{visible(params.text)}</p>}
       {Object.entries(params.fields ?? {}).map(([k, v]) => (Array.isArray(v) ? v.length > 0 : !!v) && (
         <div key={k}><p className="field-label">{fieldLabel(k)}</p>{Array.isArray(v) ? <ul className="bullets">{v.map((x, i) => <li key={i} className="wrap-anywhere">{visible(String(x))}</li>)}</ul> : <p className="wrap-anywhere" style={{ whiteSpace: "pre-wrap" }}>{visible(String(v))}</p>}</div>
       ))}
-      {!!params.assumptions?.length && <div><p className="field-label">{t("proposalAssumptions")}</p><ul className="bullets">{params.assumptions.map((a, i) => <li key={i}>{a}</li>)}</ul></div>}
-      {pending ? <div className="row"><Button small kind="primary" busy={act.busy} onClick={confirm}>{what(p.kind)[1]}</Button><Button small kind="quiet" disabled={act.busy} onClick={dismiss}>{t("proposalDismiss")}</Button></div>
+      {!!params.assumptions?.length && <div><p className="field-label">{t("proposalAssumptions")}</p><ul className="bullets">{params.assumptions.map((a, i) => <li key={i} className="wrap-anywhere">{visible(a)}</li>)}</ul></div>}
+      {pending ? <div className="row"><Button small kind="primary" busy={act.busy} disabled={!still} onClick={confirm}>{what(p.kind)[1]}</Button><Button small kind="quiet" disabled={act.busy || !still} onClick={dismiss}>{t("proposalDismiss")}</Button></div>
         : p.state === "confirmed" ? <p className="row"><Tag tone="ok" icon="check">{t("proposalDone")}</Tag>{madeId && <a href={format({ at: "ticket", project: project.doc.id, ticket: madeId })}>{t("viewTicket")}</a>}</p>
         : <Tag icon="cross">{t("proposalDiscarded")}</Tag>}
       <ErrorNote error={act.error} />

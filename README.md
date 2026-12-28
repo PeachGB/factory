@@ -143,6 +143,26 @@ ant auth login   # or set ANTHROPIC_API_KEY, ant CLI: https://platform.claude.co
 
 To use the `ant` login instead of a key, also set `credentials = "sdk"` under `[providers.anthropic]`.
 
+### Choosing a model from the app
+
+Model fields in **Agents** (models and escalation) and **Chat** are searchable pickers. Their lists come from the configured providers: openai-kind providers list `/models`, anthropic-kind providers list `/v1/models?limit=1000`, and Claude Code asks the installed `claude` command for its supported models. A list is kept in memory for 10 minutes; **Actualizar** / **Refresh** asks again, and saving or removing a provider or changing its key clears the cache.
+
+Opening the dropdown asks that provider for its list: an API provider is contacted with its stored key, while Claude Code is asked through the local `claude` command. Opening Agents, Chat or Settings does not contact any provider, and an API provider with no stored key is never contacted.
+
+For an API provider without a key, the picker says the key is missing and sends nothing. If the provider refuses the key, cannot be reached, times out, returns something that is not a model list, or its address is not safe, the picker shows the problem and still lets you type a model. If an earlier list was already fetched in this service session, it stays visible with its age and the problem. The **Actualizar** button retries.
+
+For Claude Code, if the CLI fails or is not installed, the picker shows a fixed list instead: `opus`, `sonnet`, `haiku`, `fable`, `claude-opus-5-6`, `claude-sonnet-5-6`, `claude-haiku-5-5`, `claude-fable-5-2`, with a notice that the list is fixed.
+
+To use a model that is not in the list, choose the provider and type its id in the search box (non-empty, no spaces). When the text is valid and not already listed, the last row is **Usar "…"** / **Use "…"**; choose it with a click or by moving to it and pressing Enter. A saved model missing from the provider's list stays selected in the first row and is never replaced on its own. Changing the provider empties the model; in Chat, going back to the chat agent's own provider selects its model again. In Agents, **Guardar** / **Save** stays disabled until every model row is complete.
+
+### Agent details and the model under each name
+
+Selecting an agent in the pipeline editor, or a stage in a ticket, opens the agent panel. It shows the agent's icon and role, description, models in order (from the second one, "si no está disponible" / "if the previous one is unavailable"), escalation for write agents, effort, permissions with the role ceiling, skills (a missing skill keeps its id and says it no longer exists), the last run state, model, duration and output in a ticket, and a link to edit the agent or see its activity. Instructions are fetched only when you open **Instrucciones que recibe** / **Instructions it receives**. For a claimed ticket, models and effort are the agent's current values, while permissions, instructions and skills are the copies frozen when the ticket started; the panel says so.
+
+Stage names in a ticket and agent names in the editor show a short model name underneath: the first configured model before the node runs, the model actually running as soon as a fallback, escalation or resume starts, and the final model when the run ends. Hover for the full `provider/model` reference. A Claude Code alias such as `claude-code/opus` shows **Opus** without a version, because the alias is what was requested; a pinned id such as `claude-code/claude-opus-5-6` shows **Opus 5.6**. If a run has no recorded model, the line stays empty rather than showing a configured model that did not run.
+
+Going from a pipeline to **Editar en Agentes** / **Edit in Agents** and back keeps the unsaved draft, the selected node and the zoom; the back button returns to the pipeline or ticket. The draft is removed after saving or discarding it.
+
 ## Use
 
 ```sh

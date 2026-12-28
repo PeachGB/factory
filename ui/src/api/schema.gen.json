@@ -230,6 +230,48 @@
       "title": "AgentGetResult",
       "type": "object"
     },
+    "AgentInstructionsParams": {
+      "additionalProperties": false,
+      "properties": {
+        "id": {
+          "pattern": "^[a-z][a-z0-9-]{0,31}$",
+          "title": "Id",
+          "type": "string"
+        },
+        "pipeline_hash": {
+          "anyOf": [
+            {
+              "pattern": "^[0-9a-f]{64}$",
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Pipeline Hash"
+        }
+      },
+      "required": [
+        "id"
+      ],
+      "title": "AgentInstructionsParams",
+      "type": "object"
+    },
+    "AgentInstructionsResult": {
+      "additionalProperties": false,
+      "properties": {
+        "text": {
+          "title": "Text",
+          "type": "string"
+        }
+      },
+      "required": [
+        "text"
+      ],
+      "title": "AgentInstructionsResult",
+      "type": "object"
+    },
     "AgentListParams": {
       "additionalProperties": false,
       "properties": {},
@@ -2193,7 +2235,8 @@
             "priority",
             "started",
             "interrupted",
-            "warning"
+            "warning",
+            "run_model"
           ],
           "title": "Kind",
           "type": "string"
@@ -6464,6 +6507,118 @@
       "title": "ProviderListResult",
       "type": "object"
     },
+    "ProviderModel": {
+      "additionalProperties": false,
+      "properties": {
+        "detail": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Detail"
+        },
+        "id": {
+          "title": "Id",
+          "type": "string"
+        }
+      },
+      "required": [
+        "id"
+      ],
+      "title": "ProviderModel",
+      "type": "object"
+    },
+    "ProviderModelsParams": {
+      "additionalProperties": false,
+      "properties": {
+        "id": {
+          "pattern": "^[a-z][a-z0-9-]{0,31}$",
+          "title": "Id",
+          "type": "string"
+        },
+        "refresh": {
+          "default": false,
+          "title": "Refresh",
+          "type": "boolean"
+        }
+      },
+      "required": [
+        "id"
+      ],
+      "title": "ProviderModelsParams",
+      "type": "object"
+    },
+    "ProviderModelsResult": {
+      "additionalProperties": false,
+      "properties": {
+        "fetched_at": {
+          "anyOf": [
+            {
+              "pattern": "^\\d{4}-\\d{2}-\\d{2}T\\d{2}:\\d{2}:\\d{2}(?:\\.\\d{6})?(?:\\+00:00|Z)$",
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Fetched At"
+        },
+        "models": {
+          "items": {
+            "$ref": "#/$defs/ProviderModel"
+          },
+          "title": "Models",
+          "type": "array"
+        },
+        "problem": {
+          "anyOf": [
+            {
+              "enum": [
+                "no_key",
+                "refused",
+                "unreachable",
+                "timeout",
+                "bad_reply",
+                "not_offered",
+                "address"
+              ],
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Problem"
+        },
+        "source": {
+          "enum": [
+            "live",
+            "fixed",
+            "none"
+          ],
+          "title": "Source",
+          "type": "string"
+        },
+        "truncated": {
+          "title": "Truncated",
+          "type": "boolean"
+        }
+      },
+      "required": [
+        "models",
+        "source",
+        "truncated"
+      ],
+      "title": "ProviderModelsResult",
+      "type": "object"
+    },
     "ProviderRemoveParams": {
       "additionalProperties": false,
       "properties": {
@@ -7373,6 +7528,20 @@
         "usage"
       ],
       "title": "RunGetResult",
+      "type": "object"
+    },
+    "RunModelEventData": {
+      "additionalProperties": false,
+      "properties": {
+        "model": {
+          "title": "Model",
+          "type": "string"
+        }
+      },
+      "required": [
+        "model"
+      ],
+      "title": "RunModelEventData",
       "type": "object"
     },
     "SavedDoc": {
@@ -11317,6 +11486,9 @@
     "run_finished": {
       "$ref": "#/$defs/Run"
     },
+    "run_model": {
+      "$ref": "#/$defs/RunModelEventData"
+    },
     "run_started": {
       "$ref": "#/$defs/Run"
     },
@@ -11374,6 +11546,18 @@
       },
       "result": {
         "$ref": "#/$defs/AgentGetResult"
+      }
+    },
+    "agent.instructions": {
+      "errors": [
+        "NOT_FOUND"
+      ],
+      "mutates": false,
+      "params": {
+        "$ref": "#/$defs/AgentInstructionsParams"
+      },
+      "result": {
+        "$ref": "#/$defs/AgentInstructionsResult"
       }
     },
     "agent.list": {
@@ -11952,6 +12136,18 @@
       },
       "result": {
         "$ref": "#/$defs/ProviderListResult"
+      }
+    },
+    "provider.models": {
+      "errors": [
+        "NOT_FOUND"
+      ],
+      "mutates": false,
+      "params": {
+        "$ref": "#/$defs/ProviderModelsParams"
+      },
+      "result": {
+        "$ref": "#/$defs/ProviderModelsResult"
       }
     },
     "provider.remove": {

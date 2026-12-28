@@ -1,4 +1,5 @@
 import type { AgentDoc, PipelineDoc, Run, Ticket } from "../api/types.gen";
+import { modelName } from "../ui/modelName";
 
 type Node = PipelineDoc["nodes"][number];
 export type Slot = { id: string; type: Node["type"]; agent?: AgentDoc | undefined; label: string; optional: boolean };
@@ -70,3 +71,23 @@ export function slotStates(all: Stage[], ticket: Pick<Ticket, "state" | "stage" 
 }
 
 export const rejected = (run: Run) => run.output?.verdict === "reject" || run.output?.passed === false;
+
+export type SlotModel = { short: string; full: string };
+
+/** The model shown under an agent stage: from its last run in this attempt, or its first configured one before it runs. */
+export function slotModel(slot: { id: string; type: string; agent?: { models: string[] } | undefined }, runs: Run[]): SlotModel | null {
+  if (slot.type !== "agent") return null;
+  const last = runs.filter((run) => run.node === slot.id).at(-1);
+  if (last) {
+    if (last.model) {
+      const usage = [...last.usage].reverse().find((u) => u.model === last.model || u.model.endsWith(`/${last.model}`));
+      const full = usage?.model ?? slot.agent?.models.find((m) => m === last.model || m.endsWith(`/${last.model}`)) ?? last.model;
+      return { short: modelName(full), full };
+    }
+    const usage = last.usage.at(-1);
+    if (usage?.model) return { short: modelName(usage.model), full: usage.model };
+    return { short: "", full: "" };
+  }
+  const first = slot.agent?.models[0];
+  return first ? { short: modelName(first), full: first } : { short: "", full: "" };
+}

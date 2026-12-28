@@ -827,7 +827,8 @@ def test_protocol_row11_parse_errors_keep_reading(
     for raw in raws:
         client.proc.send_raw(raw)
         reply = client.proc.recv_json()
-        assert reply["error"]["code"] == -32700
+        # Python 3.14 can parse the deep list; then it is JSON, but not a request.
+        assert reply["error"]["code"] in ((-32700, -32600) if raw is deep else (-32700,))
         assert "id" not in reply
     reply = client.request("tools/list")
     assert "tools" in reply["result"]

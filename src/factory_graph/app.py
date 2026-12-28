@@ -431,6 +431,7 @@ class App:
             redact=self.secrets.redact,
             down_until=self._shared_down,
             clock=self._clock,
+            progress=self._progress,
         )
 
     def _validate_access(self) -> None:
