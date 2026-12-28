@@ -2,13 +2,13 @@ import type { AgentDoc, PipelineDoc, Run, Ticket } from "../api/types.gen";
 
 type Node = PipelineDoc["nodes"][number];
 export type Slot = { id: string; type: Node["type"]; agent?: AgentDoc | undefined; label: string; optional: boolean };
-/** One steel bar of the table. The members of a parallel group share a bar, because they play at the same time. */
-export type Bar = { id: string; slots: Slot[]; group: boolean };
+/** One stage of the pipeline. The members of a parallel group share a stage because they run at the same time. */
+export type Stage = { id: string; slots: Slot[]; group: boolean };
 
 const AHEAD = new Set(["ok", "accept", "pass", "yes", "no", "answered", "approved", "clean"]);
 
-/** Bars in the order the ball travels: the longest way from the entry, ignoring the edges that send work back. */
-export function bars(doc: PipelineDoc, agents: Record<string, AgentDoc>, name: (node: Node) => string): Bar[] {
+/** Stages in execution order: the longest way from the entry, ignoring the edges that send work back. */
+export function stages(doc: PipelineDoc, agents: Record<string, AgentDoc>, name: (node: Node) => string): Stage[] {
   const members = new Map<string, Node[]>();
   const tops: Node[] = [];
   for (const node of doc.nodes) {
@@ -46,8 +46,8 @@ export function currentRuns(ticket: Pick<Ticket, "generation">, runs: Run[]): Ru
   return runs.filter((run) => run.generation === ticket.generation);
 }
 
-/** What each piece shows, from the runs of the current attempt and the place of the ticket. */
-export function slotStates(all: Bar[], ticket: Pick<Ticket, "state" | "stage" | "generation" | "question">, runs: Run[]): Record<string, SlotState> {
+/** What each stage shows, from the runs of the current attempt and the place of the ticket. */
+export function slotStates(all: Stage[], ticket: Pick<Ticket, "state" | "stage" | "generation" | "question">, runs: Run[]): Record<string, SlotState> {
   const last = new Map<string, Run>();
   for (const run of currentRuns(ticket, runs)) last.set(run.node, run);
   const place = (id: string) => all.findIndex((bar) => bar.slots.some((s) => s.id === id));

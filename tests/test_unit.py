@@ -10,6 +10,12 @@ import pytest
 from factory_graph import unit
 
 
+@pytest.fixture(autouse=True)
+def _ignore_host_packaged_unit(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Tests must not depend on whether this machine installed the package."""
+    monkeypatch.setattr(unit, "PACKAGED_UNIT_PATH", tmp_path / "no-packaged.service")
+
+
 def _fake_systemctl(
     tmp_path: Path, *, fragment: str = "", show_rc: int = 0,
     enabled: str = "enabled", enabled_rc: int = 0,

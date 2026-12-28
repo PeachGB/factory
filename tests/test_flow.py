@@ -1,6 +1,7 @@
 """The whole thing as the desktop app sees it: the real service, workers, git and sandbox; only the model is fake."""
 from __future__ import annotations
 
+import json
 import os
 import signal
 import subprocess
@@ -35,7 +36,8 @@ def commit(repo: Path, name: str, text: str) -> str:
 class Flow:
     """A service with one repo, and the calls the app makes."""
 
-    def __init__(self, tmp: Path) -> None:
+    def __init__(self, tmp: Path, *, harness: str = "demo", extra_env: dict[str, str] | None = None) -> None:
+        self.harness = harness
         self.repo = tmp / "web"
         self.repo.mkdir()
         git(self.repo, "init", "-q", "-b", "main")
@@ -47,6 +49,7 @@ class Flow:
             "XDG_CONFIG_HOME": str(tmp / "config"), "XDG_RUNTIME_DIR": str(tmp / "run"),
             "FACTORY_GRAPH_DEMO_DELAY_MS": "5",
         }
+        self.env.update(extra_env or {})
         for name in ("home", "config"):
             (tmp / name).mkdir()
         (tmp / "run").mkdir(mode=0o700)
@@ -58,7 +61,7 @@ class Flow:
     def start(self) -> None:
         with self.log.open("ab") as log:
             self.service = subprocess.Popen(
-                [sys.executable, "-m", "factory_graph.cli", "--state-dir", str(self.state), "--harness", "demo",
+                [sys.executable, "-m", "factory_graph.cli", "--state-dir", str(self.state), "--harness", self.harness,
                  "serve", "--socket", str(self.socket)],
                 env=self.env, stdout=log, stderr=log,
             )
@@ -317,3 +320,84 @@ def test_cancel_after_interrupt(flow: Flow) -> None:
     flow.idle()
     time.sleep(1.5)
     assert flow("ticket.get", id=ticket)["ticket"]["state"] == "cancelled"
+
+
+def test_chat_history_and_model_choice_persist_and_the_job_uses_it(flow: Flow) -> None:
+    import sqlite3
+    project = flow.project(mode="manual")
+    pid = project["doc"]["id"]
+    thread = flow("chat.create", project_id=pid)["id"]
+    flow("chat.set_model", thread_id=thread, model="claude-code/sonnet")
+    flow("chat.send", thread_id=thread, text="Hola")
+
+    def latest_message() -> Any:
+        message = flow("chat.messages", thread_id=thread, limit=10)["messages"][-1]
+        return message if message["author"] == "factory" else None
+    flow.until(latest_message, "the answer")
+    with sqlite3.connect(flow.state / "queue.db") as conn:
+        row = conn.execute(
+            "SELECT usage_json FROM jobs WHERE kind = 'chat' ORDER BY rowid DESC LIMIT 1",
+        ).fetchone()
+    assert row is not None and json.loads(row[0])["model"] == "sonnet"
+
+    threads = flow("chat.threads", project_id=pid)["threads"]
+    assert threads[0]["id"] == thread and threads[0]["title"] == "Hola"
+    assert threads[0]["model"] == "claude-code/sonnet"
+
+    # The service restarts: history, title and model are still there.
+    flow.stop()
+    flow.start()
+    threads = flow("chat.threads", project_id=pid)["threads"]
+    assert threads[0]["id"] == thread and threads[0]["title"] == "Hola"
+    assert threads[0]["model"] == "claude-code/sonnet"
+    assert flow("chat.messages", thread_id=thread, limit=10)["messages"][-1]["text"]
+
+
+def _process_alive(pid: int) -> bool:
+    try:
+        os.kill(pid, 0)
+    except ProcessLookupError:
+        return False
+    except PermissionError:
+        return True
+    try:
+        stat = Path(f"/proc/{pid}/stat").read_text(encoding="utf-8")
+        if stat.rsplit(")", 1)[1].strip().startswith("Z"):
+            return False
+    except OSError:
+        return True
+    return True
+
+
+def test_chat_stop_kills_the_real_claude_model_process(tmp_path: Path) -> None:
+    bindir = tmp_path / "bin"
+    bindir.mkdir()
+    pid_file = tmp_path / "claude.pid"
+    claude = bindir / "claude"
+    claude.write_text(
+        "#!/bin/sh\n"
+        'if [ "$1" = "auth" ]; then echo \'{"loggedIn":true,"authMethod":"claude.ai"}\'; exit 0; fi\n'
+        'echo $$ > "' + str(pid_file) + '"\n'
+        "exec sleep 120\n",
+        encoding="utf-8",
+    )
+    claude.chmod(0o755)
+    (tmp_path / "claude-config").mkdir()
+    flow = Flow(tmp_path, harness="claude-code", extra_env={
+        "PATH": f"{bindir}:{os.environ['PATH']}",
+        "CLAUDE_CONFIG_DIR": str(tmp_path / "claude-config"),
+    })
+    try:
+        project = flow.project(mode="manual")
+        pid = project["doc"]["id"]
+        thread = flow("chat.create", project_id=pid)["id"]
+        flow("chat.set_model", thread_id=thread, model="claude-code/sonnet")
+        sent = flow("chat.send", thread_id=thread, text="Hola")
+        flow.until(pid_file.exists, "the fake claude process to start")
+        model_pid = int(pid_file.read_text(encoding="utf-8").strip())
+        assert _process_alive(model_pid)
+        cancelled = flow("job.cancel", id=sent["job_id"])
+        assert cancelled["state"] == "cancelled"
+        flow.until(lambda: not _process_alive(model_pid), "the model process to be killed", timeout=10)
+    finally:
+        flow.stop()

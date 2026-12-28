@@ -126,7 +126,7 @@ def test_export_pipeline_and_agent_include_modified_agents_and_skills(env: Env) 
     store.save_skill("s1", _skill(name="Git", body="Texto completo del skill."))
     build, build_hash, _, _ = store.get_agent("build")
     changed = build.model_copy(
-        update={"prompt": "Prompt propio.", "skills": ["s1"], "name": "Tano Custom"}
+        update={"prompt": "Prompt propio.", "skills": ["s1"], "name": "Builder Custom"}
     )
     store.save_agent(changed, base_hash=build_hash)
 
@@ -220,7 +220,7 @@ def test_preview_access_models_prompts_and_destinations(env: Env) -> None:
     qa = _agent_json(
         store,
         "qa",
-        name="Mili Learn",
+        name="QA Learn",
         access="read",
         models=["alt/new-model"],
         escalation=["alt/newer", "alt/second"],
@@ -1557,3 +1557,45 @@ def test_import_preview_property_no_silent_semantic_edits(env: Env) -> None:
         assert preview.models == []
         assert preview.escalations == []
         assert preview.unreadable_pipelines == []
+
+
+def test_imported_agent_with_legacy_look_and_personality_maps_description(env: Env) -> None:
+    store = env.store
+    legacy = _agent_json(store, "build")
+    legacy.pop("description")
+    legacy["look"] = {
+        "head": "square", "hair": "short", "gear": "helmet", "shirt": "plain",
+        "face": "smile", "skin": 2, "hairColor": 1, "colorA": 5, "colorB": 9,
+    }
+    legacy["personality"] = "Implementa y arregla el código."
+    content = _content(agents=[legacy])
+
+    preview = env.bundles.preview(content)
+    assert _errors(preview.issues) == []
+    env.bundles.apply(content, preview.preview_hash)
+    got, _digest, builtin, issues = store.get_agent("build")
+    assert builtin and _errors(issues) == []
+    assert got.description == "Implementa y arregla el código."
+    stored = json.loads((env.config_dir / "agents" / "build.json").read_text(encoding="utf-8"))
+    assert stored["description"] == "Implementa y arregla el código."
+    assert "look" not in stored and "personality" not in stored
+
+
+def test_imported_legacy_builtin_agent_migrates_old_name_and_description(env: Env) -> None:
+    store = env.store
+    legacy = _agent_json(store, "build")
+    legacy["name"] = "Tano"
+    legacy.pop("description")
+    legacy["personality"] = "Le gusta ver el código funcionando y lo arregla sin vueltas."
+    legacy["look"] = {"head": "square", "hair": "short", "gear": "helmet", "shirt": "stripes",
+                      "face": "moustache", "skin": 2, "hairColor": 1, "colorA": 5, "colorB": 9}
+    content = _content(agents=[legacy])
+    preview = env.bundles.preview(content)
+    assert _errors(preview.issues) == []
+    items = {(item.kind, item.id): item for item in preview.items}
+    assert items[("agent", "build")].name == "Builder"
+    env.bundles.apply(content, preview.preview_hash)
+    got, _digest, builtin, issues = store.get_agent("build")
+    assert builtin and _errors(issues) == []
+    assert got.name == "Builder"
+    assert got.description == "Implementa los cambios en el código y corrige lo que rechazan las revisiones."

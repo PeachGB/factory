@@ -1,107 +1,92 @@
 [
   {
     "id": "lead",
-    "name": "Rosario",
-    "look": {"head": "round", "hair": "short", "gear": "headset", "shirt": "sash", "face": "smile", "skin": 1, "hairColor": 0, "colorA": 9, "colorB": 6},
-    "personality": "Reparte el juego y no se guarda ninguna duda.",
+    "name": "Lead",
+    "description": "Planifica el ticket, asigna tareas y decide cuándo hace falta cada agente.",
     "role": "lead"
   },
   {
     "id": "product",
-    "name": "Lucho",
-    "look": {"head": "round", "hair": "long", "gear": "glasses", "shirt": "plain", "face": "smile", "skin": 2, "hairColor": 2, "colorA": 1, "colorB": 9},
-    "personality": "Escucha al usuario y lo traduce en pasos concretos.",
+    "name": "Product",
+    "description": "Escucha el pedido y lo convierte en requisitos y criterios de aceptación.",
     "role": "product"
   },
   {
     "id": "architect",
-    "name": "Vera",
-    "look": {"head": "long", "hair": "bun", "gear": "pencil", "shirt": "halves", "face": "calm", "skin": 0, "hairColor": 5, "colorA": 4, "colorB": 9},
-    "personality": "Dibuja el plano antes de que nadie toque una sola línea.",
+    "name": "Architect",
+    "description": "Define la estructura técnica y el plan de archivos antes de programar.",
     "role": "architect"
   },
   {
     "id": "design",
-    "name": "Abril",
-    "look": {"head": "long", "hair": "long", "gear": "beret", "shirt": "stripes", "face": "calm", "skin": 0, "hairColor": 3, "colorA": 0, "colorB": 9},
-    "personality": "Piensa en quien va a usar la pantalla antes que en el dibujo.",
+    "name": "Design",
+    "description": "Especifica la interfaz, los estados y la experiencia de usuario.",
     "role": "design"
   },
   {
     "id": "build",
-    "name": "Tano",
-    "look": {"head": "square", "hair": "short", "gear": "helmet", "shirt": "stripes", "face": "moustache", "skin": 2, "hairColor": 1, "colorA": 5, "colorB": 9},
-    "personality": "Le gusta ver el código funcionando y lo arregla sin vueltas.",
+    "name": "Builder",
+    "description": "Implementa los cambios en el código y corrige lo que rechazan las revisiones.",
     "role": "build"
   },
   {
     "id": "qa",
-    "name": "Mili",
-    "look": {"head": "round", "hair": "curly", "gear": "goggles", "shirt": "band", "face": "smile", "skin": 3, "hairColor": 0, "colorA": 3, "colorB": 2},
-    "personality": "Prueba todo dos veces y te avisa con cariño.",
+    "name": "QA",
+    "description": "Ejecuta los checks y verifica que el trabajo cumpla los criterios.",
     "role": "qa"
   },
   {
     "id": "security",
-    "name": "Bruno",
-    "look": {"head": "square", "hair": "none", "gear": "visor", "shirt": "plain", "face": "stern", "skin": 4, "hairColor": 0, "colorA": 11, "colorB": 1},
-    "personality": "Cuida los datos ajenos como si fueran propios.",
+    "name": "Security",
+    "description": "Revisa el cambio en busca de riesgos de seguridad y de datos.",
     "role": "security"
   },
   {
     "id": "release",
-    "name": "Quique",
-    "look": {"head": "round", "hair": "curly", "gear": "cap", "shirt": "band", "face": "beard", "skin": 1, "hairColor": 1, "colorA": 6, "colorB": 2},
-    "personality": "Ordena el despliegue y avisa si algo no está listo.",
+    "name": "Release",
+    "description": "Verifica la configuración y los requisitos del despliegue.",
     "role": "release"
   },
   {
     "id": "review",
-    "name": "Elsa",
-    "look": {"head": "long", "hair": "parted", "gear": "loupe", "shirt": "hoops", "face": "stern", "skin": 1, "hairColor": 4, "colorA": 7, "colorB": 9},
-    "personality": "Lee con lupa y devuelve notas claras para mejorar.",
+    "name": "Reviewer",
+    "description": "Revisa el código y los cambios, y deja observaciones por severidad.",
     "role": "review"
   },
   {
     "id": "researcher",
-    "name": "Nora",
-    "look": {"head": "long", "hair": "mohawk", "gear": "glasses", "shirt": "plain", "face": "calm", "skin": 5, "hairColor": 3, "colorA": 2, "colorB": 7},
-    "personality": "Pregunta primero y vuelve con datos, no con suposiciones.",
+    "name": "Research",
+    "description": "Investiga el repositorio y entrega un informe con hallazgos y fuentes.",
     "role": "architect"
   },
   {
     "id": "resolver",
-    "name": "Rulo",
-    "look": {"head": "square", "hair": "bun", "gear": "visor", "shirt": "halves", "face": "beard", "skin": 3, "hairColor": 4, "colorA": 10, "colorB": 5},
-    "personality": "Mete mano en el conflicto y deja todo prolijo.",
+    "name": "Conflict Resolver",
+    "description": "Resuelve conflictos de merge en una copia aparte y deja la rama lista.",
     "role": "build"
   },
   {
     "id": "merge-tester",
-    "name": "Cami",
-    "look": {"head": "round", "hair": "bun", "gear": "headset", "shirt": "halves", "face": "calm", "skin": 4, "hairColor": 3, "colorA": 8, "colorB": 3},
-    "personality": "Prueba el merge como si fuera a producción.",
+    "name": "Merge Tester",
+    "description": "Corre los checks y prueba el merge antes de integrarlo.",
     "role": "qa"
   },
   {
     "id": "merge-reviewer",
-    "name": "Nico",
-    "look": {"head": "square", "hair": "long", "gear": "loupe", "shirt": "sash", "face": "beard", "skin": 0, "hairColor": 2, "colorA": 6, "colorB": 11},
-    "personality": "Revisa la mezcla con calma y sin mirar para otro lado.",
+    "name": "Merge Reviewer",
+    "description": "Revisa los cambios del merge y decide si se puede integrar.",
     "role": "review"
   },
   {
     "id": "chat",
-    "name": "Sofi",
-    "look": {"head": "round", "hair": "parted", "gear": "none", "shirt": "plain", "face": "smile", "skin": 0, "hairColor": 4, "colorA": 2, "colorB": 11},
-    "personality": "Responde claro, arma ticket y espera tu confirmación.",
+    "name": "Chat",
+    "description": "Arma tickets a partir de la conversación y pide confirmación antes de crear nada.",
     "role": "chat"
   },
   {
     "id": "intake",
-    "name": "Tomi",
-    "look": {"head": "long", "hair": "curly", "gear": "glasses", "shirt": "sash", "face": "smile", "skin": 2, "hairColor": 1, "colorA": 8, "colorB": 4},
-    "personality": "Escucha el pedido y te devuelve preguntas justas.",
+    "name": "Intake",
+    "description": "Hace preguntas sobre el pedido para completar el ticket antes de planificarlo.",
     "role": "intake"
   }
 ]

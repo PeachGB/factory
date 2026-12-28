@@ -16,6 +16,7 @@ ROOT = Path(__file__).resolve().parents[1]
 EXPECTED_METHODS = {
     "system.hello", "system.status", "system.doctor", "system.path",
     "settings.get", "settings.set",
+    "language.get", "language.set",
     "project.probe", "project.list", "project.add", "project.update",
     "project.remove", "project.pause",
     "ticket.list", "ticket.get", "ticket.preflight", "ticket.create",
@@ -30,7 +31,7 @@ EXPECTED_METHODS = {
     "skill.list", "skill.get", "skill.delete", "export.get",
     "import.preview", "import.apply",
     "provider.list", "provider.save", "provider.remove", "key.set", "key.clear",
-    "chat.threads", "chat.create", "chat.archive", "chat.messages", "chat.send",
+    "chat.threads", "chat.create", "chat.archive", "chat.set_model", "chat.messages", "chat.send",
     "job.get", "job.cancel", "proposal.confirm", "proposal.dismiss",
     "merge.status", "merge.prepare", "merge.apply", "merge.discard",
 }
@@ -117,18 +118,7 @@ def _agent_doc() -> dict:
         "schema": 1,
         "id": "builder",
         "name": "Builder",
-        "look": {
-            "head": "round",
-            "hair": "short",
-            "gear": "none",
-            "shirt": "plain",
-            "face": "calm",
-            "skin": 1,
-            "hairColor": 2,
-            "colorA": 3,
-            "colorB": 4,
-        },
-        "personality": "calm",
+        "description": "Implementa los cambios.",
         "role": "build",
         "prompt": "Build it.",
         "models": ["opencode-go/model-a"],
@@ -510,9 +500,10 @@ def test_pipeline_document_ranges_patterns_and_unions() -> None:
         )
 
 
-def test_agent_document_ranges_patterns_and_look() -> None:
+def test_agent_document_ranges_patterns_and_description() -> None:
     doc = api_schema.AgentDoc.model_validate(_agent_doc())
     assert doc.role == "build"
+    assert doc.description == "Implementa los cambios."
     assert doc.effort is None
 
     bad_cases = [
@@ -532,14 +523,8 @@ def test_agent_document_ranges_patterns_and_look() -> None:
         {**_agent_doc(), "max_turns": 0},
         {**_agent_doc(), "max_turns": 501},
         {**_agent_doc(), "skills": ["s"] * 5},
-        {**_agent_doc(), "personality": "x" * 121},
+        {**_agent_doc(), "description": "x" * 121},
         {**_agent_doc(), "prompt": "x" * 32769},
-        {**_agent_doc(), "look": {**_agent_doc()["look"], "skin": 6}},
-        {**_agent_doc(), "look": {**_agent_doc()["look"], "hairColor": -1}},
-        {**_agent_doc(), "look": {**_agent_doc()["look"], "colorA": 12}},
-        {**_agent_doc(), "look": {**_agent_doc()["look"], "colorB": -1}},
-        {**_agent_doc(), "look": {**_agent_doc()["look"], "head": "pointy"}},
-        {**_agent_doc(), "look": {**_agent_doc()["look"], "extra": 1}},
     ]
     for item in bad_cases:
         with pytest.raises(ValidationError):

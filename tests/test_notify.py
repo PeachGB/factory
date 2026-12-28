@@ -221,6 +221,7 @@ def test_pump_runs_notify_send_only_without_notify_client(tmp_path: Path) -> Non
     env = {
         "PATH": f"{bindir}:{os.environ.get('PATH', '')}",
         "HOME": str(tmp_path),
+        "LANG": "es_AR.UTF-8",
     }
 
     async def scenario():
@@ -305,6 +306,53 @@ def test_pump_never_runs_notify_send_when_the_switch_is_off(tmp_path: Path) -> N
             assert len(_notice_events(queue)) == 1
             await asyncio.sleep(0.15)
             assert not out.exists()
+        finally:
+            pump._closed = True
+            task.cancel()
+            try:
+                await task
+            except asyncio.CancelledError:
+                pass
+            await events.close()
+
+    asyncio.run(scenario())
+
+
+def test_notice_body_has_english_copy_from_locale() -> None:
+    from factory_graph.notify import notice_body, notice_lang
+    assert notice_lang({"LANG": "es_AR.UTF-8"}) == "es"
+    assert notice_lang({"LANG": "en_US.UTF-8"}) == "en"
+    assert notice_body("ticket_done", "Exportar CSV", lang="es") == "«Exportar CSV» está listo para mergear"
+    assert notice_body("ticket_done", "Export CSV", lang="en") == "“Export CSV” is ready to merge"
+
+
+def test_pump_notices_follow_the_language_setting(tmp_path: Path) -> None:
+    queue = TicketQueue(tmp_path / "state")
+    ticket = queue.add("Exportar CSV", project_id="tienda")
+    bindir, out = _fake_notify_send(tmp_path, 'printf "%s\\n" "$@" > @@OUT@@\n')
+    env = {"PATH": f"{bindir}:{os.environ.get('PATH', '')}", "HOME": str(tmp_path), "LANG": "es_AR.UTF-8"}
+
+    async def scenario():
+        loop = asyncio.get_running_loop()
+        events = QueueEventSource(queue, poll_interval=0.05)
+        events.attach(loop)
+        pump = NoticePump(
+            queue, events, config_provider=lambda: _config(True), notify_clients=lambda: 0,
+            project_name={"tienda": "Tienda web"}, env=env, language_provider=lambda: "en",
+        )
+        task = asyncio.create_task(pump.run())
+        try:
+            await asyncio.sleep(0.08)
+            queue.event("done", {}, ticket_id=ticket.id, project_id="tienda")
+            deadline = loop.time() + 3.0
+            while not out.exists() and loop.time() < deadline:
+                await asyncio.sleep(0.02)
+            assert out.exists()
+            args = out.read_text(encoding="utf-8").splitlines()
+            assert args == ["-a", "factory-graph", "--", "Tienda web", "“Exportar CSV” is ready to merge"]
+            notice = _notice_events(queue)[0]
+            assert notice.data["language"] == "en"
+            NoticeEventData.model_validate(notice.data)
         finally:
             pump._closed = True
             task.cancel()

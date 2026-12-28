@@ -37,8 +37,8 @@ export const devTransport: Transport = {
   },
   async openFolder(kind, id) { console.info("open folder", kind, id); },
   async openLink(url) { console.info("open link", url); },
-  async pickRepo() { return localStorage.getItem("dev.pickRepo"); },
-  async pickImport() { return localStorage.getItem("dev.pickImport"); },
-  async saveExport(kind, id) { console.info("export", kind, id); return true; },
-  async startService() {},
+  async pickRepo(_language) { return localStorage.getItem("dev.pickRepo"); },
+  async pickImport(_language) { return localStorage.getItem("dev.pickImport"); },
+  async saveExport(kind, id, _language) { console.info("export", kind, id); return true; },
+  async startService(_language) {},
 };

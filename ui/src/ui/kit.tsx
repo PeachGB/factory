@@ -2,6 +2,7 @@ import {
   useEffect, useId, useRef, type ButtonHTMLAttributes, type ReactNode, type SelectHTMLAttributes,
   type InputHTMLAttributes, type TextareaHTMLAttributes,
 } from "react";
+import { useText } from "../text";
 import { Icon, type IconName } from "./Icon";
 
 type ButtonProps = ButtonHTMLAttributes<HTMLButtonElement> & {
@@ -66,6 +67,7 @@ export function Segments<T extends string>({ value, options, onChange, label }: 
 
 /** Native <dialog>: focus trap, Escape and inert background come from the platform. */
 export function Dialog({ title, onClose, wide, footer, children }: { title: string; onClose: () => void; wide?: boolean; footer?: ReactNode; children: ReactNode }) {
+  const { t } = useText();
   const ref = useRef<HTMLDialogElement>(null);
   const id = useId();
   useEffect(() => {
@@ -75,7 +77,7 @@ export function Dialog({ title, onClose, wide, footer, children }: { title: stri
   }, []);
   return (
     <dialog ref={ref} className={`dialog ${wide ? "dialog-wide" : ""}`} aria-labelledby={id} onCancel={(e) => { e.preventDefault(); onClose(); }}>
-      <div className="dialog-head"><h2 id={id}>{title}</h2><Button kind="quiet" small icon="close" aria-label="Cerrar" onClick={onClose} /></div>
+      <div className="dialog-head"><h2 id={id}>{title}</h2><Button kind="quiet" small icon="close" aria-label={t("close")} onClick={onClose} /></div>
       <div className="dialog-body">{children}</div>
       {footer && <div className="dialog-foot">{footer}</div>}
     </dialog>

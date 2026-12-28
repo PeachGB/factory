@@ -3,61 +3,153 @@ import { call, useAction, useQuery } from "../api/client";
 import { toApiError, type ApiError } from "../api/transport";
 import type { ChatMessage, Project, Proposal } from "../api/types.gen";
 import { format } from "../app/route";
-import { Figure } from "../crew/Figure";
-import { CAPTAIN } from "../crew/look";
-import { PRIORITY, TEMPLATE, backendText, visible } from "../text/es";
+import { useText, visible } from "../text";
 import { Icon } from "../ui/Icon";
+import { RoleIcon } from "../ui/RoleIcon";
 import { applyDecidedProposals, mergeChatMessages, rememberMessages } from "./chatHistory";
+import { ChatCoordinator, hasGenerating, modelForProvider, splitModel } from "./chatSession";
 import { Button, Tag, TextField } from "../ui/kit";
-import { ErrorNote, Loaded, Skeleton } from "../ui/kit-extra";
+import { Confirm, ErrorNote, Loaded, Skeleton } from "../ui/kit-extra";
 import { ModelText } from "../ui/ModelText";
 
 export function Chat({ project }: { project: Project }) {
+  const { t, dateTime } = useText();
   const id = project.doc.id;
-  const threads = useQuery("chat.threads", { project_id: id }, (e) => e.kind === "chat");
+  const threads = useQuery("chat.threads", { project_id: id }, (e) => e.kind === "chat" || e.kind === "job");
+  const providers = useQuery("provider.list", {}, (e) => e.kind === "settings").data?.providers ?? [];
+  const chatAgent = useQuery("agent.get", { id: "chat" }, (e) => e.kind === "document" && (!e.data?.id || e.data.id === "chat")).data;
   const [thread, setThread] = useState<string | null | undefined>(undefined);
-  const [fresh, setFresh] = useState<string | null>(null);
   const [text, setText] = useState("");
   const [sent, setSent] = useState(0);
   const send = useAction();
+  const modelAct = useAction();
   const list = threads.data?.threads;
   const current = thread === undefined ? list?.[0]?.id ?? null : thread;
-  const pick = (next: string | null) => { setThread(next); setFresh(null); setText(""); send.clear(); };
+  const currentInfo = list?.find((item) => item.id === current);
+  const defaultModel = chatAgent?.doc.models[0] ?? "";
+  const effectiveModel = currentInfo?.model ?? defaultModel;
+  const [provider, setProvider] = useState("");
+  const [modelName, setModelName] = useState("");
+  const ioRef = useRef({
+    createThread: async () => "", setModel: async (_id: string, _model: string | null) => {},
+    sendMessage: async (_id: string, _text: string) => {}, reloadThreads: () => {},
+  });
+  ioRef.current = {
+    createThread: async () => {
+      const created = await call("chat.create", { project_id: id });
+      setThread(created.id);
+      return created.id;
+    },
+    setModel: async (threadId, model) => { await call("chat.set_model", { thread_id: threadId, model }); },
+    sendMessage: async (threadId, body) => { await call("chat.send", { thread_id: threadId, text: body }); },
+    reloadThreads: () => threads.reload(),
+  };
+  const coordinator = useRef<ChatCoordinator | null>(null);
+  if (!coordinator.current) {
+    coordinator.current = new ChatCoordinator({
+      createThread: () => ioRef.current.createThread(),
+      setModel: (threadId, model) => ioRef.current.setModel(threadId, model),
+      sendMessage: (threadId, body) => ioRef.current.sendMessage(threadId, body),
+      reloadThreads: () => ioRef.current.reloadThreads(),
+    });
+  }
+  useEffect(() => { coordinator.current?.setCurrent(current ?? null); }, [current]);
+  useEffect(() => {
+    if (!effectiveModel) return;
+    const saved = splitModel(effectiveModel);
+    setProvider(saved.provider);
+    setModelName(saved.model);
+  }, [current, effectiveModel]);
+  const pick = (next: string | null) => { setThread(next); setText(""); send.clear(); modelAct.clear(); };
   const submit = (value?: string) => {
     const body = (value ?? text).trim();
-    if (!body) return;
+    if (!body || !modelName.trim()) return;
     void send.run(async () => {
-      const target = current ?? fresh ?? (await call("chat.create", { project_id: id })).id;
-      if (!current && !fresh) setFresh(target);
-      await call("chat.send", { thread_id: target, text: body });
-      if (value === undefined) setText("");
+      const target = await coordinator.current!.send(body, {
+        provider, model: modelName, savedModel: currentInfo?.model ?? null, defaultModel,
+      });
       if (!current) setThread(target);
-      setFresh(null);
+      if (value === undefined) setText("");
       if (current) setSent((n) => n + 1);
     });
   };
+  const saveModel = (nextProvider: string, nextModel: string, reset = false) => {
+    void modelAct.run(() => coordinator.current!.saveModel(nextProvider, nextModel, reset));
+  };
+  const changeProvider = (nextProvider: string) => {
+    setProvider(nextProvider);
+    const nextModel = modelForProvider(nextProvider, defaultModel);
+    setModelName(nextModel);
+    if (nextModel) saveModel(nextProvider, nextModel);
+  };
+  const archive = () => {
+    if (!current) return;
+    void modelAct.run(async () => {
+      await call("chat.archive", { thread_id: current });
+      const next = list?.find((item) => item.id !== current);
+      setThread(next?.id ?? null);
+      threads.reload();
+    });
+  };
+  const providerOff = (pid: string) => {
+    const found = providers.find((p) => p.id === pid);
+    return !!found && (found.key === "missing" || found.claude?.signed_in === false);
+  };
+  const providerLabel = (pid: string, base = undefined as string | undefined) => {
+    const found = providers.find((p) => p.id === pid);
+    if (!found) return base ?? pid;
+    const off = found.key === "missing" || found.claude?.signed_in === false;
+    return off ? `${base ?? pid} · ${found.claude ? t("signedOut") : t("chatModelUnavailable")}` : (base ?? pid);
+  };
+  const labelFor = (item: { id: string; title: string; last_at: string; pending_job_id?: string | null }) =>
+    `${item.title || t("chatUntitled")} · ${dateTime(item.last_at)}${item.pending_job_id ? ` · ${t("chatGenerating")}` : ""}`;
+  const anyGenerating = hasGenerating(list);
   return (
-    <aside className="chat sheet" aria-label="Chat del proyecto">
+    <aside className="chat sheet" aria-label={t("chatAsideAria")}>
       <header className="row chat-head">
-        <h2 className="grow">Chat</h2>
-        {list && list.length > 1 && (
-          <select className="select" aria-label="Conversación" style={{ width: 150 }} value={current ?? ""} onChange={(e) => pick(e.target.value || null)}>
-            {current === null && <option value="">Nueva</option>}
-            {list.map((t) => <option key={t.id} value={t.id}>{t.title || "Sin título"}</option>)}
-          </select>
-        )}
-        {current && <Button kind="quiet" small icon="plus" onClick={() => pick(null)}>Nueva</Button>}
+        <h2 className="grow">{t("chatTitle")}</h2>
+        {anyGenerating && <Tag tone="run" icon="spin">{t("chatGenerating")}</Tag>}
+        {current && <Button kind="quiet" small icon="plus" onClick={() => pick(null)}>{t("chatNew")}</Button>}
+        {current && <Confirm kind="quiet" small label={t("chatArchive")} ask={t("chatArchiveAsk")} busy={modelAct.busy} onYes={archive} />}
       </header>
+      {list && list.length > 0 && (
+        <div className="chat-history">
+          <select className="select" aria-label={t("chatConversationAria")} value={current ?? ""} onChange={(e) => pick(e.target.value || null)}>
+            <option value="">{t("chatNewConversation")}</option>
+            {list.map((item) => <option key={item.id} value={item.id}>{labelFor(item)}</option>)}
+          </select>
+        </div>
+      )}
+      <div className="chat-model">
+        <span className="field-label">{t("chatModelLabel")}</span>
+        <div className="row" style={{ flexWrap: "wrap", gap: 6 }}>
+          <select className="select" style={{ width: 185 }} aria-label={t("chatModelProvider")} value={provider}
+            onChange={(e) => changeProvider(e.target.value)}>
+            {!providers.some((p) => p.id === provider) && provider && <option value={provider}>{provider}</option>}
+            {providers.map((p) => <option key={p.id} value={p.id}>{providerLabel(p.id)}</option>)}
+          </select>
+          <input className="input mono" style={{ width: 140 }} aria-label={t("chatModelName")} spellCheck={false}
+            placeholder={provider === "claude-code" ? t("modelPlaceholderClaude") : t("modelPlaceholder")}
+            value={modelName} onChange={(e) => setModelName(e.target.value)}
+            onBlur={() => { if (`${provider}/${modelName.trim()}` !== effectiveModel) saveModel(provider, modelName); }}
+            onKeyDown={(e) => { if (e.key === "Enter") { e.preventDefault(); saveModel(provider, modelName); } }} />
+          {currentInfo?.model && <Button small kind="quiet" onClick={() => saveModel(provider, "", true)}>{t("chatModelReset")}</Button>}
+          {provider && providerOff(provider) && <Tag tone="bad" icon="key">{t("chatModelUnavailable")}</Tag>}
+        </div>
+        {!currentInfo?.model && defaultModel && <p className="field-hint">{t("chatModelDefault", { model: defaultModel })}</p>}
+        <ErrorNote error={modelAct.error} />
+      </div>
       <ErrorNote error={send.error} />
-      <Loaded query={threads}>{() => <Thread key={current ?? "new"} project={project} thread={current} text={text} setText={setText} submit={submit} sendBusy={send.busy} sent={sent} />}</Loaded>
+      <Loaded query={threads}>{() => <Thread key={current ?? "new"} project={project} thread={current} text={text} setText={setText} submit={submit} sendBusy={send.busy} sent={sent} modelReady={!!modelName.trim()} />}</Loaded>
     </aside>
   );
 }
 
-function Thread({ project, thread, text, setText, submit, sendBusy, sent }: {
+function Thread({ project, thread, text, setText, submit, sendBusy, sent, modelReady }: {
   project: Project; thread: string | null; text: string; setText: (value: string) => void;
-  submit: (value?: string) => void; sendBusy: boolean; sent: number;
+  submit: (value?: string) => void; sendBusy: boolean; sent: number; modelReady: boolean;
 }) {
+  const { t, backendText } = useText();
   const query = useQuery("chat.messages", thread ? { thread_id: thread, limit: 100 } : null, (e) => (e.kind === "chat" && e.data.thread_id === thread) || e.kind === "job");
   const { reload } = query;
   const [older, setOlder] = useState<ChatMessage[]>([]);
@@ -117,58 +209,54 @@ function Thread({ project, thread, text, setText, submit, sendBusy, sent }: {
       el.scrollTop = el.scrollHeight;
     }
   }, [messages.length, thinking]);
+  const stop = (jobId: string) => void act.run(async () => { await call("job.cancel", { id: jobId }); reload(); });
   return (
     <>
       <div className="chat-lines" ref={box} tabIndex={0} aria-live="polite"
         onScroll={(e) => {
-          const t = e.currentTarget;
-          stick.current = t.scrollHeight - t.scrollTop - t.clientHeight < 40;
-          if (t.scrollTop < 40 && canOlder && !loadingOlder) loadOlder();
+          const target = e.currentTarget;
+          stick.current = target.scrollHeight - target.scrollTop - target.clientHeight < 40;
+          if (target.scrollTop < 40 && canOlder && !loadingOlder) loadOlder();
         }}>
         {!messages.length && !query.loading && !older.length && (
           <div className="chat-hello">
-            <Figure look={CAPTAIN} size={84} />
-            <p>Contame qué querés hacer con <strong>{project.doc.name}</strong>. Te ayudo a pensarlo y armo los tickets, pero nada se crea hasta que lo confirmes.</p>
+            <RoleIcon role="chat" size={56} />
+            <p>{t("chatHelloPrefix")} <strong>{project.doc.name}</strong>{t("chatHelloSuffix")}</p>
           </div>
         )}
         <ErrorNote error={query.error} retry={query.reload} />
         {query.loading && !messages.length && <Skeleton lines={3} />}
-        {loadingOlder && <p className="muted small" role="status">Cargando mensajes anteriores…</p>}
+        {loadingOlder && <p className="muted small" role="status">{t("chatLoadingOlder")}</p>}
         {olderError && <ErrorNote error={olderError} retry={loadOlder} />}
         {messages.map((m) => <Message key={m.id} m={m} project={project} onDecided={rememberDecided} />)}
-        {thinking && <p className="row muted small" role="status"><Icon name="spin" />Pensando…<Button kind="quiet" small onClick={() => void act.run(() => call("job.cancel", { id: job!.id }))}>Frenar</Button></p>}
-        {job?.state === "failed" && <div className="notice notice-bad"><Icon name="warn" /><span className="grow wrap-anywhere small">No pude contestar. {backendText(job.error ?? "")}</span>{lastUser && <Button small busy={sendBusy} onClick={() => submit(lastUser.text)}>Reintentar</Button>}</div>}
+        {thinking && <p className="row muted small" role="status"><Icon name="spin" />{t("chatThinking")}<Button kind="quiet" small onClick={() => stop(job!.id)}>{t("chatStop")}</Button></p>}
+        {job?.state === "failed" && <div className="notice notice-bad"><Icon name="warn" /><span className="grow wrap-anywhere small">{t("chatFailed")} {backendText(job.error ?? "")}</span>{lastUser && <Button small busy={sendBusy} onClick={() => submit(lastUser.text)}>{t("retry")}</Button>}</div>}
+        <ErrorNote error={act.error} />
       </div>
-      <form className="chat-form" onSubmit={(e) => { e.preventDefault(); if (text.trim() && !thinking && !sendBusy) submit(); }}>
-        <textarea className="textarea" aria-label="Mensaje" rows={2} placeholder="Escribí un mensaje" value={text} maxLength={30000} onChange={(e) => setText(e.target.value)}
-          onKeyDown={(e) => { if (e.key === "Enter" && !e.shiftKey && !e.nativeEvent.isComposing) { e.preventDefault(); if (text.trim() && !thinking && !sendBusy) submit(); } }} />
-        <Button kind="primary" icon="send" type="submit" aria-label="Mandar" busy={sendBusy} disabled={!text.trim() || thinking} />
+      <form className="chat-form" onSubmit={(e) => { e.preventDefault(); if (text.trim() && modelReady && !thinking && !sendBusy) submit(); }}>
+        <textarea className="textarea" aria-label={t("chatMessageAria")} rows={2} placeholder={t("chatMessagePlaceholder")} value={text} maxLength={30000} onChange={(e) => setText(e.target.value)}
+          onKeyDown={(e) => { if (e.key === "Enter" && !e.shiftKey && !e.nativeEvent.isComposing) { e.preventDefault(); if (text.trim() && modelReady && !thinking && !sendBusy) submit(); } }} />
+        <Button kind="primary" icon="send" type="submit" aria-label={t("chatSend")} busy={sendBusy} disabled={!text.trim() || !modelReady || thinking} />
       </form>
-      <ErrorNote error={act.error} />
     </>
   );
 }
 
 function Message({ m, project, onDecided }: { m: ChatMessage; project: Project; onDecided: (proposal: Proposal) => void }) {
+  const { t } = useText();
   return (
     <article className={`message message-${m.author}`}>
-      <span className="sr-only">{m.author === "user" ? "Vos:" : "Factory:"}</span>
+      <span className="sr-only">{m.author === "user" ? t("chatYou") : t("chatFactory")}</span>
       {m.author === "user" ? <p className="wrap-anywhere selectable" style={{ whiteSpace: "pre-wrap" }}>{m.text}</p> : <ModelText>{m.text}</ModelText>}
       {m.proposals.map((p) => <ProposalCard key={p.id} p={p} project={project} onDecided={onDecided} />)}
     </article>
   );
 }
 
-const WHAT: Record<Proposal["kind"], [string, string]> = {
-  "ticket.create": ["Crear un ticket", "Crear"], "ticket.change": ["Pedir un cambio en un ticket", "Pedir"], "ticket.start": ["Arrancar un ticket", "Arrancar"],
-  "ticket.cancel": ["Cancelar un ticket", "Cancelar el ticket"], "ticket.retry": ["Jugar un ticket de nuevo", "Jugar de nuevo"], "ticket.priority": ["Cambiar la prioridad", "Cambiar"],
-};
-const FIELD: Record<string, string> = { description: "Descripción", acceptance: "Se da por bueno si", motivation: "Motivo", context: "Contexto", actual: "Qué pasa hoy", expected: "Qué debería pasar", steps: "Pasos", target: "Qué parte del código", question: "Pregunta", hypotheses: "Hipótesis", scope: "Alcance" };
-
-/** What the chat wants to do, in full. Nothing happens until the user confirms it here. */
 function ProposalCard({ p, project, onDecided }: { p: Proposal; project: Project; onDecided: (proposal: Proposal) => void }) {
+  const { t, priorityName, templateName } = useText();
   const act = useAction();
-  const params = p.params as { title?: string; template?: keyof typeof TEMPLATE; priority?: keyof typeof PRIORITY; fields?: Record<string, unknown>; assumptions?: string[]; text?: string; id?: string; start?: boolean; now?: boolean };
+  const params = p.params as { title?: string; template?: string; priority?: string; fields?: Record<string, unknown>; assumptions?: string[]; text?: string; id?: string; start?: boolean; now?: boolean };
   const [title, setTitle] = useState(params.title ?? "");
   const pending = p.state === "pending";
   const target = useQuery("ticket.get", params.id ? { id: params.id } : null);
@@ -181,20 +269,47 @@ function ProposalCard({ p, project, onDecided }: { p: Proposal; project: Project
   const dismiss = () => void act.run(async () => {
     onDecided(await call("proposal.dismiss", { id: p.id }));
   });
+  const what = (kind: Proposal["kind"]): [string, string] => {
+    switch (kind) {
+      case "ticket.create": return [t("proposalCreate"), t("proposalCreateAction")];
+      case "ticket.change": return [t("proposalChange"), t("proposalChangeAction")];
+      case "ticket.start": return [t("proposalStart"), t("proposalStartAction")];
+      case "ticket.cancel": return [t("proposalCancel"), t("proposalCancelAction")];
+      case "ticket.retry": return [t("proposalRetry"), t("proposalRetryAction")];
+      case "ticket.priority": return [t("proposalPriority"), t("proposalPriorityAction")];
+    }
+  };
+  const fieldLabel = (key: string) => {
+    switch (key) {
+      case "description": return t("fieldDescription");
+      case "acceptance": return t("fieldAcceptance");
+      case "motivation": return t("fieldMotivation");
+      case "context": return t("fieldContext");
+      case "actual": return t("fieldActual");
+      case "expected": return t("fieldExpected");
+      case "steps": return t("fieldSteps");
+      case "target": return t("fieldTarget");
+      case "question": return t("fieldQuestion");
+      case "hypotheses": return t("fieldHypotheses");
+      case "scope": return t("fieldScope");
+      default: return key;
+    }
+  };
+  const stateText = [params.template && templateName(params.template), params.priority && t("proposalPrioritySummary", { priority: priorityName(params.priority) }), params.start && t("proposalStartNow"), params.now && t("proposalInterruptNow")].filter(Boolean).join(", ");
   return (
-    <section className="proposal" aria-label={WHAT[p.kind][0]}>
-      <h3>{WHAT[p.kind][0]}</h3>
+    <section className="proposal" aria-label={what(p.kind)[0]}>
+      <h3>{what(p.kind)[0]}</h3>
       {params.id && <p className="wrap-anywhere">«{target.data?.ticket.title ?? params.id}»</p>}
-      {params.title !== undefined && (pending ? <TextField label="Título" value={title} onChange={(e) => setTitle(e.target.value)} /> : <p><strong className="wrap-anywhere">{params.title}</strong></p>)}
-      <p className="small muted">{[params.template && TEMPLATE[params.template], params.priority && `prioridad ${PRIORITY[params.priority]}`, params.start && "arranca enseguida", params.now && "interrumpe la etapa actual"].filter(Boolean).join(", ")}</p>
+      {params.title !== undefined && (pending ? <TextField label={t("proposalTitleLabel")} value={title} onChange={(e) => setTitle(e.target.value)} /> : <p><strong className="wrap-anywhere">{params.title}</strong></p>)}
+      <p className="small muted">{stateText}</p>
       {params.text && <p className="well wrap-anywhere">{params.text}</p>}
       {Object.entries(params.fields ?? {}).map(([k, v]) => (Array.isArray(v) ? v.length > 0 : !!v) && (
-        <div key={k}><p className="field-label">{FIELD[k] ?? k}</p>{Array.isArray(v) ? <ul className="bullets">{v.map((x, i) => <li key={i} className="wrap-anywhere">{visible(String(x))}</li>)}</ul> : <p className="wrap-anywhere" style={{ whiteSpace: "pre-wrap" }}>{visible(String(v))}</p>}</div>
+        <div key={k}><p className="field-label">{fieldLabel(k)}</p>{Array.isArray(v) ? <ul className="bullets">{v.map((x, i) => <li key={i} className="wrap-anywhere">{visible(String(x))}</li>)}</ul> : <p className="wrap-anywhere" style={{ whiteSpace: "pre-wrap" }}>{visible(String(v))}</p>}</div>
       ))}
-      {!!params.assumptions?.length && <div><p className="field-label">Supuestos</p><ul className="bullets">{params.assumptions.map((a, i) => <li key={i}>{a}</li>)}</ul></div>}
-      {pending ? <div className="row"><Button small kind="primary" busy={act.busy} onClick={confirm}>{WHAT[p.kind][1]}</Button><Button small kind="quiet" disabled={act.busy} onClick={dismiss}>Descartar</Button></div>
-        : p.state === "confirmed" ? <p className="row"><Tag tone="ok" icon="check">hecho</Tag>{madeId && <a href={format({ at: "ticket", project: project.doc.id, ticket: madeId })}>Ver el ticket</a>}</p>
-        : <Tag icon="cross">descartado</Tag>}
+      {!!params.assumptions?.length && <div><p className="field-label">{t("proposalAssumptions")}</p><ul className="bullets">{params.assumptions.map((a, i) => <li key={i}>{a}</li>)}</ul></div>}
+      {pending ? <div className="row"><Button small kind="primary" busy={act.busy} onClick={confirm}>{what(p.kind)[1]}</Button><Button small kind="quiet" disabled={act.busy} onClick={dismiss}>{t("proposalDismiss")}</Button></div>
+        : p.state === "confirmed" ? <p className="row"><Tag tone="ok" icon="check">{t("proposalDone")}</Tag>{madeId && <a href={format({ at: "ticket", project: project.doc.id, ticket: madeId })}>{t("viewTicket")}</a>}</p>
+        : <Tag icon="cross">{t("proposalDiscarded")}</Tag>}
       <ErrorNote error={act.error} />
     </section>
   );

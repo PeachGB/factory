@@ -10,15 +10,14 @@ export interface AgentDeleteResult {
 
 export interface AgentDoc {
   access: "read" | "verify" | "write";
+  description: string;
   effort: "low" | "medium" | "high" | "xhigh" | "max" | null;
   escalate_after: number;
   escalation: string[];
   id: string;
-  look: Look;
   max_turns: number;
   models: string[];
   name: string;
-  personality: string;
   prompt?: string | null;
   role: "lead" | "product" | "architect" | "design" | "build" | "qa" | "security" | "release" | "review" | "chat" | "intake";
   schema: 1;
@@ -116,6 +115,9 @@ export interface ChatCreateResult {
   created_at: string;
   id: string;
   last_at: string;
+  model?: string | null;
+  pending_job_id?: string | null;
+  pending_job_state?: "queued" | "running" | null;
   title: string;
 }
 
@@ -152,6 +154,21 @@ export interface ChatSendParams {
 export interface ChatSendResult {
   job_id: string;
   message_id: number;
+}
+
+export interface ChatSetModelParams {
+  model?: string | null;
+  thread_id: string;
+}
+
+export interface ChatSetModelResult {
+  created_at: string;
+  id: string;
+  last_at: string;
+  model?: string | null;
+  pending_job_id?: string | null;
+  pending_job_state?: "queued" | "running" | null;
+  title: string;
 }
 
 export interface ChatThreadsParams {
@@ -507,20 +524,23 @@ export interface KeysErrorData {
   reason: "unknown_name" | "bad_value" | "store_failed";
 }
 
-export interface LimitErrorData {
-  what: string;
+export interface LanguageGetParams {
 }
 
-export interface Look {
-  colorA: number;
-  colorB: number;
-  face: "calm" | "smile" | "stern" | "moustache" | "beard";
-  gear: "none" | "helmet" | "visor" | "loupe" | "beret" | "headset" | "cap" | "goggles" | "pencil" | "glasses";
-  hair: "none" | "short" | "parted" | "curly" | "long" | "bun" | "mohawk";
-  hairColor: number;
-  head: "round" | "square" | "long";
-  shirt: "plain" | "stripes" | "band" | "sash" | "halves" | "hoops";
-  skin: number;
+export interface LanguageResult {
+  language: "es" | "en";
+}
+
+export interface LanguageSetParams {
+  language: "es" | "en";
+}
+
+export interface LanguageSetResult {
+  language: "es" | "en";
+}
+
+export interface LimitErrorData {
+  what: string;
 }
 
 export interface Merge {
@@ -623,6 +643,7 @@ export interface NotFoundErrorData {
 
 export interface NoticeEventData {
   code: "ticket_done" | "ticket_needs_you" | "ticket_failed" | "providers_unavailable" | "project_paused" | "merge_ready";
+  language?: "es" | "en";
   level: "info" | "attention" | "error";
   params: Record<string, string>;
 }
@@ -1154,6 +1175,9 @@ export interface ThreadInfo {
   created_at: string;
   id: string;
   last_at: string;
+  model?: string | null;
+  pending_job_id?: string | null;
+  pending_job_state?: "queued" | "running" | null;
   title: string;
 }
 
@@ -1608,6 +1632,7 @@ export interface Methods {
   "chat.create": { params: ChatCreateParams; result: ChatCreateResult };
   "chat.messages": { params: ChatMessagesParams; result: ChatMessagesResult };
   "chat.send": { params: ChatSendParams; result: ChatSendResult };
+  "chat.set_model": { params: ChatSetModelParams; result: ChatSetModelResult };
   "chat.threads": { params: ChatThreadsParams; result: ChatThreadsResult };
   "event.list": { params: EventListParams; result: EventListResult };
   "event.subscribe": { params: EventSubscribeParams; result: EventSubscribeResult };
@@ -1619,6 +1644,8 @@ export interface Methods {
   "job.get": { params: JobGetParams; result: JobGetResult };
   "key.clear": { params: KeyClearParams; result: KeyClearResult };
   "key.set": { params: KeySetParams; result: KeySetResult };
+  "language.get": { params: LanguageGetParams; result: LanguageResult };
+  "language.set": { params: LanguageSetParams; result: LanguageSetResult };
   "merge.apply": { params: MergeApplyParams; result: MergeApplyResult };
   "merge.discard": { params: MergeDiscardParams; result: MergeDiscardResult };
   "merge.prepare": { params: MergePrepareParams; result: MergePrepareResult };

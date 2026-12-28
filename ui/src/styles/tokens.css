@@ -1,6 +1,6 @@
-/* Colour. The table is quiet; one colour shouts, and it only ever means "the factory needs you". */
+/* Colour. The interface is quiet; one colour shouts, and it only ever means "the factory needs you". */
 :root {
-  --felt: #dfe7e3;          /* window background */
+  --bg: #dfe7e3;            /* window background */
   --sheet: #f6f9f7;         /* panels */
   --sheet-2: #eaf0ed;       /* inputs, hover, wells */
   --ink: #14292b;
@@ -8,8 +8,6 @@
   --ink-3: #5f7373;
   --line: #c3d0cb;
   --line-2: #84968f;
-  --rod: #93a5a0;           /* the steel bars that join pipeline nodes */
-  --rod-lit: #eef4f1;
 
   --blue: #2347b8;          /* actions, focus, selection */
   --blue-press: #1a3690;
@@ -48,7 +46,7 @@
 }
 
 :root[data-theme="dark"] {
-  --felt: #0f2224;
+  --bg: #0f2224;
   --sheet: #172e30;
   --sheet-2: #1f393b;
   --ink: #e6efeb;
@@ -56,8 +54,6 @@
   --ink-3: #8ba29d;
   --line: #2f4b4d;
   --line-2: #67827f;
-  --rod: #67827f;
-  --rod-lit: #a9bdb8;
 
   --blue: #9db4ff;
   --blue-press: #bccbff;

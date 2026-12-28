@@ -9,17 +9,28 @@ fn clean(text: &str) -> String {
     short.replace('&', "&amp;").replace('<', "&lt;").replace('>', "&gt;")
 }
 
+fn title_for(code: &str, lang: &str) -> Option<&'static str> {
+    match (lang, code) {
+        ("en", "ticket_done") => Some("Ticket finished"),
+        ("en", "ticket_needs_you") => Some("The factory needs you"),
+        ("en", "ticket_failed") => Some("A ticket failed"),
+        ("en", "providers_unavailable") => Some("No models available"),
+        ("en", "project_paused") => Some("Project paused"),
+        ("en", "merge_ready") => Some("Merge ready for your OK"),
+        (_, "ticket_done") => Some("Ticket terminado"),
+        (_, "ticket_needs_you") => Some("La factory te necesita"),
+        (_, "ticket_failed") => Some("Un ticket falló"),
+        (_, "providers_unavailable") => Some("No hay modelos disponibles"),
+        (_, "project_paused") => Some("Proyecto en pausa"),
+        (_, "merge_ready") => Some("Merge listo para tu OK"),
+        _ => None,
+    }
+}
+
 fn text(data: &Value) -> Option<(&'static str, String)> {
     let param = |name: &str| data["params"][name].as_str().map(clean).unwrap_or_default();
-    let title = match data["code"].as_str()? {
-        "ticket_done" => "Ticket terminado",
-        "ticket_needs_you" => "La factory te necesita",
-        "ticket_failed" => "Un ticket falló",
-        "providers_unavailable" => "No hay modelos disponibles",
-        "project_paused" => "Proyecto en pausa",
-        "merge_ready" => "Merge listo para tu OK",
-        _ => return None,
-    };
+    let lang = if data["language"].as_str() == Some("en") { "en" } else { "es" };
+    let title = title_for(data["code"].as_str()?, lang)?;
     let body = [param("title"), param("project")].into_iter().filter(|s| !s.is_empty()).collect::<Vec<_>>().join("\n");
     Some((title, body))
 }
@@ -52,5 +63,13 @@ mod tests {
         let data = json!({"code": "ticket_done", "params": {"title": "<b>x</b>\u{1b}[31m & y", "project": "app"}});
         assert_eq!(text(&data).unwrap().1, "&lt;b&gt;x&lt;/b&gt;[31m &amp; y\napp");
         assert!(text(&json!({"code": "other"})).is_none());
+    }
+
+    #[test]
+    fn notification_titles_follow_the_language_setting() {
+        let es = json!({"code": "ticket_needs_you", "language": "es", "params": {"title": "x", "project": "app"}});
+        let en = json!({"code": "ticket_needs_you", "language": "en", "params": {"title": "x", "project": "app"}});
+        assert_eq!(text(&es).unwrap().0, "La factory te necesita");
+        assert_eq!(text(&en).unwrap().0, "The factory needs you");
     }
 }

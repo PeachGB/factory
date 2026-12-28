@@ -407,27 +407,72 @@ class PipelineDoc(_Strict):
 
 # --- agents as documents (5) -------------------------------------------------
 
-class Look(_Strict):
-    head: Literal["round", "square", "long"]
-    hair: Literal["none", "short", "parted", "curly", "long", "bun", "mohawk"]
-    gear: Literal[
-        "none", "helmet", "visor", "loupe", "beret", "headset", "cap",
-        "goggles", "pencil", "glasses",
-    ]
-    shirt: Literal["plain", "stripes", "band", "sash", "halves", "hoops"]
-    face: Literal["calm", "smile", "stern", "moustache", "beard"]
-    skin: int = Field(ge=0, le=5)
-    hairColor: int = Field(ge=0, le=5)
-    colorA: int = Field(ge=0, le=11)
-    colorB: int = Field(ge=0, le=11)
-
+LEGACY_BUILTIN_AGENTS: dict[str, dict[str, str]] = {'architect': {'description': 'Define la estructura técnica y el plan de archivos antes de programar.',
+               'name': 'Architect',
+               'old_description': 'Dibuja el plano antes de que nadie toque una sola línea.',
+               'old_name': 'Vera'},
+ 'build': {'description': 'Implementa los cambios en el código y corrige lo que rechazan las revisiones.',
+           'name': 'Builder',
+           'old_description': 'Le gusta ver el código funcionando y lo arregla sin vueltas.',
+           'old_name': 'Tano'},
+ 'chat': {'description': 'Arma tickets a partir de la conversación y pide confirmación antes de crear nada.',
+          'name': 'Chat',
+          'old_description': 'Responde claro, arma ticket y espera tu confirmación.',
+          'old_name': 'Sofi'},
+ 'design': {'description': 'Especifica la interfaz, los estados y la experiencia de usuario.',
+            'name': 'Design',
+            'old_description': 'Piensa en quien va a usar la pantalla antes que en el dibujo.',
+            'old_name': 'Abril'},
+ 'intake': {'description': 'Hace preguntas sobre el pedido para completar el ticket antes de planificarlo.',
+            'name': 'Intake',
+            'old_description': 'Escucha el pedido y te devuelve preguntas justas.',
+            'old_name': 'Tomi'},
+ 'lead': {'description': 'Planifica el ticket, asigna tareas y decide cuándo hace falta cada agente.',
+          'name': 'Lead',
+          'old_description': 'Reparte el juego y no se guarda ninguna duda.',
+          'old_name': 'Rosario'},
+ 'merge-reviewer': {'description': 'Revisa los cambios del merge y decide si se puede integrar.',
+                    'name': 'Merge Reviewer',
+                    'old_description': 'Revisa la mezcla con calma y sin mirar para otro lado.',
+                    'old_name': 'Nico'},
+ 'merge-tester': {'description': 'Corre los checks y prueba el merge antes de integrarlo.',
+                  'name': 'Merge Tester',
+                  'old_description': 'Prueba el merge como si fuera a producción.',
+                  'old_name': 'Cami'},
+ 'product': {'description': 'Escucha el pedido y lo convierte en requisitos y criterios de aceptación.',
+             'name': 'Product',
+             'old_description': 'Escucha al usuario y lo traduce en pasos concretos.',
+             'old_name': 'Lucho'},
+ 'qa': {'description': 'Ejecuta los checks y verifica que el trabajo cumpla los criterios.',
+        'name': 'QA',
+        'old_description': 'Prueba todo dos veces y te avisa con cariño.',
+        'old_name': 'Mili'},
+ 'release': {'description': 'Verifica la configuración y los requisitos del despliegue.',
+             'name': 'Release',
+             'old_description': 'Ordena el despliegue y avisa si algo no está listo.',
+             'old_name': 'Quique'},
+ 'researcher': {'description': 'Investiga el repositorio y entrega un informe con hallazgos y fuentes.',
+                'name': 'Research',
+                'old_description': 'Pregunta primero y vuelve con datos, no con suposiciones.',
+                'old_name': 'Nora'},
+ 'resolver': {'description': 'Resuelve conflictos de merge en una copia aparte y deja la rama lista.',
+              'name': 'Conflict Resolver',
+              'old_description': 'Mete mano en el conflicto y deja todo prolijo.',
+              'old_name': 'Rulo'},
+ 'review': {'description': 'Revisa el código y los cambios, y deja observaciones por severidad.',
+            'name': 'Reviewer',
+            'old_description': 'Lee con lupa y devuelve notas claras para mejorar.',
+            'old_name': 'Elsa'},
+ 'security': {'description': 'Revisa el cambio en busca de riesgos de seguridad y de datos.',
+              'name': 'Security',
+              'old_description': 'Cuida los datos ajenos como si fueran propios.',
+              'old_name': 'Bruno'}}
 
 class AgentDoc(_Strict):
     schema: Literal[1]
     id: Id
     name: str
-    look: Look
-    personality: str = Field(max_length=120)
+    description: str = Field(max_length=120)
     role: BaseRole
     prompt: str | None = Field(default=None, max_length=32768)
     models: list[ModelRefStr] = Field(min_length=1, max_length=5)
@@ -438,6 +483,26 @@ class AgentDoc(_Strict):
     timeout_s: int = Field(ge=60, le=14400)
     max_turns: int = Field(ge=1, le=500)
     skills: list[Id] = Field(max_length=4)
+
+    @model_validator(mode="before")
+    @classmethod
+    def _upgrade_legacy_fields(cls, data: Any) -> Any:
+        """Old stored or exported agents carried "look" and "personality". Ignore the former and map the latter."""
+        if not isinstance(data, dict):
+            return data
+        upgraded = dict(data)
+        upgraded.pop("look", None)
+        if "personality" in upgraded:
+            personality = upgraded.pop("personality")
+            upgraded.setdefault("description", personality)
+        agent_id = upgraded.get("id")
+        legacy = LEGACY_BUILTIN_AGENTS.get(agent_id) if isinstance(agent_id, str) else None
+        if legacy is not None:
+            if upgraded.get("name") == legacy["old_name"]:
+                upgraded["name"] = legacy["name"]
+            if upgraded.get("description") == legacy["old_description"]:
+                upgraded["description"] = legacy["description"]
+        return upgraded
 
 
 # --- 3.4 system, settings, doctor -------------------------------------------
@@ -524,6 +589,22 @@ class SettingsSetParams(_Strict):
 
 
 class SettingsSetResult(SettingsResult):
+    pass
+
+
+class LanguageGetParams(_Strict):
+    pass
+
+
+class LanguageResult(_Strict):
+    language: Literal["es", "en"]
+
+
+class LanguageSetParams(_Strict):
+    language: Literal["es", "en"]
+
+
+class LanguageSetResult(LanguageResult):
     pass
 
 
@@ -1202,6 +1283,9 @@ class ThreadInfo(_Strict):
     title: str
     created_at: Timestamp
     last_at: Timestamp
+    model: ModelRefStr | None = None
+    pending_job_id: Id | None = None
+    pending_job_state: Literal["queued", "running"] | None = None
 
 
 class ChatThreadsParams(_Strict):
@@ -1225,6 +1309,15 @@ class ChatArchiveParams(_Strict):
 
 
 class ChatArchiveResult(_Strict):
+    pass
+
+
+class ChatSetModelParams(_Strict):
+    thread_id: Id
+    model: ModelRefStr | None = None
+
+
+class ChatSetModelResult(ThreadInfo):
     pass
 
 
@@ -1507,6 +1600,7 @@ class NoticeEventData(_Strict):
     level: Literal["info", "attention", "error"]
     code: NoticeCode
     params: dict[str, str]
+    language: Literal["es", "en"] = "es"
 
 
 EVENT_DATA: dict[str, type[BaseModel]] = {
@@ -1620,6 +1714,8 @@ METHODS: dict[str, Method] = {
         SettingsSetParams, SettingsSetResult,
         ("CONFLICT", "INVALID_DOCUMENT", "PINNED"), True,
     ),
+    "language.get": Method(LanguageGetParams, LanguageResult, (), False),
+    "language.set": Method(LanguageSetParams, LanguageSetResult, (), True),
     "project.probe": Method(ProjectProbeParams, ProjectProbeResult, ("REPO",), False),
     "project.list": Method(ProjectListParams, ProjectListResult, (), False),
     "project.add": Method(
@@ -1712,6 +1808,7 @@ METHODS: dict[str, Method] = {
     "chat.threads": Method(ChatThreadsParams, ChatThreadsResult, (), False),
     "chat.create": Method(ChatCreateParams, ChatCreateResult, (), True),
     "chat.archive": Method(ChatArchiveParams, ChatArchiveResult, (), True),
+    "chat.set_model": Method(ChatSetModelParams, ChatSetModelResult, ("NOT_FOUND", "INVALID_PARAMS"), True),
     "chat.messages": Method(ChatMessagesParams, ChatMessagesResult, (), False),
     "chat.send": Method(ChatSendParams, ChatSendResult, ("BAD_STATE",), True),
     "job.get": Method(JobGetParams, JobGetResult, (), False),

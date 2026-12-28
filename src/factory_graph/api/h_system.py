@@ -7,6 +7,7 @@ from typing import Any
 
 from .. import db, unit
 from ..app import App
+from ..language import read_language, write_language
 from . import schema as s
 from .h_projects import unregistered
 from .server import RequestContext, RpcError, handler
@@ -62,6 +63,16 @@ def path(ctx: RequestContext, params: s.SystemPathParams) -> Any:
     if not os.path.isdir(found):
         raise RpcError("NOT_FOUND", "that folder does not exist", what=params.kind, id=params.id)
     return {"path": str(found)}
+
+
+@handler("language.get")
+def language_get(ctx: RequestContext, _params: s.LanguageGetParams) -> Any:
+    return {"language": read_language(ctx.context.config_dir, ctx.context.env)}
+
+
+@handler("language.set")
+def language_set(ctx: RequestContext, params: s.LanguageSetParams) -> Any:
+    return {"language": write_language(ctx.context.config_dir, params.language)}
 
 
 @handler("settings.get")

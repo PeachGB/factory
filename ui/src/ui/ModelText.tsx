@@ -2,12 +2,13 @@ import { useState } from "react";
 import Markdown from "react-markdown";
 import { transport } from "../api/client";
 import { toApiError, type ApiError } from "../api/transport";
-import { visible } from "../text/es";
+import { useText, visible } from "../text";
 import { Button, Dialog } from "./kit";
 import { ErrorNote } from "./kit-extra";
 
 /** Markdown written by a model or a repository: no HTML, no images, and links show their address before they open. */
 export function ModelText({ children }: { children: string }) {
+  const { t } = useText();
   const [link, setLink] = useState<string | null>(null);
   const [failed, setFailed] = useState<ApiError | null>(null);
   const open = (url: string) => {
@@ -24,11 +25,11 @@ export function ModelText({ children }: { children: string }) {
       >{children}</Markdown>
       <ErrorNote error={failed} />
       {link && (
-        <Dialog title="¿Abrir este link?" onClose={() => setLink(null)} footer={<>
-          <Button onClick={() => setLink(null)}>No abrir</Button>
-          <Button kind="primary" onClick={() => open(link)}>Abrir en el navegador</Button>
+        <Dialog title={t("openLinkTitle")} onClose={() => setLink(null)} footer={<>
+          <Button onClick={() => setLink(null)}>{t("doNotOpen")}</Button>
+          <Button kind="primary" onClick={() => open(link)}>{t("openInBrowser")}</Button>
         </>}>
-          <p>Lo escribió un modelo. Va a esta dirección:</p>
+          <p>{t("openLinkBody")}</p>
           <pre className="well wrap-anywhere" style={{ whiteSpace: "pre-wrap" }}>{visible(link)}</pre>
         </Dialog>
       )}

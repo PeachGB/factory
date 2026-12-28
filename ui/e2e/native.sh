@@ -24,7 +24,7 @@ trap cleanup EXIT
 "$xvfb" "$display" -screen 0 1440x900x24 -nolisten tcp >/dev/null 2>&1 & pids+=($!)
 sleep 1
 unset WAYLAND_DISPLAY
-export DISPLAY=$display GDK_BACKEND=x11 LIBGL_ALWAYS_SOFTWARE=1
+export DISPLAY=$display GDK_BACKEND=x11 LIBGL_ALWAYS_SOFTWARE=1 LANG=es_AR.UTF-8
 export TAURI_AUTOMATION=true TAURI_WEBVIEW_AUTOMATION=true
 dbus-run-session -- "$webdriver" --port="$port" >/dev/null 2>&1 & pids+=($!)
 sleep 2

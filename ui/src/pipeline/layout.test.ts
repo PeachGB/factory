@@ -1,6 +1,6 @@
 import { describe, expect, it } from "vitest";
 import type { Run } from "../api/types.gen";
-import { currentRuns, slotStates, type Bar } from "./layout";
+import { currentRuns, slotStates, type Stage } from "./layout";
 
 const run = (over: Partial<Run>): Run => ({
   id: 1, generation: 0, node: "build", agent: "build", role: "build", round: 0, tree: null,
@@ -8,7 +8,7 @@ const run = (over: Partial<Run>): Run => ({
   model: null, handovers: [], output: null, error: null, usage: [], ...over,
 });
 
-const bars: Bar[] = [{ id: "build", group: false, slots: [{ id: "build", type: "agent", label: "Tano", optional: false }] }];
+const stages: Stage[] = [{ id: "build", group: false, slots: [{ id: "build", type: "agent", label: "Builder", optional: false }] }];
 
 describe("attempt generations", () => {
   it("keeps only the runs of the current generation", () => {
@@ -17,10 +17,10 @@ describe("attempt generations", () => {
     expect(currentRuns({ generation: 2 }, runs)).toEqual([]);
   });
 
-  it("does not show a previous failed attempt in the table after retry", () => {
+  it("does not show a previous failed attempt in the stages after retry", () => {
     const ticket = { state: "queued" as const, stage: null, generation: 1, question: null };
     const old = [run({ id: 1, generation: 0, state: "failed" })];
-    expect(slotStates(bars, ticket, old)).toEqual({ build: "waiting" });
-    expect(slotStates(bars, { ...ticket, state: "done" }, [...old, run({ id: 2, generation: 1, state: "ok" })])).toEqual({ build: "ok" });
+    expect(slotStates(stages, ticket, old)).toEqual({ build: "waiting" });
+    expect(slotStates(stages, { ...ticket, state: "done" }, [...old, run({ id: 2, generation: 1, state: "ok" })])).toEqual({ build: "ok" });
   });
 });

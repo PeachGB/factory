@@ -11,8 +11,9 @@ from .. import templates
 from ..chat import CONFIRMING, ChatStore, JobRecord, check_proposal
 from ..queue import StateError
 from .schema import (
-    METHODS, ChatArchiveParams, ChatCreateParams, ChatMessagesParams, ChatSendParams, ChatThreadsParams, JobCancelParams,
-    JobGetParams, ProposalConfirmParams, ProposalDismissParams, TicketPreflightParams,
+    METHODS, ChatArchiveParams, ChatCreateParams, ChatMessagesParams, ChatSendParams, ChatSetModelParams,
+    ChatThreadsParams, JobCancelParams, JobGetParams, ProposalConfirmParams, ProposalDismissParams,
+    TicketPreflightParams,
 )
 from .server import HANDLERS, RequestContext, RpcError, handler
 
@@ -54,8 +55,27 @@ def create(ctx: RequestContext, params: ChatCreateParams) -> Any:
 
 @handler("chat.archive")
 def archive(ctx: RequestContext, params: ChatArchiveParams) -> Any:
-    ChatStore(ctx.context.queue).archive(params.thread_id)
+    store = ChatStore(ctx.context.queue)
+    job = store.pending_job(params.thread_id)
+    store.archive(params.thread_id)
+    if job is not None:
+        scheduler = getattr(ctx.context, "scheduler", None)
+        if scheduler is not None:
+            scheduler.cancel_job(job.id)
     return {}
+
+
+@handler("chat.set_model")
+def set_model(ctx: RequestContext, params: ChatSetModelParams) -> Any:
+    store = ChatStore(ctx.context.queue)
+    store.project_of(params.thread_id)
+    if params.model is not None:
+        provider = params.model.split("/", 1)[0]
+        if provider not in ctx.context.config.providers:
+            raise _invalid([templates.issue(
+                "model", "unknown_provider", f"El proveedor '{provider}' no está configurado.",
+            )])
+    return store.set_model(params.thread_id, params.model)
 
 
 @handler("chat.messages")

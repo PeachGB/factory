@@ -28,8 +28,8 @@ export interface Transport {
   onState(listener: (state: BridgeState) => void): () => void;
   openFolder(kind: "repo" | "integration" | "try", id: string): Promise<void>;
   openLink(url: string): Promise<void>;
-  pickRepo(): Promise<string | null>;
-  pickImport(): Promise<string | null>;
-  saveExport(kind: "pipeline" | "agent", id: string): Promise<boolean>;
-  startService(): Promise<void>;
+  pickRepo(language?: string): Promise<string | null>;
+  pickImport(language?: string): Promise<string | null>;
+  saveExport(kind: "pipeline" | "agent", id: string, language?: string): Promise<boolean>;
+  startService(language?: string): Promise<void>;
 }

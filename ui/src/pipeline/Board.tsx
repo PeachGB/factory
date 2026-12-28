@@ -5,49 +5,49 @@ import {
 } from "@xyflow/react";
 import "@xyflow/react/dist/style.css";
 import type { Issue, PipelineDoc } from "../api/types.gen";
-import { Figure } from "../crew/Figure";
-import { PIECE } from "../text/es";
+import { useText } from "../text";
+import { RoleIcon } from "../ui/RoleIcon";
 import { Icon, type IconName } from "../ui/Icon";
 import { GROUP_PAD, MEMBER_Y, isBack, members, outcomes, positions, type Agents, type Node, type Outcome } from "./model";
 import "./board.css";
 
-export const SAY: Record<Outcome, string> = {
-  ok: "listo", accept: "acepta", reject: "rechaza", pass: "pasan", fail: "fallan", yes: "sí", no: "no", answered: "contestada",
-  approved: "aprobado", rejected: "rechazado", clean: "sin conflicto", conflict: "conflicto",
-};
-export const ICON: Record<string, IconName> = { checks: "terminal", integrate: "merge", merge: "merge", approval: "bell", question: "chat", condition: "pipe", report: "file", group: "crew" };
+export const ICON: Record<string, IconName> = { checks: "terminal", integrate: "merge", merge: "merge", approval: "bell", question: "chat", condition: "pipe", report: "file", group: "agents" };
 
 type PieceData = { node: Node; agents: Agents; out: Outcome[]; bad: boolean; warn: boolean; count: number; locked: boolean };
-type Piece = FlowNode<PieceData, "piece" | "rod">;
+type Piece = FlowNode<PieceData, "piece" | "group">;
 type WireData = { label: string; back: boolean };
 type Wire = FlowEdge<WireData, "wire">;
 
-export const nodeName = (node: Node, agents: Agents) => (node.type === "agent" ? agents[node.agent]?.name ?? node.agent : node.type === "group" ? node.label : PIECE[node.type] ?? node.id);
+export const nodeName = (node: Node, agents: Agents, pieceName: (id: string) => string = (id) => id, groupLabel: (label: string, nodeId: string) => string = (label) => label) =>
+  node.type === "agent" ? agents[node.agent]?.name ?? node.agent : node.type === "group" ? groupLabel(node.label, node.id) : pieceName(node.type) ?? node.id;
 
 function Handles({ out, inside }: { out: Outcome[]; inside: boolean }) {
+  const { outcomeName } = useText();
   if (inside) return null;
   return <>
     <Handle type="target" position={Position.Left} id="in" />
     <Handle type="target" position={Position.Top} id="back" className="handle-back-in" />
-    {out.map((on) => <Handle key={on} type="source" id={on} position={isBack(on) ? Position.Top : on === "no" ? Position.Bottom : Position.Right} className={isBack(on) ? "handle-back" : ""} title={SAY[on]} />)}
+    {out.map((on) => <Handle key={on} type="source" id={on} position={isBack(on) ? Position.Top : on === "no" ? Position.Bottom : Position.Right} className={isBack(on) ? "handle-back" : ""} title={outcomeName(on)} />)}
   </>;
 }
 
 const PieceView = memo(function PieceView({ data, selected }: NodeProps<Piece>) {
+  const { t, pieceName, pipelineNodeLabel } = useText();
   const { node, agents, out, bad, warn } = data;
   const agent = node.type === "agent" ? agents[node.agent] : undefined;
   return (
     <div className={`bp ${selected ? "bp-selected" : ""} ${bad ? "bp-bad" : warn ? "bp-warn" : ""} ${node.type === "agent" && node.optional ? "bp-optional" : ""}`}>
       <Handles out={out} inside={node.type === "agent" && !!node.group} />
-      {agent ? <Figure look={agent.look} size={62} /> : <span className="bp-plate"><Icon name={node.type === "agent" ? "warn" : ICON[node.type] ?? "dot"} size={22} /></span>}
-      <span className="bp-name">{nodeName(node, agents)}</span>
-      {node.type === "agent" && node.optional && <span className="bp-note">si hace falta</span>}
+      {agent ? <RoleIcon role={agent.role} size={46} /> : <span className="bp-plate"><Icon name={node.type === "agent" ? "warn" : ICON[node.type] ?? "dot"} size={22} /></span>}
+      <span className="bp-name">{nodeName(node, agents, pieceName, pipelineNodeLabel)}</span>
+      {node.type === "agent" && node.optional && <span className="bp-note">{t("boardOptional")}</span>}
     </div>
   );
 });
 
-const RodView = memo(function RodView({ data, selected }: NodeProps<Piece>) {
-  return <div className={`rod ${selected ? "bp-selected" : ""} ${data.bad ? "bp-bad" : ""}`} style={{ height: data.count * MEMBER_Y + GROUP_PAD }}><Handles out={data.out} inside={false} /><span className="rod-name">{data.node.type === "group" && data.node.label}</span></div>;
+const GroupView = memo(function GroupView({ data, selected }: NodeProps<Piece>) {
+  const { pipelineNodeLabel } = useText();
+  return <div className={`bp-group ${selected ? "bp-selected" : ""} ${data.bad ? "bp-bad" : ""}`} style={{ height: data.count * MEMBER_Y + GROUP_PAD }}><Handles out={data.out} inside={false} /><span className="bp-group-name">{data.node.type === "group" && pipelineNodeLabel(data.node.label, data.node.id)}</span></div>;
 });
 
 function WireView({ sourceX, sourceY, targetX, targetY, sourcePosition, targetPosition, data, markerEnd, selected }: EdgeProps<Wire>) {
@@ -67,17 +67,20 @@ function WireView({ sourceX, sourceY, targetX, targetY, sourcePosition, targetPo
   </>;
 }
 
-const nodeTypes = { piece: PieceView, rod: RodView };
+const nodeTypes = { piece: PieceView, group: GroupView };
 const edgeTypes = { wire: WireView };
 
-export function toFlow(doc: PipelineDoc, agents: Agents, issues: Issue[], selected: string | null, locked: boolean): { nodes: Piece[]; edges: Wire[] } {
+export function toFlow(
+  doc: PipelineDoc, agents: Agents, issues: Issue[], selected: string | null, locked: boolean,
+  outcomeName: (on: string) => string, pieceName: (id: string) => string, groupLabel: (label: string, nodeId: string) => string,
+): { nodes: Piece[]; edges: Wire[] } {
   const at = positions(doc);
   const flagged = (severity: Issue["severity"]) => new Set(issues.filter((i) => i.severity === severity).map((i) => i.node_id));
   const [bad, warn] = [flagged("error"), flagged("warning")];
   const make = (node: Node, position: { x: number; y: number }, extra: Partial<Piece> = {}): Piece => ({
-    id: node.id, type: node.type === "group" ? "rod" : "piece", position, selected: node.id === selected,
+    id: node.id, type: node.type === "group" ? "group" : "piece", position, selected: node.id === selected,
     data: { node, agents, out: outcomes(node, agents), bad: bad.has(node.id), warn: warn.has(node.id), count: node.type === "group" ? members(doc, node.id).length : 0, locked },
-    ariaLabel: nodeName(node, agents), ...extra,
+    ariaLabel: nodeName(node, agents, pieceName, groupLabel), ...extra,
   });
   const nodes: Piece[] = [];
   // React Flow needs a parent before its children.
@@ -88,7 +91,7 @@ export function toFlow(doc: PipelineDoc, agents: Agents, issues: Issue[], select
     const obvious = e.on === "ok" || e.on === "answered";
     return {
       id: `${e.from}:${e.on}`, type: "wire", source: e.from, sourceHandle: e.on, target: e.to, targetHandle: back ? "back" : "in",
-      data: { label: obvious ? "" : SAY[e.on], back }, markerEnd: { type: MarkerType.ArrowClosed, color: back ? "#ffb4a6" : "#f2f6f4", width: 16, height: 16 },
+      data: { label: obvious ? "" : outcomeName(e.on), back }, markerEnd: { type: MarkerType.ArrowClosed, color: back ? "var(--bad)" : "var(--line-2)", width: 16, height: 16 },
     };
   });
   return { nodes, edges };
@@ -98,12 +101,16 @@ export function Board({ doc, agents, issues, selected, locked, onSelect, onMove,
   doc: PipelineDoc; agents: Agents; issues: Issue[]; selected: string | null; locked: boolean;
   onSelect: (id: string | null) => void; onMove: (id: string, at: { x: number; y: number }) => void; onConnect: (from: string, on: Outcome, to: string) => void;
 }) {
-  const flow = useMemo(() => toFlow(doc, agents, issues, selected, locked), [doc, agents, issues, selected, locked]);
+  const { t, outcomeName, pieceName, pipelineNodeLabel } = useText();
+  const flow = useMemo(
+    () => toFlow(doc, agents, issues, selected, locked, outcomeName, pieceName, pipelineNodeLabel),
+    [doc, agents, issues, selected, locked, outcomeName, pieceName, pipelineNodeLabel],
+  );
   const top = (id: string | null) => { const n = doc.nodes.find((x) => x.id === id); return n?.type === "agent" && n.group ? n.group : id; };
   return (
     <ReactFlow<Piece, Wire>
       nodes={flow.nodes} edges={flow.edges} nodeTypes={nodeTypes} edgeTypes={edgeTypes} fitView fitViewOptions={{ padding: "28px", maxZoom: 1.1 }}
-      minZoom={0.3} maxZoom={1.6} nodesDraggable={!locked} nodesConnectable={!locked} deleteKeyCode={null} aria-label="Dibujo de la pipeline"
+      minZoom={0.3} maxZoom={1.6} nodesDraggable={!locked} nodesConnectable={!locked} deleteKeyCode={null} aria-label={t("pipelineBoardAria")}
       onNodesChange={(changes) => {
         // Only positions belong to the document. Applying the changes to the drawing gives the new ones.
         if (locked) return;
@@ -116,7 +123,7 @@ export function Board({ doc, agents, issues, selected, locked, onSelect, onMove,
       onNodeClick={(_, n) => onSelect(n.id)} onPaneClick={() => onSelect(null)} onEdgeClick={(_, e) => onSelect(e.source)}
       onConnect={(c: Connection) => { const to = top(c.target); if (c.source && to && c.sourceHandle && c.source !== to) onConnect(c.source, c.sourceHandle as Outcome, to); }}
     >
-      <Background color="rgb(255 255 255 / 0.12)" gap={22} />
+      <Background color="var(--line)" gap={22} />
       <Controls showInteractive={false} />
     </ReactFlow>
   );

@@ -1,6 +1,7 @@
 import { useCallback, useEffect, useRef, useState } from "react";
 import { transport, useBridge } from "./client";
 import { ApiError, toApiError } from "./transport";
+import { getLang } from "../text";
 
 export type StartState = { starting: boolean; error: ApiError | null };
 export const START_IDLE: StartState = { starting: false, error: null };
@@ -100,7 +101,7 @@ export function useServiceStart() {
   const starterRef = useRef<ServiceStarter | null>(null);
   const [state, setState] = useState<StartState>(START_IDLE);
   useEffect(() => {
-    const starter = new ServiceStarter(() => transport.startService());
+    const starter = new ServiceStarter(() => transport.startService(getLang()));
     starterRef.current = starter;
     setState(starter.getState());
     const off = starter.subscribe(() => setState(starter.getState()));

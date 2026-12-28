@@ -28,7 +28,7 @@ try {
   assert.equal(await nodes(), n0 + 1);
   assert.equal(await edges(), e0 + 2, "the new piece is connected both ways");
   await page.screenshot({ path: `${out}/editor-approval.png` });
-  await piece("Elsa").click();
+  await piece("Reviewer").click();
   await page.getByLabel("Agregar una pieza").selectOption({ index: 1 });
   assert.equal(await nodes(), n0 + 2, "a parallel agent joins the group");
   await page.getByRole("button", { name: "Sacar" }).click();
@@ -40,16 +40,16 @@ try {
   await page.keyboard.press("Control+z"); await page.keyboard.press("Control+z"); await page.keyboard.press("Control+z");
   assert.deepEqual([await nodes(), await edges()], [n0, e0]);
   // Moving a piece changes only where it is drawn.
-  const box = await piece("Tano").boundingBox();
+  const box = await piece("Builder").boundingBox();
   await page.mouse.move(box.x + 30, box.y + 30); await page.mouse.down();
   await page.mouse.move(box.x + 60, box.y + 130, { steps: 8 }); await page.mouse.up();
-  const moved = await piece("Tano").boundingBox();
+  const moved = await piece("Builder").boundingBox();
   assert.ok(moved.y - box.y > 60, `moved ${moved.y - box.y}`);
   assert.equal(await page.getByRole("button", { name: "Acomodar" }).isEnabled(), true);
   // Drag from an outcome of one piece to another piece.
   await piece("Checks").click();
   const from = await piece("Checks").locator(".handle-back").boundingBox();
-  const to = await piece("Vera").locator(".react-flow__handle-left").boundingBox();
+  const to = await piece("Architect").locator(".react-flow__handle-left").boundingBox();
   await page.mouse.move(from.x + from.width / 2, from.y + from.height / 2); await page.mouse.down();
   await page.mouse.move(to.x + to.width / 2, to.y + to.height / 2, { steps: 12 }); await page.mouse.up();
   assert.equal(await page.getByLabel("Si fallan, sigue").inputValue(), "architect");

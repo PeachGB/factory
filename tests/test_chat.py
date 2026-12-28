@@ -8,7 +8,7 @@ from typing import Any
 
 import pytest
 
-from factory_graph import chat
+from factory_graph import chat, jobs
 from factory_graph.api import h_chat, server
 from factory_graph.api.schema import METHODS
 from factory_graph.api.server import HANDLERS, RpcError
@@ -124,7 +124,10 @@ class Api:
         self.store = ChatStore(queue)
         scheduler = types.SimpleNamespace(kick=self._kick, cancel_job=self._cancel)
         projects = types.SimpleNamespace(get=self._project)
-        context = types.SimpleNamespace(queue=queue, scheduler=scheduler, projects=projects)
+        context = types.SimpleNamespace(
+            queue=queue, scheduler=scheduler, projects=projects,
+            config=types.SimpleNamespace(providers={"opencode-go": object(), "claude-code": object()}),
+        )
         self.ctx = server.RequestContext(server=None, connection=None, context=context)  # type: ignore[arg-type]
 
     def _kick(self) -> None:
@@ -259,3 +262,65 @@ def test_confirm_checks_edited_params_and_a_failure_leaves_it_pending(
     assert seen[0].title == "Otro" and seen[0].project_id == "web" and seen[0].client_key == f"proposal-{proposal}"
     assert store.proposal(proposal)[0]["state"] == "pending"
     assert api("proposal.dismiss", id=proposal)["state"] == "dismissed"
+
+
+def test_threads_history_and_model_survive_a_restart(tmp_path: Path) -> None:
+    state = tmp_path / "state"
+    first = TicketQueue(state)
+    store = ChatStore(first)
+    thread = store.create_thread("web")["id"]
+    _, job_id = store.send(thread, "Primera conversación")
+    store.start_job(job_id)
+    assert store.end_job(job_id, "done", reply=("Respuesta", []))
+    second = store.create_thread("web")["id"]
+    saved = store.set_model(thread, "opencode-go/glm-5.3")
+    assert saved["model"] == "opencode-go/glm-5.3"
+    store.archive(second)
+
+    reopened = ChatStore(TicketQueue(state))
+    listed = reopened.threads("web")
+    assert [item["id"] for item in listed] == [thread]
+    assert listed[0]["title"] == "Primera conversación"
+    assert listed[0]["model"] == "opencode-go/glm-5.3"
+    assert listed[0]["pending_job_id"] is None and listed[0]["pending_job_state"] is None
+    assert reopened.thread_model(thread) == "opencode-go/glm-5.3"
+    assert reopened.messages(thread)[-1]["text"] == "Respuesta"
+
+
+def test_set_model_validation_and_pending_marker_over_the_api(api: Api, store: ChatStore) -> None:
+    thread = api("chat.create", project_id="web")["id"]
+    changed = api("chat.set_model", thread_id=thread, model="opencode-go/glm-5.3")
+    assert changed["model"] == "opencode-go/glm-5.3"
+    assert api("chat.set_model", thread_id=thread, model=None)["model"] is None
+    with pytest.raises(RpcError) as error:
+        api("chat.set_model", thread_id=thread, model="nope/model")
+    assert kind_of(error) == "INVALID_PARAMS"
+    with pytest.raises(RpcError) as error:
+        api("chat.set_model", thread_id="c-missing00", model="opencode-go/glm-5.3")
+    assert kind_of(error) == "NOT_FOUND"
+
+    sent = api("chat.send", thread_id=thread, text="Hola")
+    listed = api("chat.threads", project_id="web")["threads"]
+    assert listed[0]["pending_job_id"] == sent["job_id"]
+    assert listed[0]["pending_job_state"] == "queued"
+    api("job.cancel", id=sent["job_id"])
+    assert api("chat.threads", project_id="web")["threads"][0]["pending_job_id"] is None
+
+
+def test_archiving_a_generating_thread_cancels_its_job(api: Api, store: ChatStore) -> None:
+    thread = api("chat.create", project_id="web")["id"]
+    sent = api("chat.send", thread_id=thread, text="Hola")
+    assert store.pending_job(thread).id == sent["job_id"]
+    assert api("chat.archive", thread_id=thread) == {}
+    assert api.cancelled == [sent["job_id"]]
+    assert store.job(sent["job_id"]).state == "cancelled"
+    assert api("chat.threads", project_id="web")["threads"] == []
+
+
+def test_dropped_proposal_note_follows_language(tmp_path: Path) -> None:
+    queue = TicketQueue(tmp_path / "state")
+    output = {"text": "Hola", "proposals": [{"kind": "nope", "params_json": "{}"}]}
+    es, _ = jobs._chat_reply(output, queue, "web", "es")
+    en, _ = jobs._chat_reply(output, queue, "web", "en")
+    assert es.endswith("(Descarté una propuesta que no se podía aplicar.)")
+    assert en.endswith("(Dropped a proposal that could not be applied.)")

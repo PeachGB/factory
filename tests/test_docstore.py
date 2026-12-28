@@ -237,7 +237,7 @@ def test_agents_builtin_override_delete_and_restore(env: Env) -> None:
     original, original_hash, builtin, issues = store.get_agent("build")
     assert builtin and _errors(issues) == []
 
-    changed = original.model_copy(update={"name": "Tano Nuevo", "prompt": "Hacé el trabajo."})
+    changed = original.model_copy(update={"name": "Builder Nuevo", "prompt": "Hacé el trabajo."})
     new_hash, warnings = store.save_agent(changed, base_hash=original_hash)
     assert new_hash == docstore.document_hash(changed)
     assert all(issue.severity == "warning" for issue in warnings)
@@ -245,7 +245,7 @@ def test_agents_builtin_override_delete_and_restore(env: Env) -> None:
     assert stat.S_IMODE(path.stat().st_mode) == 0o600
     assert stat.S_IMODE(path.parent.stat().st_mode) == 0o700
     rows = {row.id: row for row in store.list_agents()}
-    assert rows["build"].builtin and rows["build"].modified and rows["build"].name == "Tano Nuevo"
+    assert rows["build"].builtin and rows["build"].modified and rows["build"].name == "Builder Nuevo"
 
     with pytest.raises(Conflict):
         store.save_agent(changed, base_hash=original_hash)
@@ -584,3 +584,64 @@ def test_writing_tightens_an_existing_group_writable_config_dir(env: Env) -> Non
     doc = _custom_pipeline(env.store, "default", "tightened")
     env.store.save_pipeline(doc)
     assert stat.S_IMODE(config_dir.stat().st_mode) == 0o700
+
+
+def test_saved_agent_with_legacy_look_and_personality_still_loads(env: Env) -> None:
+    legacy = {
+        "schema": 1,
+        "id": "legacy-build",
+        "name": "Legacy Builder",
+        "role": "build",
+        "look": {
+            "head": "round", "hair": "short", "gear": "helmet", "shirt": "plain",
+            "face": "smile", "skin": 1, "hairColor": 0, "colorA": 2, "colorB": 3,
+        },
+        "personality": "Arregla lo que falla sin vueltas.",
+        "prompt": None,
+        "models": ["opencode-go/model-a"],
+        "escalation": [],
+        "escalate_after": 2,
+        "effort": None,
+        "access": "write",
+        "timeout_s": 3600,
+        "max_turns": 150,
+        "skills": [],
+    }
+    agents_dir = env.config_dir / "agents"
+    agents_dir.mkdir(mode=0o700, parents=True, exist_ok=True)
+    path = agents_dir / "legacy-build.json"
+    path.write_text(json.dumps(legacy), encoding="utf-8")
+    path.chmod(0o600)
+
+    doc, _digest, builtin, issues = env.store.get_agent("legacy-build")
+    assert doc.description == "Arregla lo que falla sin vueltas."
+    assert not hasattr(doc, "look")
+    assert builtin is False and _errors(issues) == []
+    rows = {row.id: row for row in env.store.list_agents()}
+    assert rows["legacy-build"].name == "Legacy Builder"
+    assert _errors(rows["legacy-build"].issues) == []
+    assert env.store.effective_agents()["legacy-build"].description == doc.description
+
+
+def test_saved_legacy_builtin_override_migrates_old_name_and_description(env: Env) -> None:
+    legacy = {
+        "schema": 1, "id": "build", "name": "Tano", "role": "build",
+        "look": {"head": "square", "hair": "short", "gear": "helmet", "shirt": "stripes",
+                 "face": "moustache", "skin": 2, "hairColor": 1, "colorA": 5, "colorB": 9},
+        "personality": "Le gusta ver el código funcionando y lo arregla sin vueltas.",
+        "prompt": None, "models": ["opencode-go/model-a"], "escalation": [],
+        "escalate_after": 2, "effort": None, "access": "write",
+        "timeout_s": 3600, "max_turns": 150, "skills": [],
+    }
+    agents_dir = env.config_dir / "agents"
+    agents_dir.mkdir(mode=0o700, parents=True, exist_ok=True)
+    path = agents_dir / "build.json"
+    path.write_text(json.dumps(legacy), encoding="utf-8")
+    path.chmod(0o600)
+    doc, _digest, builtin, issues = env.store.get_agent("build")
+    assert builtin and _errors(issues) == []
+    assert doc.name == "Builder"
+    assert doc.description == "Implementa los cambios en el código y corrige lo que rechazan las revisiones."
+    assert env.store.list_agents()
+    row = next(row for row in env.store.list_agents() if row.id == "build")
+    assert row.name == "Builder"

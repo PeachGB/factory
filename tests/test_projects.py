@@ -449,3 +449,45 @@ def test_hostile_repository_config_cannot_run_programs(env: Env, tmp_path: Path)
     changed = added.doc.model_copy(update={"integration_branch": "factory/other"})
     env.projects.update(changed, added.hash, lambda project_id: False)
     assert not marker.exists()
+
+
+def test_probe_expands_tilde_home_for_current_user(env: Env) -> None:
+    helper = GitHelper(env.home)
+    helper.git(env.home, "init", "-q", "-b", "main")
+    (env.home / "a.txt").write_text("base\n", encoding="utf-8")
+    helper.git(env.home, "add", "-A")
+    helper.git(env.home, "commit", "-qm", "init")
+
+    home_probe = env.projects.probe("~")
+    assert Path(home_probe.repo) == env.home.resolve()
+    assert home_probe.suggested.repo == str(env.home.resolve())
+    doc = home_probe.suggested.model_dump(mode="json", exclude={"id"})
+    doc["repo"] = "~"
+    stored = env.projects.add(doc)
+    assert Path(stored.doc.repo) == env.home.resolve()
+
+
+def test_probe_and_add_expand_tilde_subpath_and_reject_other_users(env: Env) -> None:
+    helper = GitHelper(env.home)
+    nested = env.home / "projects" / "inside"
+    nested.mkdir(parents=True)
+    helper.git(nested, "init", "-q", "-b", "main")
+    (nested / "b.txt").write_text("base\n", encoding="utf-8")
+    helper.git(nested, "add", "-A")
+    helper.git(nested, "commit", "-qm", "init")
+
+    nested_probe = env.projects.probe("~/projects/inside")
+    assert Path(nested_probe.repo) == nested.resolve()
+    doc = nested_probe.suggested.model_dump(mode="json", exclude={"id"})
+    doc["repo"] = "~/projects/inside"
+    stored = env.projects.add(doc)
+    assert Path(stored.doc.repo) == nested.resolve()
+
+    # An update that sends the same repo through ~ keeps pointing to the same project.
+    updated = stored.doc.model_copy(update={"repo": "~/projects/inside", "name": "Renamed"})
+    saved = env.projects.update(updated, stored.hash)
+    assert Path(saved.doc.repo) == nested.resolve()
+
+    with pytest.raises(RepoError) as exc:
+        env.projects.probe("~other/inside")
+    assert exc.value.reason == "not_git"

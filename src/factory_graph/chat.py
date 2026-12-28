@@ -70,15 +70,28 @@ class ChatStore:
 
     # --- threads ---------------------------------------------------------------
 
+    def _thread_view(self, conn: Any, row: Any) -> dict[str, Any]:
+        pending = conn.execute(
+            "SELECT id, state FROM jobs WHERE kind = 'chat' AND state IN ('queued', 'running') "
+            "AND json_extract(input_json, '$.thread_id') = ? ORDER BY created_at DESC LIMIT 1",
+            (row["id"],),
+        ).fetchone()
+        item = dict(row)
+        item.setdefault("model", None)
+        item["pending_job_id"] = None if pending is None else pending["id"]
+        item["pending_job_state"] = None if pending is None else pending["state"]
+        return item
+
     def threads(self, project_id: str) -> list[dict[str, Any]]:
         with self.queue.transaction(immediate=False) as conn:
             rows = conn.execute(
-                "SELECT t.id, t.title, t.created_at, COALESCE(MAX(m.created_at), t.created_at) AS last_at "
+                "SELECT t.id, t.title, t.created_at, t.model, "
+                "COALESCE(MAX(m.created_at), t.created_at) AS last_at "
                 "FROM threads t LEFT JOIN messages m ON m.thread_id = t.id "
                 "WHERE t.project_id = ? AND t.archived = 0 GROUP BY t.id ORDER BY last_at DESC, t.id",
                 (project_id,),
             ).fetchall()
-        return [dict(row) for row in rows]
+            return [self._thread_view(conn, row) for row in rows]
 
     def create_thread(self, project_id: str) -> dict[str, Any]:
         thread_id, stamp = f"c-{secrets.token_hex(4)}", now()
@@ -87,13 +100,44 @@ class ChatStore:
                 "INSERT INTO threads(id, project_id, created_at) VALUES (?, ?, ?)", (thread_id, project_id, stamp),
             )
             self._event(conn, project_id, thread_id)
-        return {"id": thread_id, "title": "", "created_at": stamp, "last_at": stamp}
+            row = conn.execute(
+                "SELECT t.id, t.title, t.created_at, t.model, "
+                "COALESCE(MAX(m.created_at), t.created_at) AS last_at "
+                "FROM threads t LEFT JOIN messages m ON m.thread_id = t.id WHERE t.id = ? GROUP BY t.id",
+                (thread_id,),
+            ).fetchone()
+            return self._thread_view(conn, row)
+
+    def set_model(self, thread_id: str, model: str | None) -> dict[str, Any]:
+        with self.queue.transaction() as conn:
+            thread = self._thread(conn, thread_id)
+            conn.execute("UPDATE threads SET model = ? WHERE id = ?", (model, thread_id))
+            self._event(conn, thread["project_id"], thread_id)
+            row = conn.execute(
+                "SELECT t.id, t.title, t.created_at, t.model, "
+                "COALESCE(MAX(m.created_at), t.created_at) AS last_at "
+                "FROM threads t LEFT JOIN messages m ON m.thread_id = t.id WHERE t.id = ? GROUP BY t.id",
+                (thread_id,),
+            ).fetchone()
+            return self._thread_view(conn, row)
+
+    def thread_model(self, thread_id: str) -> str | None:
+        with self.queue.transaction(immediate=False) as conn:
+            row = self._thread(conn, thread_id)
+        return row["model"]
 
     def archive(self, thread_id: str) -> None:
         with self.queue.transaction() as conn:
             project_id = self._thread(conn, thread_id)["project_id"]
             conn.execute("UPDATE threads SET archived = 1 WHERE id = ?", (thread_id,))
             self._event(conn, project_id, thread_id)
+
+    def pending_job(self, thread_id: str) -> JobRecord | None:
+        """The queued or running job of a thread, if any."""
+        with self.queue.transaction(immediate=False) as conn:
+            self._thread(conn, thread_id)
+            row = self._pending(conn, thread_id)
+        return None if row is None else _job(row)
 
     def project_of(self, thread_id: str) -> str:
         with self.queue.transaction(immediate=False) as conn:

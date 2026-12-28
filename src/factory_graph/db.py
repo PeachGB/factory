@@ -160,7 +160,8 @@ CREATE TABLE threads (
     project_id TEXT NOT NULL,
     title TEXT NOT NULL DEFAULT '',
     archived INTEGER NOT NULL DEFAULT 0,
-    created_at TEXT NOT NULL
+    created_at TEXT NOT NULL,
+    model TEXT                            -- provider/model chosen for this chat; NULL means the chat role default
 ) STRICT;
 CREATE TABLE messages (
     id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -309,6 +310,17 @@ def _ensure_retry_column(conn: sqlite3.Connection) -> None:
         )
 
 
+def _ensure_thread_model_column(conn: sqlite3.Connection) -> None:
+    columns = {
+        str(row[1]) for row in conn.execute("PRAGMA table_info(threads)").fetchall()
+    }
+    if columns and "model" not in columns:
+        _run_in_transaction(
+            conn,
+            ["ALTER TABLE threads ADD COLUMN model TEXT"],
+        )
+
+
 def _ensure_crash_index(conn: sqlite3.Connection) -> None:
     try:
         conn.execute(
@@ -356,6 +368,7 @@ def open(path: str | Path) -> sqlite3.Connection:
                 _run_in_transaction(conn, scripts)
             elif version == SCHEMA_VERSION:
                 _ensure_retry_column(conn)
+            _ensure_thread_model_column(conn)
             _ensure_crash_index(conn)
         finally:
             conn.close()

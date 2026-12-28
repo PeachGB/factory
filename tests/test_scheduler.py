@@ -61,6 +61,17 @@ if mode == "ignore_term":
 
 if ticket_id.startswith("j-"):
     record("job_started")
+    if mode == "job_child":
+        import subprocess
+        child = subprocess.Popen([
+            sys.executable, "-c",
+            "import ctypes, signal, time; "
+            "ctypes.CDLL(None, use_errno=True).prctl(1, signal.SIGKILL, 0, 0, 0); "
+            "time.sleep(120)",
+        ])
+        record("child", child_pid=child.pid)
+        while True:
+            time.sleep(0.2)
     if mode in ("sleep", "ignore_term"):
         while True:
             time.sleep(0.2)
@@ -548,5 +559,30 @@ def test_cancel_job_running_and_queued(tmp_path: Path) -> None:
                 message="cancelled job exited",
             )
             assert scheduler.cancel_job("j-missing00") is False
+
+    asyncio.run(scenario())
+
+
+def test_cancel_job_kills_the_child_model_process(tmp_path: Path) -> None:
+    queue, stub, env = _fresh(tmp_path, mode="job_child")
+    _add_job(queue, "j-abcdef03")
+    scheduler = Scheduler(
+        queue, lambda: [], lambda: 2, lambda item_id: [],
+        job_argv=lambda job_id: [sys.executable, str(stub), job_id],
+        env=env, interval=0.03, job_limit_s=60.0, max_jobs=1,
+    )
+
+    async def scenario():
+        async with _running(scheduler):
+            await _wait(
+                lambda: len(_records(tmp_path, "child")) == 1,
+                message="test job child started",
+            )
+            child_pid = _records(tmp_path, "child")[0]["child_pid"]
+            assert _alive(child_pid)
+            assert scheduler.cancel_job("j-abcdef03") is True
+            assert _job_state(queue, "j-abcdef03") == "cancelled"
+            await _wait(lambda: scheduler.running_jobs() == [], message="job exited")
+            await _wait(lambda: not _alive(child_pid), message="model child killed")
 
     asyncio.run(scenario())

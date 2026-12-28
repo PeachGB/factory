@@ -82,15 +82,15 @@
 .prose code { background: var(--sheet-2); padding: 0 4px; border-radius: 3px; }
 .prose pre code { padding: 0; background: none; }
 
-/* Crew motion: only the one who is working moves */
-.figure { display: block; flex: none; }
-.figure-full { overflow: visible; }
-.figure-body { transform-origin: 48px 80px; }
-.figure-working .figure-body { animation: kick 1.5s ease-in-out infinite; }
-.figure-calling .figure-body { animation: call 1.8s ease-in-out infinite; }
-.figure-off { opacity: 0.45; filter: saturate(0.4); }
-@keyframes kick { 0%, 60%, 100% { transform: rotate(0); } 72% { transform: rotate(-9deg); } 84% { transform: rotate(8deg); } }
-@keyframes call { 0%, 70%, 100% { transform: translateY(0); } 80% { transform: translateY(-6px); } 90% { transform: translateY(0); } }
+/* Agent robot icons: one consistent head, currentColor lines and a single accent; the badge carries the role glyph. */
+.role-icon { position: relative; display: inline-flex; align-items: center; justify-content: center; flex: none; color: var(--ink-2); }
+.robot-head { display: block; overflow: visible; filter: drop-shadow(0 1px 1.5px rgb(0 0 0 / 0.22)); }
+:root[data-theme="dark"] .robot-head { filter: drop-shadow(0 1px 2px rgb(0 0 0 / 0.5)); }
+.role-icon-working { animation: role-pulse 1.5s ease-in-out infinite; }
+.role-icon-calling { animation: role-pulse 1.8s ease-in-out infinite; }
+.role-icon-off { opacity: 0.45; }
+@keyframes role-pulse { 0%, 100% { filter: brightness(1); } 50% { filter: brightness(1.14); } }
+@media (prefers-reduced-motion: reduce) { .role-icon-working, .role-icon-calling, .icon-spin { animation: none; } }
 .icon { flex: none; }
 .icon-spin { animation: spin 0.9s linear infinite; }
 @keyframes spin { to { transform: rotate(360deg); } }

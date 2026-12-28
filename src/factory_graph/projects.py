@@ -167,6 +167,10 @@ def _inspect_repo(path: str | Path) -> tuple[str, list[str], str | None, bool]:
     raw = os.fspath(path)
     if not raw or "\0" in raw:
         raise RepoError("not_git", "not a git repository")
+    try:
+        raw = config_module.expand_repo_path(raw)
+    except ValueError as exc:
+        raise RepoError("not_git", str(exc)) from None
     real = os.path.realpath(raw)
     if not os.path.isdir(real):
         raise RepoError("not_git", "not a git repository")
@@ -559,6 +563,10 @@ class ProjectStore:
             else:
                 name = str(data.get("name", ""))
                 repo_hint = str(data.get("repo", ""))
+                try:
+                    repo_hint = config_module.expand_repo_path(repo_hint)
+                except ValueError:
+                    pass
                 base_name = name if name.strip() else (Path(repo_hint).name or "project")
                 doc_id = _unique_slug(
                     _slug(base_name), self._existing_ids() | self._historical_busy_ids(repo),
@@ -601,13 +609,24 @@ class ProjectStore:
                 raise Conflict(current_hash)
 
             issues: list[Issue] = []
-            if doc.repo != old.repo:
+            try:
+                candidate_repo = os.path.realpath(config_module.expand_repo_path(doc.repo))
+            except ValueError:
+                candidate_repo = None
+            same_repo = (
+                candidate_repo == os.path.realpath(old.repo)
+                if candidate_repo is not None
+                else doc.repo == old.repo
+            )
+            if not same_repo:
                 issues.append(
                     _issue(
                         "repo", "P8",
                         "No se puede cambiar el repositorio de un proyecto.",
                     )
                 )
+            elif doc.repo != old.repo:
+                doc = doc.model_copy(update={"repo": old.repo})
             self._raise_bad_branch(doc)
             issues.extend(self._validate_doc(doc, self.store.config()))
             if doc.integration_branch != old.integration_branch:

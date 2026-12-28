@@ -4,7 +4,7 @@ import type { AgentDoc, PipelineDoc } from "../api/types.gen";
 export type Node = PipelineDoc["nodes"][number];
 export type NodeType = Node["type"];
 export type Outcome = PipelineDoc["edges"][number]["on"];
-export type Agents = Record<string, Pick<AgentDoc, "role" | "access" | "name" | "look">>;
+export type Agents = Record<string, Pick<AgentDoc, "role" | "access" | "name">>;
 
 const VERDICT_ROLES = new Set(["qa", "security", "review"]);
 export const givesVerdict = (agent: Pick<AgentDoc, "role"> | undefined) => !!agent && VERDICT_ROLES.has(agent.role);
@@ -83,7 +83,7 @@ export function insertAfter(doc: PipelineDoc, after: string, spec: NewNode, agen
   return { doc: settle(next, node.id, agents, onward), id: node.id };
 }
 
-/** Adds an agent that plays at the same time as `beside`; the first time, both move into a new group. */
+/** Adds an agent that runs at the same time as `beside`; the first time, both move into a new group. */
 export function insertBeside(doc: PipelineDoc, beside: string, agent: string): { doc: PipelineDoc; id: string } {
   const node = byId(doc, beside)!;
   const add = (d: PipelineDoc, group: string) => {
@@ -148,7 +148,7 @@ const GROUP_EXTRA = 26;
 export const MEMBER_Y = 104;
 export const GROUP_PAD = 34;
 
-/** Where everything goes: saved positions win, the rest is laid out from left to right in playing order. */
+/** Where everything goes: saved positions win, the rest is laid out from left to right in execution order. */
 export function positions(doc: PipelineDoc): Record<string, { x: number; y: number }> {
   const tops = doc.nodes.filter((n) => n.type !== "agent" || !n.group);
   const depth = new Map(tops.map((n) => [n.id, 0]));

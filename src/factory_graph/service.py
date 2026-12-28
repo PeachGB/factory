@@ -493,6 +493,7 @@ class Service:
                 )
                 return 1
             # 5. scheduler, notice pump, retention
+            from . import language as language_module
             from . import notify as notify_module
 
             pump = notify_module.NoticePump(
@@ -504,6 +505,7 @@ class Service:
                 start_cursor=start_cursor,
                 on_change=scheduler.kick,
                 env=self._env,
+                language_provider=lambda: language_module.read_language(context.config_dir, self._env),
             )
             self._pump = pump
             self._install_signals()

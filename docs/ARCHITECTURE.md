@@ -574,11 +574,16 @@ Changing the `base_url` of a provider that has a key also clears the key, so a s
 
 | Method | Params | Result | Errors |
 |---|---|---|---|
-| `chat.threads` | `{project_id}` | `{threads:{id,title,created_at,last_at}[]}` | |
+| `chat.threads` | `{project_id}` | `{threads:{id,title,created_at,last_at,model?,pending_job_id?,pending_job_state?}[]}` | |
 | `chat.create` | `{project_id}` | thread | |
 | `chat.archive` | `{thread_id}` | `{}` | |
+| `chat.set_model` | `{thread_id, model?: "provider/model"}` | thread | `INVALID_PARAMS` for an unconfigured provider; `null` resets to the chat agent default |
+| `language.get` | `{}` | `{language:"es"|"en"}` | stored in `language.json` under the config dir; falls back to `LC_ALL`/`LANG` |
+| `language.set` | `{language:"es"|"en"}` | `{language}` | persists the language for notices and the desktop shell |
 | `chat.messages` | `{thread_id, before?, limit<=100}` | `{messages:{id,author,text,created_at,proposals:Proposal[]}[], pending_job?, cursor}` | |
 | `chat.send` | `{thread_id, text}` (up to 32 KiB) | `{message_id, job_id}` | `BAD_STATE` while a job of the thread runs |
+
+Threads and their chosen model live in `threads` (migrated with a nullable `model` column), so history, archive state and model choice survive service and app restarts. The chat job runs with the thread's chosen model if set, otherwise the chat agent's primary model, always under the chat role's `read` access and `REPLY` output.
 | `job.get` / `job.cancel` | `{id}` | `Job` | |
 | `proposal.confirm` | `{id, params?}` (edited by the user) | `{proposal, result}` | `BAD_STATE`, and those of the target method |
 | `proposal.dismiss` | `{id}` | `Proposal` | |
@@ -810,19 +815,16 @@ These differ on `default`, by design: `test_every_optional_role_runs_in_fixed_or
 
 ## 5. Agents as documents
 
-`Look = {head:"round"|"square"|"long", hair:"none"|"short"|"parted"|"curly"|"long"|"bun"|"mohawk",
-gear:"none"|"helmet"|"visor"|"loupe"|"beret"|"headset"|"cap"|"goggles"|"pencil"|"glasses",
-shirt:"plain"|"stripes"|"band"|"sash"|"halves"|"hoops", face:"calm"|"smile"|"stern"|"moustache"|"beard",
-skin:0..5, hairColor:0..5, colorA:0..11, colorB:0..11}`: a painted table-football figure drawn by `ui/src/crew/Figure.tsx`.
-
 ```
-AgentDoc {schema:1, id, name, look:Look, personality:str (0..120), role:<base role>, prompt:str?,
+AgentDoc {schema:1, id, name, description:str (0..120), role:<base role>, prompt:str?,
           models:"provider/model"[1..5], escalation:str[0..3], escalate_after:1..5, effort:"low"|"medium"|"high"|"xhigh"|"max"|null,
           access:"read"|"verify"|"write", timeout_s:60..14400, max_turns:1..500, skills:id[0..4]}
 ```
 
+Older stored or exported documents may still carry `look` and `personality`; validation ignores `look` and maps `personality` to `description`.
+
 - **Base role** fixes the output type and the highest access (`ROLE_OUTPUT`, `ROLE_DEFAULT_ACCESS`). `access` may only lower it; W agents must have `write`. New base roles: `chat` (read, `REPLY`) and `intake` (read, `PREFLIGHT`); they cannot be used in a pipeline.
-- **Identity** (name, look, personality) is only shown. It never enters the prompt, so a joke in a card cannot change the work. Figures are drawn from `look`; no image files.
+- **Identity** (name, description) is only shown. It never enters the prompt, so text in a card cannot change the work. The UI draws an original illustrated robot head per role with a tiny role-glyph badge and its own colour; no image files, people or initials.
 - **Instructions** sent = `contract.md` (always, not editable) + (`prompt` or the built-in `prompts/<role>.md`) + skills. `prompt` is Markdown up to 32 KiB, no variables: the task text is built by the engine.
 - **Built-in agents** are in `agents/builtin.json`: the nine roles, `researcher` (base `architect`), `resolver` (`build`), `merge-tester` (`qa`), `merge-reviewer` (`review`), `chat`, `intake`. Their models, effort, access and limits come from `[roles.<base role>]`. A file `agents/<id>.json` replaces the built-in one completely.
 

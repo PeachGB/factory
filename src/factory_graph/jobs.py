@@ -19,9 +19,10 @@ from . import templates
 from .app import App, AppError
 from .assignment import AssignmentError, project_config, role_config
 from .chat import ChatStore, JobRecord, UnknownError, check_proposal
-from .contracts import RoleRequest, Status
+from .contracts import ModelRef, RoleRequest, Status
 from .docstore import DocStore, Invalid, NotFound, instructions
 from .integration import Integration
+from .language import read_language
 from .keys import default_stores
 from .projects import ProjectStore
 from .queue import Ticket, TicketQueue
@@ -98,8 +99,20 @@ def preflight_task(job: JobRecord, project: Any) -> str:
     ))
 
 
+def _dropped_note(count: int, lang: str) -> str:
+    if lang == "en":
+        return (
+            "(Dropped a proposal that could not be applied.)" if count == 1
+            else f"(Dropped {count} proposals that could not be applied.)"
+        )
+    return (
+        "(Descarté una propuesta que no se podía aplicar.)" if count == 1
+        else f"(Descarté {count} propuestas que no se podían aplicar.)"
+    )
+
+
 def _chat_reply(
-    output: Mapping[str, Any], queue: TicketQueue, project_id: str,
+    output: Mapping[str, Any], queue: TicketQueue, project_id: str, lang: str = "es",
 ) -> tuple[str, list[tuple[str, dict[str, Any]]]]:
     text = str(output["text"])
     kept: list[tuple[str, dict[str, Any]]] = []
@@ -116,10 +129,7 @@ def _chat_reply(
                 continue
         dropped += 1
     if dropped:
-        text += "\n\n" + (
-            "(Descarté una propuesta que no se podía aplicar.)" if dropped == 1
-            else f"(Descarté {dropped} propuestas que no se podían aplicar.)"
-        )
+        text += "\n\n" + _dropped_note(dropped, lang)
     return text, kept
 
 
@@ -202,6 +212,13 @@ def _run(
     project = ProjectStore(docs).get(job.project_id).doc
     agent, _hash, _builtin, _issues = docs.get_agent("chat" if job.kind == "chat" else "intake")
     role = replace(role_config(agent.id, agent, config), max_turns=MAX_TURNS)
+    if job.kind == "chat":
+        chosen = store.thread_model(job.input["thread_id"])
+        if chosen:
+            provider, _sep, model_id = chosen.partition("/")
+            if provider not in config.providers or not model_id:
+                return f"provider not configured for model {chosen}"
+            role = replace(role, models=(ModelRef(provider=provider, model=model_id),))
     skills = {skill: docs.get_skill(skill).text for skill in agent.skills}
     prompt = instructions(agent, skills)
     app = App(
@@ -222,7 +239,8 @@ def _run(
     output = app.redact_obj(result.output)
     usage = {"model": result.model, **{k: getattr(result.usage, k) for k in ("input_tokens", "output_tokens")}}
     if job.kind == "chat":
-        store.end_job(job.id, "done", usage=usage, reply=_chat_reply(output, queue, project.id))
+        lang = read_language(config_dir, env)
+        store.end_job(job.id, "done", usage=usage, reply=_chat_reply(output, queue, project.id, lang))
     else:
         store.end_job(job.id, "done", usage=usage, result=output)
     return None

@@ -1474,3 +1474,24 @@ def test_doctor_hides_packaged_unit_when_disabled(
     api = api_factory()
     report = api.call("system.doctor")
     assert report["service"] == {"unit": None}
+
+
+def test_project_probe_and_add_expand_tilde(api: Api) -> None:
+    repo = _new_repo(api.home / "tilde-repo")
+    probed = api.call("project.probe", path="~/tilde-repo")
+    assert Path(probed["repo"]) == repo.resolve()
+    doc = {**probed["suggested"], "repo": "~/tilde-repo"}
+    doc.pop("id")
+    added = api.call("project.add", doc=doc)
+    assert Path(added["doc"]["repo"]) == repo.resolve()
+
+    kind, data = api.error("project.probe", path="~other/tilde-repo")
+    assert kind == "REPO" and data["reason"] == "not_git"
+
+
+def test_language_setting_round_trip_through_api(api: Api) -> None:
+    assert api.call("language.get")["language"] in ("es", "en")
+    assert api.call("language.set", language="en") == {"language": "en"}
+    assert api.call("language.get")["language"] == "en"
+    assert api.call("language.set", language="es") == {"language": "es"}
+    assert api.call("language.get")["language"] == "es"

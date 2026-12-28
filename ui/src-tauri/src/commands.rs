@@ -106,19 +106,33 @@ pub fn open_link(app: AppHandle, url: String) -> Result<(), Value> {
     app.opener().open_url(url, None::<&str>).map_err(|e| error("OPEN", &e.to_string()))
 }
 
+fn is_english(language: Option<&str>) -> bool {
+    language == Some("en")
+}
+
+fn dialog_strings(language: Option<&str>) -> (&'static str, &'static str, &'static str, &'static str) {
+    if is_english(language) {
+        ("Choose the repository folder", "Choose what to import", "Pipeline, agent or SKILL.md", "Export")
+    } else {
+        ("Elegí la carpeta del repositorio", "Elegí qué importar", "Pipeline, agente o SKILL.md", "Exportar")
+    }
+}
+
 #[tauri::command]
-pub async fn pick_repo(app: AppHandle) -> Result<Option<String>, Value> {
+pub async fn pick_repo(app: AppHandle, language: Option<String>) -> Result<Option<String>, Value> {
     let (tx, rx) = oneshot::channel();
-    app.dialog().file().set_title("Elegí la carpeta del repositorio").pick_folder(move |p| { let _ = tx.send(p); });
+    let (repo_title, _, _, _) = dialog_strings(language.as_deref());
+    app.dialog().file().set_title(repo_title).pick_folder(move |p| { let _ = tx.send(p); });
     let picked = rx.await.ok().flatten().and_then(|p| p.into_path().ok());
     Ok(picked.map(|p| p.to_string_lossy().into_owned()))
 }
 
 /// Reads one file that the user chose. A SKILL.md becomes a bundle with that skill; its folder gives the id.
 #[tauri::command]
-pub async fn pick_import(app: AppHandle) -> Result<Option<String>, Value> {
+pub async fn pick_import(app: AppHandle, language: Option<String>) -> Result<Option<String>, Value> {
     let (tx, rx) = oneshot::channel();
-    app.dialog().file().set_title("Elegí qué importar").add_filter("Pipeline, agente o SKILL.md", &["json", "md"])
+    let (_, import_title, import_filter, _) = dialog_strings(language.as_deref());
+    app.dialog().file().set_title(import_title).add_filter(import_filter, &["json", "md"])
         .pick_file(move |p| { let _ = tx.send(p); });
     let Some(path) = rx.await.ok().flatten().and_then(|p| p.into_path().ok()) else { return Ok(None) };
     let meta = std::fs::metadata(&path).map_err(|e| error("READ", &e.to_string()))?;
@@ -143,11 +157,12 @@ fn import_text(path: &Path, text: String) -> String {
 }
 
 #[tauri::command]
-pub async fn save_export(app: AppHandle, link: State<'_, Link>, kind: String, id: String) -> Result<bool, Value> {
+pub async fn save_export(app: AppHandle, link: State<'_, Link>, kind: String, id: String, language: Option<String>) -> Result<bool, Value> {
     let bundle = link.call("export.get", json!({"kind": kind, "id": id})).await?;
     let name = bundle["name"].as_str().unwrap_or("export.json").replace('/', "-");
     let (tx, rx) = oneshot::channel();
-    app.dialog().file().set_title("Exportar").set_file_name(name).save_file(move |p| { let _ = tx.send(p); });
+    let (_, _, _, export_title) = dialog_strings(language.as_deref());
+    app.dialog().file().set_title(export_title).set_file_name(name).save_file(move |p| { let _ = tx.send(p); });
     let Some(path) = rx.await.ok().flatten().and_then(|p| p.into_path().ok()) else { return Ok(false) };
     std::fs::write(path, bundle["content"].as_str().unwrap_or_default()).map_err(|e| error("WRITE", &e.to_string()))?;
     Ok(true)
@@ -159,6 +174,16 @@ const SYSTEMCTL_START_TIMEOUT: Duration = Duration::from_secs(10);
 const SYSTEMCTL_PROBE_TIMEOUT: Duration = Duration::from_secs(5);
 const START_FAILED_MESSAGE: &str = "El servicio no pudo arrancar. Para ver por qué, corré journalctl --user -u factory-graph.service. Antes de intentar de nuevo, corré systemctl --user reset-failed factory-graph.service.";
 const START_MASKED_MESSAGE: &str = "El servicio está enmascarado y no pudo arrancar. Para ver por qué, corré journalctl --user -u factory-graph.service. Para habilitarlo de nuevo, corré systemctl --user unmask factory-graph.service.";
+const START_FAILED_MESSAGE_EN: &str = "The service could not start. To see why, run journalctl --user -u factory-graph.service. Before trying again, run systemctl --user reset-failed factory-graph.service.";
+const START_MASKED_MESSAGE_EN: &str = "The service is masked and could not start. To see why, run journalctl --user -u factory-graph.service. To enable it again, run systemctl --user unmask factory-graph.service.";
+
+fn service_start_messages(language: Option<&str>) -> (&'static str, &'static str) {
+    if is_english(language) {
+        (START_FAILED_MESSAGE_EN, START_MASKED_MESSAGE_EN)
+    } else {
+        (START_FAILED_MESSAGE, START_MASKED_MESSAGE)
+    }
+}
 
 fn is_executable(path: &Path) -> bool {
     use std::os::unix::fs::PermissionsExt;
@@ -255,7 +280,8 @@ fn mentions_masked(output: Option<&std::process::Output>) -> bool {
     text.to_ascii_lowercase().contains("masked")
 }
 
-async fn start_service_action(
+async fn start_service_action_lang(
+    language: Option<&str>,
     systemctl: Option<&Path>,
     unit_present: bool,
     fallback: &OsStr,
@@ -276,18 +302,31 @@ async fn start_service_action(
     let manager_has_unit = load_state.is_some_and(|state| !state.is_empty() && state != "not-found");
     let masked = mentions_masked(start.as_ref()) || load_state.is_some_and(|state| state.starts_with("masked"));
     if unit_present || manager_has_unit {
-        let message = if masked { START_MASKED_MESSAGE } else { START_FAILED_MESSAGE };
+        let (failed, masked_message) = service_start_messages(language);
+        let message = if masked { masked_message } else { failed };
         return Err(error("SERVICE_START", message));
     }
     spawn_detached(fallback)
 }
 
+#[cfg(test)]
+async fn start_service_action(
+    systemctl: Option<&Path>,
+    unit_present: bool,
+    fallback: &OsStr,
+    start_timeout: Duration,
+    probe_timeout: Duration,
+) -> Result<(), Value> {
+    start_service_action_lang(None, systemctl, unit_present, fallback, start_timeout, probe_timeout).await
+}
+
 /// Starts the installed unit; without a unit or a user manager, the service itself, detached so that it outlives the window.
 #[tauri::command]
-pub async fn start_service(link: State<'_, Link>) -> Result<(), Value> {
+pub async fn start_service(link: State<'_, Link>, language: Option<String>) -> Result<(), Value> {
     let systemctl = systemctl_program();
     let fallback = OsString::from("factory-graph");
-    start_service_action(
+    start_service_action_lang(
+        language.as_deref(),
         systemctl.as_deref(),
         unit_exists(),
         &fallback,
@@ -558,5 +597,31 @@ exit 1"#;
         assert!(start_service_action(Some(&found), true, fallback.as_os_str(), FAST, FAST).await.is_ok());
         assert!(began.elapsed() < Duration::from_secs(2));
         assert!(wait_exists(&marker).await);
+    }
+
+    #[test]
+    fn dialog_and_start_messages_follow_language() {
+        assert_eq!(dialog_strings(None).0, "Elegí la carpeta del repositorio");
+        assert_eq!(dialog_strings(Some("en")).0, "Choose the repository folder");
+        assert_eq!(dialog_strings(Some("en")).3, "Export");
+        assert!(service_start_messages(Some("en")).0.starts_with("The service could not start."));
+        assert!(service_start_messages(Some("en")).1.contains("unmask"));
+        assert!(service_start_messages(None).0.starts_with("El servicio no pudo arrancar."));
+    }
+
+    #[tokio::test]
+    async fn english_start_failure_message_is_english() {
+        let _guard = TEST_LOCK.lock().await;
+        let dir = tempfile::tempdir().unwrap();
+        let log = dir.path().join("systemctl.log");
+        let body = probe_script(&log, "echo 'Failed to start factory-graph.service' >&2; exit 1", "loaded");
+        script(dir.path(), "systemctl", &body);
+        let marker = dir.path().join("detached");
+        let fallback = fallback_script(dir.path(), &marker);
+        let found = find_program_in("systemctl", Some(dir.path().as_os_str())).unwrap();
+        let failed = start_service_action_lang(Some("en"), Some(&found), true, fallback.as_os_str(), FAST, FAST).await.unwrap_err();
+        let message = failed["message"].as_str().unwrap();
+        assert!(message.starts_with("The service could not start."));
+        assert!(message.contains("reset-failed"));
     }
 }

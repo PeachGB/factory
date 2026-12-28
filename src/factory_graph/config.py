@@ -223,6 +223,21 @@ def _expand_path(value: str, env: Mapping[str, str] | None) -> str:
     return posixpath.normpath(value)
 
 
+def expand_repo_path(value: str | Path, env: Mapping[str, str] | None = None) -> str:
+    """Expand a leading ~ for the current user only. Other users' paths are rejected."""
+    raw = os.fspath(value)
+    if not raw or "\0" in raw:
+        return raw
+    home = _home(env).rstrip("/") or "/"
+    if raw == "~":
+        return home
+    if raw.startswith("~/"):
+        return home + raw[1:]
+    if raw.startswith("~"):
+        raise ValueError("only ~ and ~/... paths are supported")
+    return raw
+
+
 def _raw_state_dir(explicit: str | Path | None, env: Mapping[str, str] | None) -> str:
     env = _env_map(env)
     if explicit is not None:

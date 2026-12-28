@@ -33,6 +33,11 @@
           "title": "Access",
           "type": "string"
         },
+        "description": {
+          "maxLength": 120,
+          "title": "Description",
+          "type": "string"
+        },
         "effort": {
           "anyOf": [
             {
@@ -71,9 +76,6 @@
           "title": "Id",
           "type": "string"
         },
-        "look": {
-          "$ref": "#/$defs/Look"
-        },
         "max_turns": {
           "maximum": 500,
           "minimum": 1,
@@ -92,11 +94,6 @@
         },
         "name": {
           "title": "Name",
-          "type": "string"
-        },
-        "personality": {
-          "maxLength": 120,
-          "title": "Personality",
           "type": "string"
         },
         "prompt": {
@@ -154,8 +151,7 @@
         "schema",
         "id",
         "name",
-        "look",
-        "personality",
+        "description",
         "role",
         "models",
         "escalation",
@@ -633,6 +629,48 @@
           "title": "Last At",
           "type": "string"
         },
+        "model": {
+          "anyOf": [
+            {
+              "pattern": "^[^/\\s]+/\\S+$",
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Model"
+        },
+        "pending_job_id": {
+          "anyOf": [
+            {
+              "pattern": "^[a-z][a-z0-9-]{0,31}$",
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Pending Job Id"
+        },
+        "pending_job_state": {
+          "anyOf": [
+            {
+              "enum": [
+                "queued",
+                "running"
+              ],
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Pending Job State"
+        },
         "title": {
           "title": "Title",
           "type": "string"
@@ -822,6 +860,108 @@
         "job_id"
       ],
       "title": "ChatSendResult",
+      "type": "object"
+    },
+    "ChatSetModelParams": {
+      "additionalProperties": false,
+      "properties": {
+        "model": {
+          "anyOf": [
+            {
+              "pattern": "^[^/\\s]+/\\S+$",
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Model"
+        },
+        "thread_id": {
+          "pattern": "^[a-z][a-z0-9-]{0,31}$",
+          "title": "Thread Id",
+          "type": "string"
+        }
+      },
+      "required": [
+        "thread_id"
+      ],
+      "title": "ChatSetModelParams",
+      "type": "object"
+    },
+    "ChatSetModelResult": {
+      "additionalProperties": false,
+      "properties": {
+        "created_at": {
+          "pattern": "^\\d{4}-\\d{2}-\\d{2}T\\d{2}:\\d{2}:\\d{2}(?:\\.\\d{6})?(?:\\+00:00|Z)$",
+          "title": "Created At",
+          "type": "string"
+        },
+        "id": {
+          "pattern": "^[a-z][a-z0-9-]{0,31}$",
+          "title": "Id",
+          "type": "string"
+        },
+        "last_at": {
+          "pattern": "^\\d{4}-\\d{2}-\\d{2}T\\d{2}:\\d{2}:\\d{2}(?:\\.\\d{6})?(?:\\+00:00|Z)$",
+          "title": "Last At",
+          "type": "string"
+        },
+        "model": {
+          "anyOf": [
+            {
+              "pattern": "^[^/\\s]+/\\S+$",
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Model"
+        },
+        "pending_job_id": {
+          "anyOf": [
+            {
+              "pattern": "^[a-z][a-z0-9-]{0,31}$",
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Pending Job Id"
+        },
+        "pending_job_state": {
+          "anyOf": [
+            {
+              "enum": [
+                "queued",
+                "running"
+              ],
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Pending Job State"
+        },
+        "title": {
+          "title": "Title",
+          "type": "string"
+        }
+      },
+      "required": [
+        "id",
+        "title",
+        "created_at",
+        "last_at"
+      ],
+      "title": "ChatSetModelResult",
       "type": "object"
     },
     "ChatThreadsParams": {
@@ -2925,6 +3065,66 @@
       "title": "KeysErrorData",
       "type": "object"
     },
+    "LanguageGetParams": {
+      "additionalProperties": false,
+      "properties": {},
+      "title": "LanguageGetParams",
+      "type": "object"
+    },
+    "LanguageResult": {
+      "additionalProperties": false,
+      "properties": {
+        "language": {
+          "enum": [
+            "es",
+            "en"
+          ],
+          "title": "Language",
+          "type": "string"
+        }
+      },
+      "required": [
+        "language"
+      ],
+      "title": "LanguageResult",
+      "type": "object"
+    },
+    "LanguageSetParams": {
+      "additionalProperties": false,
+      "properties": {
+        "language": {
+          "enum": [
+            "es",
+            "en"
+          ],
+          "title": "Language",
+          "type": "string"
+        }
+      },
+      "required": [
+        "language"
+      ],
+      "title": "LanguageSetParams",
+      "type": "object"
+    },
+    "LanguageSetResult": {
+      "additionalProperties": false,
+      "properties": {
+        "language": {
+          "enum": [
+            "es",
+            "en"
+          ],
+          "title": "Language",
+          "type": "string"
+        }
+      },
+      "required": [
+        "language"
+      ],
+      "title": "LanguageSetResult",
+      "type": "object"
+    },
     "LimitErrorData": {
       "additionalProperties": false,
       "properties": {
@@ -2937,109 +3137,6 @@
         "what"
       ],
       "title": "LimitErrorData",
-      "type": "object"
-    },
-    "Look": {
-      "additionalProperties": false,
-      "properties": {
-        "colorA": {
-          "maximum": 11,
-          "minimum": 0,
-          "title": "Colora",
-          "type": "integer"
-        },
-        "colorB": {
-          "maximum": 11,
-          "minimum": 0,
-          "title": "Colorb",
-          "type": "integer"
-        },
-        "face": {
-          "enum": [
-            "calm",
-            "smile",
-            "stern",
-            "moustache",
-            "beard"
-          ],
-          "title": "Face",
-          "type": "string"
-        },
-        "gear": {
-          "enum": [
-            "none",
-            "helmet",
-            "visor",
-            "loupe",
-            "beret",
-            "headset",
-            "cap",
-            "goggles",
-            "pencil",
-            "glasses"
-          ],
-          "title": "Gear",
-          "type": "string"
-        },
-        "hair": {
-          "enum": [
-            "none",
-            "short",
-            "parted",
-            "curly",
-            "long",
-            "bun",
-            "mohawk"
-          ],
-          "title": "Hair",
-          "type": "string"
-        },
-        "hairColor": {
-          "maximum": 5,
-          "minimum": 0,
-          "title": "Haircolor",
-          "type": "integer"
-        },
-        "head": {
-          "enum": [
-            "round",
-            "square",
-            "long"
-          ],
-          "title": "Head",
-          "type": "string"
-        },
-        "shirt": {
-          "enum": [
-            "plain",
-            "stripes",
-            "band",
-            "sash",
-            "halves",
-            "hoops"
-          ],
-          "title": "Shirt",
-          "type": "string"
-        },
-        "skin": {
-          "maximum": 5,
-          "minimum": 0,
-          "title": "Skin",
-          "type": "integer"
-        }
-      },
-      "required": [
-        "head",
-        "hair",
-        "gear",
-        "shirt",
-        "face",
-        "skin",
-        "hairColor",
-        "colorA",
-        "colorB"
-      ],
-      "title": "Look",
       "type": "object"
     },
     "Merge": {
@@ -3609,6 +3706,15 @@
             "merge_ready"
           ],
           "title": "Code",
+          "type": "string"
+        },
+        "language": {
+          "default": "es",
+          "enum": [
+            "es",
+            "en"
+          ],
+          "title": "Language",
           "type": "string"
         },
         "level": {
@@ -6470,6 +6576,48 @@
           "pattern": "^\\d{4}-\\d{2}-\\d{2}T\\d{2}:\\d{2}:\\d{2}(?:\\.\\d{6})?(?:\\+00:00|Z)$",
           "title": "Last At",
           "type": "string"
+        },
+        "model": {
+          "anyOf": [
+            {
+              "pattern": "^[^/\\s]+/\\S+$",
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Model"
+        },
+        "pending_job_id": {
+          "anyOf": [
+            {
+              "pattern": "^[a-z][a-z0-9-]{0,31}$",
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Pending Job Id"
+        },
+        "pending_job_state": {
+          "anyOf": [
+            {
+              "enum": [
+                "queued",
+                "running"
+              ],
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Pending Job State"
         },
         "title": {
           "title": "Title",
@@ -9906,6 +10054,19 @@
         "$ref": "#/$defs/ChatSendResult"
       }
     },
+    "chat.set_model": {
+      "errors": [
+        "NOT_FOUND",
+        "INVALID_PARAMS"
+      ],
+      "mutates": true,
+      "params": {
+        "$ref": "#/$defs/ChatSetModelParams"
+      },
+      "result": {
+        "$ref": "#/$defs/ChatSetModelResult"
+      }
+    },
     "chat.threads": {
       "errors": [],
       "mutates": false,
@@ -10022,6 +10183,26 @@
       },
       "result": {
         "$ref": "#/$defs/KeySetResult"
+      }
+    },
+    "language.get": {
+      "errors": [],
+      "mutates": false,
+      "params": {
+        "$ref": "#/$defs/LanguageGetParams"
+      },
+      "result": {
+        "$ref": "#/$defs/LanguageResult"
+      }
+    },
+    "language.set": {
+      "errors": [],
+      "mutates": true,
+      "params": {
+        "$ref": "#/$defs/LanguageSetParams"
+      },
+      "result": {
+        "$ref": "#/$defs/LanguageSetResult"
       }
     },
     "merge.apply": {

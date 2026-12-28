@@ -2,12 +2,17 @@
 
 > **Producto:** app de escritorio Linux (Tauri + React) para una factory de software autónoma.
 > **Principio rector:** *mandás un ticket y no volvés hasta que termina; el chat es la red para lo que te olvidaste.*
-> **Idioma de la interfaz:** español rioplatense con voseo, en todos los textos, etiquetas, estados, errores y notificaciones.
+> **Idioma de la interfaz:** español rioplatense con voseo por defecto cuando el locale del sistema empieza con `es`, e inglés en
+> cualquier otro caso. El idioma se elige en Ajustes, se guarda en la app y toda la copia de las pantallas pasa por
+> `ui/src/text/index.ts` con catálogos `es`/`en` tipados (una clave faltante no compila). Los mensajes de validación del
+> servicio (`Issue`) se traducen en la UI por código y parámetros. El servicio y las notificaciones de escritorio leen el mismo
+> idioma guardado por la app, con el locale del sistema (`LANG`/`LC_ALL`) como respaldo.
 
 > **Nota del lead.** Donde este documento difiere de `ARCHITECTURE.md` manda la arquitectura (ver su sección 11). La dirección
-> visual vigente es la de `ui/src/styles` y `ui/src/crew`: la cuadrilla son jugadores de metegol, las barras unen los nodos,
-> Archivo y Chivo Mono van empaquetadas, y el único color que grita es el de "te necesita". No hay barra lateral: los
-> proyectos son las pestañas de arriba. Los textos, estados e interacciones de abajo siguen valiendo.
+> visual vigente es la de `ui/src/styles` y `ui/src/ui`: cada agente se representa con un robot ilustrado de su rol, las
+> etapas de la pipeline son nodos conectados en un grafo neutral, Archivo y Chivo Mono van empaquetadas, y el único color
+> que grita es el de "te necesita". No hay barra lateral: los proyectos son las pestañas de arriba. Los textos, estados e
+> interacciones de abajo siguen valiendo.
 
 ---
 
@@ -35,7 +40,7 @@
 
 ### 1.1 La idea memorable
 
-**La mesa de trabajo.** La interfaz no disfraza la máquina: muestra el taller. La línea de producción del pipeline se dibuja como una línea de ensamblaje real — nodos conectados por cintas transportadoras que se animan cuando hay trabajo fluyendo. No hay gradientes, no hay vidrio esmerilado, no hay tarjetas redondeadas flotando en el vacío. La información técnica va en monoespaciada. El color de acento es un solo tono: **ámbar** (`#D97706` light / `#F59E0B` dark) — el color de las luces de una máquina encendida. Evoca el taller, no el SaaS genérico de IA.
+**El taller.** La interfaz no disfraza la máquina: muestra el taller. La línea de producción del pipeline se dibuja como un grafo plano — nodos conectados que muestran la etapa activa, los veredictos y el estado de cada paso. No hay gradientes, no hay vidrio esmerilado, no hay tarjetas redondeadas flotando en el vacío. La información técnica va en monoespaciada. El color de acento es un solo tono: **ámbar** (`#D97706` light / `#F59E0B` dark) — el color de las luces de una máquina encendida. Evoca el taller, no el SaaS genérico de IA.
 
 ### 1.2 Color
 
@@ -137,7 +142,7 @@ No se usan bordes muy redondeados. La estética es técnica, no amigable-consumi
 | `--radius-md` | 4px | botones, inputs, tarjetas |
 | `--radius-lg` | 6px | paneles, modales |
 
-Nada usa `border-radius: 50%` excepto avatares de agente y dots de estado.
+Nada usa `border-radius: 50%` excepto los dots de estado y las marcas de veredicto.
 
 ### 1.6 Elevación
 
@@ -172,7 +177,7 @@ Iconos clave:
 - Cola: `ListOrdered`
 - Chat: `MessageSquare`
 - Pipeline: `GitBranch`
-- Agente: `UserCircle` (o el avatar generado)
+- Agente: robot ilustrado de su rol (ver §2.14)
 - Merge: `GitMerge`
 - Settings: `Settings`
 - Status running: `Loader` (con animación)
@@ -265,11 +270,9 @@ Centrado en el área de contenido. Icono 48px en `--text-tertiary`. Título 15px
 
 Rectángulos con fondo `--bg-raised`, animación de shimmer (gradient que se mueve de izquierda a derecha, 1.5s infinite). Respeta `prefers-reduced-motion`: sin animación, solo pulso de opacidad.
 
-### 2.14 Avatar de agente
+### 2.14 Icono de rol
 
-Generado proceduralmente, sin imágenes externas. Sistema: un cuadrado con fondo de color determinístico (hash del nombre del agente sobre una paleta de 12 colores), conteniendo una composición geométrica simple (2-3 formas: círculo, triángulo, línea) que identifica al agente. Tamaño: 32px (inline), 48px (card), 80px (detalle).
-
-Paleta de avatares (12 colores): `#EF4444`, `#F97316`, `#F59E0B`, `#84CC16`, `#22C55E`, `#14B8A6`, `#06B6D4`, `#3B82F6`, `#6366F1`, `#8B5CF6`, `#EC4899`, `#F43F5E`.
+Sin imágenes externas, sin caras humanas, cuerpos, iniciales ni mascotas. Cada rol se representa con una cabeza de robot ilustrada original (`RoleIcon`), del mismo estilo serio en todos los roles: contorno de línea, casco con gradiente y profundidad, visor oscuro con dos sensores, antena y orejas, y un color propio por rol (`lead`, `product`, `architect`, `design`, `build`, `qa`, `security`, `release`, `review`, `chat`, `intake`). En la esquina lleva una insignia pequeña con el glifo del rol (`ui/src/ui/Icon.tsx`). Tamaños: 24–30px (compacto), 44–56px (cards y detalle), 76px (editor); se mantiene legible en tema claro y oscuro. Los estados activo/te necesita pulsan suavemente sin cambiar la figura. Tampoco hay ícono de persona en los estados vacíos: se usa el robot genérico de agentes.
 
 ### 2.15 Diff viewer
 
@@ -1119,15 +1122,22 @@ El log de herramientas tiene scroll interno con max-height. Si una línea es muy
 └─────────────────────────────────────────┘
 ```
 
+### 9.1.1 Historial y modelo del chat
+
+- El selector de conversaciones está siempre que exista al menos una, incluso parado en una conversación nueva vacía. Cada opción muestra el título (o "Sin título") y la fecha/hora de última actividad, y se mantiene entre reinicios de la app y del servicio.
+- "Nueva" abre una conversación vacía; "Archivar" pide confirmación y saca la conversación de la lista sin borrar sus mensajes.
+- El selector de modelo (proveedor + modelo, como en el editor de agentes) se recuerda por conversación en `threads.model`; si no se elige ninguno usa el modelo del agente de chat. Los proveedores sin key o sin sesión aparecen marcados y el trabajo realmente usa el modelo elegido con los permisos del rol `chat`.
+- Si otra conversación está generando una respuesta, su opción lo marca ("generando…"). Dentro de la conversación, "Detener" cancela el job y termina el proceso del modelo.
+
 ### 9.2 Tipos de mensaje
 
 **Mensaje del usuario:**
 - Fondo `--bg-raised`, alineado a la izquierda.
-- Avatar de usuario (iniciales) a la izquierda.
+- El mensaje del usuario va a la derecha, sin imagen de persona ni iniciales; el de la factory a la izquierda.
 - Label "Vos".
 
 **Mensaje de la factory:**
-- Fondo `--bg-surface`, sin avatar especial (o icono de la factory).
+- Fondo `--bg-surface`, sin imagen de persona ni iniciales; en el estado vacío se muestra el robot de chat.
 - Label "Factory".
 - Puede contener **propuestas** (cards interactivas).
 
@@ -1344,7 +1354,7 @@ Menu en la toolbar:
 │  Importar pipeline                          [✕]   │
 ├───────────────────────────────────────────────────┤
 │                                                   │
-│  Vas a importar "pipeline-equipo.json".           │
+│  Vas a importar "pipeline-propia.json".           │
 │  Esto cambia:                                     │
 │                                                   │
 │  ┌─────────────────────────────────────────────┐  │
@@ -1415,13 +1425,13 @@ Toast: "No se pudo guardar. Verificá los permisos del archivo."
 │  │  │ ╲╱   │  │  │  │ ╲──╱ │  │  │  │ ╲╱   │  │                 │
 │  │  └──────┘  │  │  └──────┘  │  │  └──────┘  │                 │
 │  │            │  │            │  │            │                  │
-│  │  Tessa     │  │  Bruno     │  │  Rosa      │                 │
+│  │  Lead      │  │  Builder   │  │  Reviewer  │                 │
 │  │  lead      │  │  build     │  │  review    │                 │
 │  │            │  │            │  │            │                  │
-│  │  "Piensa   │  │  "Escribe  │  │  "Lee como │                 │
-│  │   dos veces│  │   rápido y │  │   abogada  │                 │
-│  │   antes de │  │   sin      │  │   rigurosa"│                 │
-│  │   hablar"  │  │   piedad"  │  │            │                  │
+│  │  Planifica │  │  Implementa│  │  Revisa    │                 │
+│  │  el ticket │  │  y corrige │  │  el código │                 │
+│  │  y reparte │  │  lo que    │  │  y deja    │                 │
+│  │  tareas.   │  │  falla.    │  │  hallazgos │                  │
 │  │            │  │            │  │            │                  │
 │  │  claude-   │  │  deepseek- │  │  claude-   │                 │
 │  │  code/opus │  │  v4.1-flash│  │  code/opus │                 │
@@ -1438,7 +1448,7 @@ Toast: "No se pudo guardar. Verificá los permisos del archivo."
 │  │  │ ╲──╱ │  │  │ ╲╱   │    + Nuevo agente                     │
 │  │  └──────┘  │    └──────┘                                      │
 │  │            │                                                    │
-│  │  Sigi      │   O importá un agente desde                      │
+│  │  Security  │   O importá un agente desde                      │
 │  │  security  │   archivo...                                      │
 │  └────────────┘                                                    │
 │                                                                  │
@@ -1451,10 +1461,10 @@ Cada card muestra:
 
 | Campo | Detalle |
 |---|---|
-| Avatar | Composición geométrica generada (ver §2.14). 80px. |
-| Nombre | 15px, font-weight 600. |
+| Icono de rol | Cabeza de robot ilustrada del rol (ver §2.14). 44px. |
+| Nombre | Etiqueta del agente: 15px, font-weight 600. Los incorporados usan el nombre de su rol. |
 | Rol | Badge con el nombre del rol (lead, build, review, etc.). |
-| Personalidad | Una línea en cursiva, 13px, `--text-secondary`. |
+| Descripción | Una línea factual sobre qué hace, 13px, `--text-secondary`. |
 | Modelo principal | 12px monoespaciada: provider/modelo. |
 | Fallback chain | Lista de modelos de respaldo, 11px. |
 | Escalación | "Tras 2 rechazos → [modelo]" |
@@ -1472,21 +1482,19 @@ Modal de 640px:
 │  Editar agente                          [✕]   │
 ├───────────────────────────────────────────────┤
 │                                               │
-│  AVATAR           NOMBRE                      │
+│  ICONO DE ROL     NOMBRE                      │
 │  ┌──────┐         ┌──────────────────────┐    │
-│  │ ╱╲   │         │ Tessa                │    │
-│  │ ╲╱   │         └──────────────────────┘    │
-│  └──────┘                                     │
-│  [ Cambiar forma ]                            │
+│  │ ⬡    │         │ Lead                 │    │
+│  └──────┘         └──────────────────────┘    │
 │                                               │
 │  ROL                                          │
 │  ┌──────────────────────────────────────┐     │
 │  │ lead                             ▾   │     │
 │  └──────────────────────────────────────┘     │
 │                                               │
-│  PERSONALIDAD                                 │
+│  DESCRIPCIÓN                                  │
 │  ┌──────────────────────────────────────┐     │
-│  │ Piensa dos veces antes de hablar     │     │
+│  │ Planifica el ticket y reparte tareas │     │
 │  └──────────────────────────────────────┘     │
 │                                               │
 │  MODELO PRINCIPAL                             │
@@ -1536,7 +1544,7 @@ Botón "⬇" en el header. Abre un archivo JSON. Antes de importar, muestra un d
 │  Importar agente                        [✕]   │
 ├───────────────────────────────────────────────┤
 │                                               │
-│  Agente: "Tessa v2" (de equipo.json)         │
+│  Agente: "Builder v2" (de agente-propio.json) │
 │                                               │
 │  Cambios respecto al agente actual:           │
 │                                               │
@@ -1727,6 +1735,8 @@ Skeleton de la pantalla completa.
 ---
 
 ## 13. Pantalla 9 — Configuración
+
+La primera sección es **Idioma**: selector Español / English, persistido en la app; el valor inicial sale del locale del sistema (`es*` → español, si no → inglés).
 
 ### 13.1 Layout
 
@@ -1967,7 +1977,7 @@ Todos los modelos de "build" están al límite en mi-app.
 - [ ] El inbox "Te necesita" muestra todos los tickets `needs_you` de todos los proyectos.
 - [ ] El toggle de tema cambia entre claro y oscuro y persiste.
 - [ ] En 1100px de ancho, la sidebar se colapsa a iconos.
-- [ ] Todos los textos están en español rioplatense con voseo.
+- [ ] Todos los textos están en español rioplatense con voseo o en inglés según el idioma elegido en Ajustes.
 
 ### Pantalla 2 — Project home
 
@@ -2028,9 +2038,9 @@ Todos los modelos de "build" están al límite en mi-app.
 
 ### Pantalla 7 — Agentes
 
-- [ ] Los agentes se muestran como cards con avatar generado, nombre, rol, personalidad.
-- [ ] El avatar es procedural (sin imágenes externas).
-- [ ] El editor permite cambiar nombre, personalidad, modelo, fallback, escalación, esfuerzo, skills.
+- [ ] Los agentes se muestran como cards con robot ilustrado por rol, nombre, rol y descripción.
+- [ ] El icono es un robot original por rol (sin imágenes externas, caras humanas, cuerpos ni iniciales).
+- [ ] El editor permite cambiar nombre, descripción, modelo, fallback, escalación, esfuerzo, skills.
 - [ ] Los permisos se muestran como badges de solo lectura.
 - [ ] Duplicar crea una copia con "(copia)" en el nombre.
 - [ ] Importar muestra diff de permisos.
@@ -2082,7 +2092,7 @@ Todos los modelos de "build" están al límite en mi-app.
 | # | Decisión | Opciones | Recomendación |
 |---|---|---|---|
 | 1 | ¿El chat permite comandos tipo slash? | Sí (como /ticket, /status) vs solo lenguaje natural | Solo lenguaje natural por ahora; los comandos los arma la factory desde las propuestas. |
-| 2 | ¿El avatar del agente se puede personalizar más allá de la paleta? | Sí (formas custom) vs solo hash determinístico | Hash determinístico por ahora; se puede extender después. |
+| 2 | ¿El icono de rol se puede personalizar? | Sí (elegir otro glifo) vs un robot fijo por rol | Un robot ilustrado fijo por rol, con color propio, sin caras humanas ni figuras de personas. |
 | 3 | ¿La command palette (Ctrl+K) entra en el alcance de esta versión? | Sí vs no | Sí, pero como segunda iteración. La prioridad son las pantallas principales. |
 | 4 | ¿Los logs de herramientas se persisten en la UI o son solo en vivo? | Persistidos (se pueden ver después) vs solo en vivo | Persistidos en el state del servicio; la UI los muestra con paginación. |
 | 5 | ¿El diff viewer soporta side-by-side además de unified? | Ambos vs solo unified | Unified por ahora; side-by-side como future enhancement. |

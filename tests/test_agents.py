@@ -32,56 +32,25 @@ EXPECTED_IDS = {
     "merge-reviewer", "chat", "intake",
 }
 
-EXPECTED_CARDS = {
-    "lead": (
-        "Rosario",
-        "Reparte el juego y no se guarda ninguna duda.",
-        {"head": "round", "hair": "short", "gear": "headset", "shirt": "sash", "face": "smile", "skin": 1, "hairColor": 0, "colorA": 9, "colorB": 6},
-    ),
-    "architect": (
-        "Vera",
-        None,
-        {"head": "long", "hair": "bun", "gear": "pencil", "shirt": "halves", "face": "calm", "skin": 0, "hairColor": 5, "colorA": 4, "colorB": 9},
-    ),
-    "build": (
-        "Tano",
-        None,
-        {"head": "square", "hair": "short", "gear": "helmet", "shirt": "stripes", "face": "moustache", "skin": 2, "hairColor": 1, "colorA": 5, "colorB": 9},
-    ),
-    "qa": (
-        "Mili",
-        None,
-        {"head": "round", "hair": "curly", "gear": "goggles", "shirt": "band", "face": "smile", "skin": 3, "hairColor": 0, "colorA": 3, "colorB": 2},
-    ),
-    "security": (
-        "Bruno",
-        None,
-        {"head": "square", "hair": "none", "gear": "visor", "shirt": "plain", "face": "stern", "skin": 4, "hairColor": 0, "colorA": 11, "colorB": 1},
-    ),
-    "review": (
-        "Elsa",
-        None,
-        {"head": "long", "hair": "parted", "gear": "loupe", "shirt": "hoops", "face": "stern", "skin": 1, "hairColor": 4, "colorA": 7, "colorB": 9},
-    ),
-    "product": (
-        "Lucho",
-        None,
-        {"head": "round", "hair": "long", "gear": "glasses", "shirt": "plain", "face": "smile", "skin": 2, "hairColor": 2, "colorA": 1, "colorB": 9},
-    ),
-    "design": (
-        "Abril",
-        None,
-        {"head": "long", "hair": "long", "gear": "beret", "shirt": "stripes", "face": "calm", "skin": 0, "hairColor": 3, "colorA": 0, "colorB": 9},
-    ),
-    "release": (
-        "Quique",
-        None,
-        {"head": "round", "hair": "curly", "gear": "cap", "shirt": "band", "face": "beard", "skin": 1, "hairColor": 1, "colorA": 6, "colorB": 2},
-    ),
+EXPECTED_NAMES = {
+    "lead": "Lead",
+    "product": "Product",
+    "architect": "Architect",
+    "design": "Design",
+    "build": "Builder",
+    "qa": "QA",
+    "security": "Security",
+    "release": "Release",
+    "review": "Reviewer",
+    "researcher": "Research",
+    "resolver": "Conflict Resolver",
+    "merge-tester": "Merge Tester",
+    "merge-reviewer": "Merge Reviewer",
+    "chat": "Chat",
+    "intake": "Intake",
 }
 
-
-def test_cards_have_names_looks_and_personalities() -> None:
+def test_cards_have_role_names_and_descriptions() -> None:
     cards = json.loads(
         resources.files("factory_graph")
         .joinpath("builtin", "agents.json")
@@ -90,23 +59,35 @@ def test_cards_have_names_looks_and_personalities() -> None:
     assert {card["id"] for card in cards} == EXPECTED_IDS
     assert len(cards) == len(EXPECTED_IDS)
     for card in cards:
-        assert set(card) == {"id", "name", "look", "personality", "role"}
+        assert set(card) == {"id", "name", "description", "role"}
         assert card["name"].strip()
-        assert 0 < len(card["personality"]) <= 120
-        assert card["look"]
+        assert 0 < len(card["description"]) <= 120
     names = [card["name"] for card in cards]
-    personalities = [card["personality"] for card in cards]
+    descriptions = [card["description"] for card in cards]
     assert len(set(names)) == len(names)
-    assert len(set(personalities)) == len(personalities)
-    looks = [json.dumps(card["look"], sort_keys=True) for card in cards]
-    assert len(set(looks)) == len(looks)
+    assert len(set(descriptions)) == len(descriptions)
 
     by_id = {card["id"]: card for card in cards}
-    for agent_id, (name, personality, look) in EXPECTED_CARDS.items():
+    for agent_id, name in EXPECTED_NAMES.items():
         assert by_id[agent_id]["name"] == name
-        assert by_id[agent_id]["look"] == look
-        if personality is not None:
-            assert by_id[agent_id]["personality"] == personality
+
+
+def test_legacy_agent_fields_still_load() -> None:
+    legacy = {
+        "schema": 1, "id": "custom", "name": "Custom", "role": "build",
+        "look": {"head": "round", "hair": "short", "gear": "none", "shirt": "plain",
+                 "face": "smile", "skin": 0, "hairColor": 0, "colorA": 0, "colorB": 1},
+        "personality": "Arregla lo que falla.",
+        "prompt": None, "models": ["opencode-go/model-a"], "escalation": [],
+        "escalate_after": 2, "effort": None, "access": "write",
+        "timeout_s": 3600, "max_turns": 150, "skills": [],
+    }
+    doc = agents_module.AgentDoc.model_validate(legacy)
+    assert doc.description == "Arregla lo que falla."
+    assert not hasattr(doc, "look")
+    assert "look" not in doc.model_dump() and "personality" not in doc.model_dump()
+    both = {**legacy, "description": "La nueva descripción."}
+    assert agents_module.AgentDoc.model_validate(both).description == "La nueva descripción."
 
 
 def test_builtin_agents_take_role_config_fields(cfg, builtin) -> None:
@@ -191,3 +172,32 @@ def test_validate_agent_errors_and_warning(builtin) -> None:
         if issue.severity == "warning"
     ]
     assert {issue.code for issue in warnings} == {"W1"}
+
+
+def test_legacy_default_names_and_football_descriptions_migrate_for_builtins() -> None:
+    from factory_graph.api.schema import LEGACY_BUILTIN_AGENTS
+    cards = json.loads(
+        resources.files("factory_graph")
+        .joinpath("builtin", "agents.json")
+        .read_text(encoding="utf-8")
+    )
+    by_id = {card["id"]: card for card in cards}
+    for agent_id, legacy in LEGACY_BUILTIN_AGENTS.items():
+        assert legacy["name"] == by_id[agent_id]["name"]
+        assert legacy["description"] == by_id[agent_id]["description"]
+        old = {
+            "schema": 1, "id": agent_id, "name": legacy["old_name"], "role": by_id[agent_id]["role"],
+            "look": {"head": "round"}, "personality": legacy["old_description"],
+            "prompt": None, "models": ["opencode-go/model-a"], "escalation": [],
+            "escalate_after": 2, "effort": None, "access": "read",
+            "timeout_s": 3600, "max_turns": 150, "skills": [],
+        }
+        doc = agents_module.AgentDoc.model_validate(old)
+        assert doc.name == legacy["name"]
+        assert doc.description == legacy["description"]
+    custom = {"schema": 1, "id": "build", "name": "Tano Custom", "role": "build",
+              "description": "My own description.", "prompt": None, "models": ["opencode-go/model-a"],
+              "escalation": [], "escalate_after": 2, "effort": None, "access": "write",
+              "timeout_s": 3600, "max_turns": 150, "skills": []}
+    got = agents_module.AgentDoc.model_validate(custom)
+    assert got.name == "Tano Custom" and got.description == "My own description."

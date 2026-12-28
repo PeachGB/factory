@@ -805,3 +805,21 @@ def test_status_prints_question_context_warning_on_its_own_line(tmp_path: Path) 
     lines = status.stdout.splitlines()
     assert "question: Continue?" in lines
     assert f"warning: {warning}" in lines
+
+
+def test_add_expands_tilde_repo_for_current_user(tmp_path: Path) -> None:
+    env = _env(tmp_path)
+    state = str(tmp_path / "state")
+    home = tmp_path / "home"
+    home.mkdir()
+    repo = _git_repo(home)  # ~/repo
+    added = _run(["add", "Tilde ticket", "--repo", "~/repo", "--state-dir", state], env)
+    assert added.returncode == 0, added.stderr
+    ticket_id = added.stdout.strip()
+    status = json.loads(_run(["status", ticket_id, "--state-dir", state, "--json"], env).stdout)
+    assert status["repo"] == os.path.realpath(repo)
+
+    rejected = _run(["add", "Other user", "--repo", "~other/repo", "--state-dir", state], env)
+    assert rejected.returncode == 1
+    assert "only ~ and ~/... paths are supported" in rejected.stderr
+    assert "Traceback" not in rejected.stderr

@@ -6,7 +6,7 @@ html, body, #root { height: 100%; }
 
 body {
   margin: 0;
-  background: var(--felt);
+  background: var(--bg);
   color: var(--ink);
   font: 400 14px/1.5 var(--sans);
   -webkit-font-smoothing: antialiased;

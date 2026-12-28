@@ -7,6 +7,6 @@ export async function open(viewport, theme = "light") {
   page.setDefaultTimeout(10000);
   page.on("console", (m) => m.type() === "error" && errors.push(m.text()));
   page.on("pageerror", (e) => errors.push(e.message));
-  await page.addInitScript((t) => localStorage.setItem("theme", t), theme);
+  await page.addInitScript((t) => { localStorage.setItem("theme", t); localStorage.setItem("lang", "es"); }, theme);
   return { page, errors, close: () => browser.close() };
 }

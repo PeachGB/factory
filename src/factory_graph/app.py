@@ -21,6 +21,7 @@ os.environ["LANGCHAIN_TRACING"] = "false"
 from langgraph.checkpoint.memory import InMemorySaver
 
 from . import graph, proc
+from . import config as config_module
 from .config import Config, load, load_prompt
 from .contracts import (
     OUTPUT_MODELS,
@@ -73,6 +74,10 @@ def _access_rank(access: Any) -> int:
 def resolve_git_repo(repo: str | Path) -> str:
     """Return the absolute real path of a git work tree or raise AppError."""
     raw = os.fspath(repo)
+    try:
+        raw = config_module.expand_repo_path(raw)
+    except ValueError as exc:
+        raise AppError(str(exc)) from None
     real = os.path.realpath(raw)
     if not os.path.isdir(real):
         raise AppError(f"not a git work tree: {raw}")

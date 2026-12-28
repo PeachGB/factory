@@ -5,7 +5,7 @@ import { connect, insertAfter, insertBeside, isBack, members, outcomes, position
 
 const doc = source as unknown as PipelineDoc;
 const roles = { lead: "read", product: "read", architect: "read", design: "read", build: "write", release: "write", qa: "verify", security: "verify", review: "verify" } as const;
-const agents = Object.fromEntries(Object.entries(roles).map(([role, access]) => [role, { role, access, name: role, look: {} }])) as unknown as Agents;
+const agents = Object.fromEntries(Object.entries(roles).map(([role, access]) => [role, { role, access, name: role }])) as unknown as Agents;
 
 /** What the server also asks for: every node has exactly the edges of its outcomes, and they go somewhere. */
 function wellFormed(d: PipelineDoc) {
@@ -71,7 +71,7 @@ describe("pipeline edits", () => {
     expect(next.edges.filter((e) => e.from === "checks" && e.on === "fail")).toHaveLength(1);
   });
 
-  it("lays the table out from left to right and respects moved pieces", () => {
+  it("lays the pipeline out from left to right and respects moved nodes", () => {
     const at = positions({ ...doc, layout: { plan: { x: -500, y: 7 } } });
     expect(at.plan).toEqual({ x: -500, y: 7 });
     for (const e of doc.edges) if (!isBack(e.on) && e.from !== "plan") expect(at[e.from]!.x).toBeLessThan(at[e.to]!.x);

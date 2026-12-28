@@ -15,6 +15,8 @@ from collections.abc import Callable, Mapping
 from dataclasses import dataclass
 from typing import Any
 
+from .language import lang_for_locale
+
 logger = logging.getLogger(__name__)
 
 LIMIT = 120
@@ -199,8 +201,27 @@ def notice_for_event(
     return None if notice is None else notice.data
 
 
-def notice_body(code: str, title: str, project: str = "") -> str:
-    """Spanish (Rioplatense) notification body before sanitising."""
+def notice_lang(env: Mapping[str, str] | None = None) -> str:
+    source = os.environ if env is None else env
+    return lang_for_locale(source.get("LC_ALL") or source.get("LANG"))
+
+
+def notice_body(code: str, title: str, project: str = "", lang: str = "es") -> str:
+    """Notification body before sanitising, in Spanish (Rioplatense) or English."""
+    if lang == "en":
+        if code == "ticket_done":
+            return f"“{title}” is ready to merge"
+        if code == "ticket_needs_you":
+            return f"“{title}” needs you"
+        if code == "ticket_failed":
+            return f"“{title}” failed"
+        if code == "providers_unavailable":
+            return f"“{title}” is waiting for a provider"
+        if code == "project_paused":
+            return f"Project “{title}” was paused"
+        if code == "merge_ready":
+            return f"“{title}” is ready to merge"
+        return title
     if code == "ticket_done":
         return f"«{title}» está listo para mergear"
     if code == "ticket_needs_you":
@@ -276,6 +297,7 @@ class NoticePump:
         start_cursor: int | None = None,
         on_change: Callable[[], None] | None = None,
         env: Mapping[str, str] | None = None,
+        language_provider: Callable[[], str] | None = None,
     ) -> None:
         self.queue = queue
         self.events = events
@@ -285,6 +307,7 @@ class NoticePump:
         self._start_cursor = start_cursor
         self._on_change = on_change
         self._env = env
+        self._language_provider = language_provider
         self._closed = False
 
     def _notify_enabled(self) -> bool:
@@ -297,6 +320,16 @@ class NoticePump:
         service = getattr(config, "service", None)
         return bool(getattr(service, "notify", False))
 
+    def _language(self) -> str:
+        if self._language_provider is not None:
+            try:
+                value = self._language_provider()
+                if value in ("es", "en"):
+                    return value
+            except Exception:
+                pass
+        return notice_lang(self._env)
+
     async def _maybe_notify(self, notice: Notice) -> None:
         if not self._notify_enabled():
             return
@@ -306,7 +339,8 @@ class NoticePump:
         except Exception:
             pass
         title = notice.raw_project or "factory-graph"
-        body = notice_body(str(notice.data["code"]), notice.raw_title, notice.raw_project)
+        lang = notice.data.get("language") if notice.data.get("language") in ("es", "en") else self._language()
+        body = notice_body(str(notice.data["code"]), notice.raw_title, notice.raw_project, lang=str(lang))
         try:
             await send_notify_send(title, body, env=self._env)
         except Exception:
@@ -347,6 +381,7 @@ class NoticePump:
                 notice = build_notice(source, self.queue, self._project_name)
                 if notice is None:
                     continue
+                notice.data["language"] = self._language()
                 try:
                     await asyncio.to_thread(
                         self.queue.event,
