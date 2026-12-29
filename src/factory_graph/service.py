@@ -472,6 +472,7 @@ class Service:
                 job_argv=self._job_argv or self._job_argv_builder,
                 env=self._env,
                 state_dir=self.state_dir,
+                settle=context.stops.settle,
             )
             context.scheduler = scheduler
             server = RpcServer(self.socket_path, source=events, context=context)

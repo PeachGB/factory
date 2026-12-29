@@ -10,6 +10,8 @@ export type Change =
 
 export type StopInfo = {
   cause: string | null; detail: string; what: string; why: string; note: string; error: string; refused: string[]; changes: Change[];
+  /** The project is not the one the ticket stopped with: what it uses now. */
+  now: { checks: string[]; limit: number } | null;
 };
 
 /** The stops an agent can look into. The same list as ON_REQUEST in rescue.py. */
@@ -38,13 +40,14 @@ function change(raw: unknown): Change | null {
 
 export function readStop(kind: string, context: unknown): StopInfo | null {
   if (!KINDS.has(kind)) return null;
-  const c = record(context), found = record(c.diagnosis);
+  const c = record(context), found = record(c.diagnosis), now = record(c.now);
   const raw = Array.isArray(c.changes) ? c.changes : [];
   const changes = raw.map(change);
   return {
     cause: text(c.cause) || null, detail: text(c.detail), what: text(found.what), why: text(found.why),
     note: text(found.checks_note), error: text(found.error), refused: texts(c.refused_files),
     changes: changes.includes(null) ? [] : changes as Change[],
+    now: c.outdated === true && !changes.includes(null) && typeof now.limit === "number" ? { checks: texts(now.checks), limit: now.limit } : null,
   };
 }
 

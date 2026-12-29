@@ -21,6 +21,7 @@ from .modellist import ModelList
 from .providerusage import UsageList
 from .projects import ProjectStore
 from .queue import TicketQueue
+from .stops import Stops
 from .trial import Trials
 
 CLAUDE_STATUS_S = 30.0
@@ -64,6 +65,7 @@ class Core:
         self.merges = MergeDesk(queue, self.integration)
         self.branches = BranchDesk(queue, self.integration)
         self.trials = Trials(self.state_dir, self.integration, lambda: self.config, queue)
+        self.stops = Stops(self)
         self._settings_lock = threading.Lock()
         self._claude: dict[str, tuple[float, dict[str, Any]]] = {}
 

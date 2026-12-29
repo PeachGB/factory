@@ -116,7 +116,9 @@ class Scheduler:
         interrupt_grace_s: float | None = None,
         job_limit_s: float | None = None,
         max_jobs: int = MAX_JOBS,
+        settle: Callable[[], None] | None = None,
     ) -> None:
+        """`settle` runs before each pass: it may put stopped tickets back in the queue."""
         self.queue = queue
         self._projects = projects or default_projects
         self._max_parallel = 2 if max_parallel is None else max_parallel
@@ -155,6 +157,7 @@ class Scheduler:
             JOB_LIMIT_S if job_limit_s is None else job_limit_s
         )
         self._max_jobs = max(0, int(max_jobs))
+        self._settle = settle
 
         self._workers: dict[str, _Entry] = {}
         self._jobs: dict[str, _Entry] = {}
@@ -327,6 +330,11 @@ class Scheduler:
         self._enforce_deadlines()
         if self._stopping:
             return []
+        if self._settle is not None:
+            try:
+                self._settle()
+            except Exception:
+                logger.exception("cannot look at the stopped tickets")
         actions: list[tuple[str, ...]] = []
         now_mono = time.monotonic()
         now_iso = _now()

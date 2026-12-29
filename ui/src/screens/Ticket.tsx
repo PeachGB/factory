@@ -25,7 +25,7 @@ const ticketViews = new Map<string, TicketView>();
 const PANEL_ID = "ticket-agent-panel";
 
 export function Ticket({ project, id }: { project: Project; id: string }) {
-  const query = useQuery("ticket.get", { id }, (e) => e.ticket_id === id);
+  const query = useQuery("ticket.get", { id }, (e) => e.ticket_id === id || e.kind === "project");
   return <div className="ticket-page"><Loaded query={query} lines={8}>{({ ticket, runs, cursor }) => <Live project={project} ticket={ticket} runs={runs} cursor={cursor} reload={query.reload} />}</Loaded></div>;
 }
 

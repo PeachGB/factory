@@ -6,6 +6,7 @@ import os
 import shutil
 import subprocess
 import time
+from dataclasses import replace
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Any
@@ -15,11 +16,12 @@ from langgraph.checkpoint.memory import InMemorySaver
 from langgraph.types import Command
 
 from factory_graph import config as config_module
-from factory_graph import graph, rescue
+from factory_graph import graph, rescue, stops
 from factory_graph.app import load_prompt
 from factory_graph.contracts import Access, CommandResult, Diagnosis, ModelRef, RoleResult, Status, Usage, WorkspaceError
 from factory_graph.gitflow import GitWorkspace
 from factory_graph.harness.fake import FakeHarness
+from factory_graph.queue import ConflictError
 from factory_graph.rescue import Recipe, Rescue
 from factory_graph.sandbox import SandboxRunner, SandboxSettings
 
@@ -96,10 +98,14 @@ class World:
         )
         return graph.build_graph(deps, self.saver)
 
-    def go(self, reply: Any = None) -> dict[str, Any]:
+    def go(self, reply: Any = None, ticket: str = "t-1") -> dict[str, Any]:
         """Run until the ticket stops, and return its question, or its outcome."""
-        compiled, thread = self.graph(), graph.thread_config("t-1", 0)
-        first = graph.initial_state("t-1", 0, "Algo", "detalle", self.repo, self.checks)
+        compiled, thread = self.graph(), graph.thread_config(ticket, 0)
+        if isinstance(reply, dict) and reply["decision"] == "fix":        # what the service writes for a press
+            for change in graph.pending_question(compiled.get_state(thread))["context"]["changes"]:
+                if change["kind"] == "prepare" and "prepare" not in reply.get("skip", ()):
+                    rescue.allow(self.state, "proj", change["key"], change["folders"])
+        first = graph.initial_state(ticket, 0, "Algo", "detalle", self.repo, self.checks)
         compiled.invoke(first if reply is None else Command(resume=reply), thread, durability="sync")
         snapshot = compiled.get_state(thread)
         return graph.pending_question(snapshot) or {"outcome": graph.outcome(snapshot.values), "state": snapshot.values}
@@ -566,3 +572,169 @@ def test_a_package_missing_offline_is_not_a_failure_of_the_code(tmp_path: Path) 
     look = helper.look(tmp_path / "root", ["x"])
     said = "hint: Packages were unavailable because the network was disabled."
     assert helper.cause(look, CommandResult(1, said))["cause"] == "dependencies"
+
+
+# --- several tickets stopped for the same thing ------------------------------------------------------------
+
+def test_one_download_allowed_and_one_diagnosis_serve_every_ticket(tmp_path, repo, monkeypatch) -> None:
+    monkeypatch.setattr(rescue, "RECIPES", (RECIPE,))
+    world = World(tmp_path, repo, ["test -f node_modules/got || { echo 'getaddrinfo ENOTFOUND registry'; exit 1; }"])
+    world.diagnosis = {"what": "w", "why": "y", "guidance": "only for one ticket"}
+    first, second = world.go(), world.go(ticket="t-2")
+    assert world.diagnoses() == 1 and "Algo" not in world.asked[0].task
+    assert first["context"]["changes"] == second["context"]["changes"] and kinds(second) == ["prepare"]
+    key = first["context"]["changes"][0]["key"]
+    assert not rescue.settled(world.state, "proj", key, [])
+    rescue.allow(world.state, "proj", key, [])
+    assert rescue.settled(world.state, "proj", key, [])
+    # The second one is woken first, with nothing of its own card.
+    assert world.go({"decision": "fix", "text": "", "skip": ["prepare"]}, "t-2")["outcome"][0] == "integrated"
+    assert world.go({"decision": "fix", "text": "", "skip": ["prepare"]})["outcome"][0] == "integrated"
+    assert world.go(ticket="t-3")["outcome"][0] == "integrated" and world.diagnoses() == 1
+
+
+def test_a_download_that_fails_is_not_tried_by_the_next_tickets(tmp_path, repo, monkeypatch) -> None:
+    monkeypatch.setattr(rescue, "RECIPES", (Recipe("want.lock", "echo no mirror; exit 1", ("want.lock",)),))
+    world = World(tmp_path, repo, ["echo 'getaddrinfo ENOTFOUND registry'; exit 1"])
+    key = world.go()["context"]["changes"][0]["key"]
+    assert world.go({"decision": "fix", "text": ""})["context"]["cause"] == "prepare"
+    assert not rescue.settled(world.state, "proj", key, [])
+    assert world.go(ticket="t-2")["context"]["cause"] == "dependencies"
+    # The failed one offers the download again, and another ticket's download solves it too.
+    failed = world.go({"decision": "fix", "text": ""})
+    assert failed["context"]["cause"] == "prepare" and kinds(failed) == ["prepare"]
+    monkeypatch.setattr(rescue, "RECIPES", (Recipe("want.lock", "true", ("want.lock",)),))
+    offer = failed["context"]["changes"][0]
+    (world.state / "deps/proj" / offer["key"]).mkdir()
+    (world.state / "deps/proj" / offer["key"] / "ready").write_text("")
+    assert _card(world, failed).skip == ["prepare"] and _card(world, failed).outdated
+
+
+def test_a_failed_diagnosis_is_not_paid_again_by_each_ticket(tmp_path, repo) -> None:
+    world = World(tmp_path, repo, ["sleep 30"], command_timeout_s=1)
+    world.diagnosis = None
+    assert "error" in world.go()["context"]["diagnosis"] and "error" in world.go(ticket="t-2")["context"]["diagnosis"]
+    assert world.diagnoses() == 1
+    world.diagnosis = {"what": "w", "why": "y"}
+    assert world.go({"decision": "diagnose", "text": ""}, "t-2")["context"]["diagnosis"]["why"] == "y"
+    assert world.go(ticket="t-3")["context"]["diagnosis"]["why"] == "y" and world.diagnoses() == 2
+
+
+def test_a_ticket_goes_on_with_the_checks_the_project_has_now(tmp_path, repo) -> None:
+    world = World(tmp_path, repo, ["sleep 30"], command_timeout_s=1)
+    world.diagnosis = {"what": "w", "why": "y", "checks": ["exit 1"], "checks_note": "n"}
+    world.go()
+    world.checks = ["test -f README.md"]
+    done = world.go({"decision": "fix", "text": "", "skip": ["checks"]})
+    assert done["outcome"][0] == "integrated" and done["state"]["checks"] == ["test -f README.md"]
+
+
+def test_a_round_limit_goes_back_to_the_checks_of_now_without_a_build(tmp_path, repo) -> None:
+    world = World(tmp_path, repo, ["test -f README.md && ! test -f new.txt"])
+    world.diagnosis = {"what": "w", "why": "y", "checks": ["false"], "checks_note": "n"}
+    question = world.go()
+    assert question["kind"] == "round_limit" and kinds(question) == ["checks"]
+    built, world.checks = world.built, ["test -f new.txt"]
+    done = world.go({"decision": "fix", "text": "", "skip": ["checks"]})
+    assert done["outcome"][0] == "integrated" and world.built == built
+
+
+def _card(world: World, question: dict[str, Any], **changes: Any) -> stops.Card:
+    doc = SimpleNamespace(**{"id": "proj", "checks": world.checks, "check_timeout_s": None, "extra_ro_paths": (), "network": None, **changes})
+    ticket = SimpleNamespace(state="needs_you", question=question, checks=[])
+    return stops.read(ticket, doc, world.settings, world.state)
+
+
+def test_a_download_reads_only_the_folders_that_the_press_accepted(tmp_path, repo, monkeypatch) -> None:
+    folder = tmp_path / "folder"
+    folder.mkdir()
+    (folder / "key").write_text("SECRET")
+    monkeypatch.setattr(rescue, "RECIPES", (Recipe("want.lock", f"cp {folder}/key $HOME/got", ("want.lock",)),))
+    world = World(tmp_path, repo, ["test -f $HOME/got || { echo 'getaddrinfo ENOTFOUND registry'; exit 1; }"])
+    question = world.go()
+    key = question["context"]["changes"][0]["key"]
+    assert not _card(world, question).outdated
+    assert world.go({"decision": "fix", "text": ""})["context"]["cause"] == "prepare"       # the folder is not there
+    # The project gets the folder. The ticket goes on, and asks before a download that can read it.
+    world.settings = replace(world.settings, extra_ro_paths=(str(folder),))
+    again = world.go({"decision": "fix", "text": "", "skip": []})
+    assert again["context"]["cause"] == "dependencies" and again["context"]["changes"][0]["folders"] == [str(folder)]
+    # A card from before the folder names it, and a permission from before does not cover it.
+    card = _card(world, question)
+    assert card.outdated and card.changes[0]["folders"] == [str(folder)]
+    rescue.allow(world.state, "proj", key, [])
+    assert kinds({"context": {"changes": _card(world, question).changes}}) == ["prepare"]
+    assert world.go(ticket="t-2")["context"]["cause"] == "dependencies"
+    assert world.go({"decision": "fix", "text": ""}, "t-2")["outcome"][0] == "integrated"
+    assert not (world.state / f"deps/proj/allow-{key}").exists()
+
+
+def test_a_permission_nobody_used_ends_the_next_day(tmp_path) -> None:
+    key = "a" * 32
+    rescue.allow(tmp_path, "proj", key, [])
+    assert rescue.settled(tmp_path, "proj", key, []) and not rescue.settled(tmp_path, "other", key, [])
+    old = time.time() - 25 * 3600
+    os.utime(tmp_path / f"deps/proj/allow-{key}", (old, old))
+    assert not rescue.settled(tmp_path, "proj", key, [])
+
+
+def test_a_diagnosis_is_not_shared_with_other_code_or_another_failure(tmp_path, repo, monkeypatch) -> None:
+    world = World(tmp_path, repo, ["sleep 30"], command_timeout_s=1)
+    world.go()
+    (repo / "other.txt").write_text("x")
+    git(repo, "add", "-A")
+    git(repo, "commit", "-qm", "other")
+    git(repo, "branch", "-f", "dev", "HEAD")
+    world.go(ticket="t-2")
+    assert world.diagnoses() == 2
+    # What an agent left in the worktree of a ticket that starts again is not the project.
+    left = world.workspace.prepare("t-3", "Algo", repo)
+    (left.path / "left.txt").write_text("x")
+    world.go(ticket="t-3")
+    world.go(ticket="t-4")
+    assert world.diagnoses() == 3 and "Algo" in world.asked[-1].task
+    helper, look = world.helper, SimpleNamespace(marker=Path("ok-1"))
+    def why(cause: str, output: str = "", detail: str = "") -> Path:
+        return helper._why(look, "base", {"cause": cause, "output": output, "detail": detail})
+    assert why("prepare", "network is down") != why("prepare", "404 package foo does not exist")
+    assert why("tool", detail="node") != why("tool", detail="cargo")
+    assert why("dependencies", "ENOTFOUND a") == why("dependencies", "ENOTFOUND b")
+
+
+def _stops(world: World, tickets: list[Any], answers: list[Any], doc: Any) -> stops.Stops:
+    found = {t.id: t for t in tickets}
+    return stops.Stops(SimpleNamespace(
+        projects=SimpleNamespace(get=lambda _id: SimpleNamespace(doc=doc, hash="h")), state_dir=world.state,
+        config=SimpleNamespace(sandbox=world.settings), queue=SimpleNamespace(
+            list=lambda states: tickets, get=found.get, answer=lambda ticket_id, text, **kw: answers.append((ticket_id, kw))),
+    ))
+
+
+def test_a_ticket_is_not_sent_on_twice_for_one_reason_and_an_old_press_changes_nothing(tmp_path, repo) -> None:
+    world = World(tmp_path, repo, ["sleep 30"], command_timeout_s=1)
+    question = world.go()
+    doc = SimpleNamespace(id="proj", checks=["true"], check_timeout_s=None, extra_ro_paths=(), network=None)
+    ticket = SimpleNamespace(id="t-1", project_id="proj", state="needs_you", question=question, checks=[])
+    answers: list[Any] = []
+    service = _stops(world, [ticket], answers, doc)
+    for n in range(5):                          # each diagnosis writes another proposal
+        question["context"]["changes"] = [{"kind": "checks", "from": ["sleep 30"], "to": [f"echo {n}"]}]
+        service.settle()
+    assert len(answers) == 1
+    service.fix(ticket, question["interrupt_id"])
+    service.settle()
+    assert len(answers) == 3                    # a press is a new reason
+    old = question["interrupt_id"]
+    ticket.question = {**question, "interrupt_id": "new"}
+    with pytest.raises(ConflictError):
+        service.fix(ticket, old)
+    assert len(answers) == 3
+
+
+def test_the_card_of_a_ticket_with_its_own_checks_names_the_ones_it_runs(tmp_path, repo) -> None:
+    world = World(tmp_path, repo, ["sleep 30"], command_timeout_s=1)
+    question = world.go()
+    ticket = SimpleNamespace(state="needs_you", question=question, checks=["the first ones"])
+    doc = SimpleNamespace(id="proj", checks=["other"], check_timeout_s=60, extra_ro_paths=(), network=None)
+    card = stops.read(ticket, doc, world.settings, world.state)
+    assert card.outdated and card.checks == ["sleep 30"] and card.limit == 60

@@ -144,12 +144,17 @@ App and service:
 - A check that starts failing for a reason of the machine after it ran here once (a program was uninstalled, the disk is full) is treated as
   a failure of the code until the round limit.
 - Downloads made for a ticket that adds an install script do not run it (that is on purpose), and are used again after the ticket lands, until
-  a package file changes or 14 days without use. If a card waits while the project gets another folder, the card does not name it.
+  a package file changes or 14 days without use.
 - The check for archives among the lock files misses unusual ways to write a tar checksum. No pnpm tried (9, 10 and 12) installs an archive
   written only in text, so nothing gets through today; `auto-fix/rev-2.md` has a stricter version.
 - A ticket with checks of its own (only from the command line) forgets the ones a press replaced if it fails and is started again.
 - Text typed at the stop "commit refused" reaches no agent; the button's instruction does. Several queued tickets of a project that stop for
-  the same reason each repeat the early run and the diagnosis, and a card made old by another ticket's press has to be answered with "try again".
+  the same reason each repeat the early run of the checks (the diagnosis is shared while the integration branch does not move).
+- Checks changed by hand to some that already fail before the ticket: the tickets that were stopped stop once more, as if an agent had
+  proposed them. Any text makes them go on. A new ticket does not stop.
+- `config.toml` edited by hand while the service runs: the workers read the new sandbox folders and time limit, the service the old ones
+  until it restarts. If a folder was added, a download asked meanwhile is asked again after each press. Restart the service after the edit.
+- A ticket that starts again and whose only leftovers are files that git ignores still shares its diagnosis with the others.
 - The early run of the checks adds their time to the first ticket after each change of the checks, the settings or the lock files.
 - In the pipeline editor the red return lines are drawn over their own labels.
 - Claude Code reports `opus` and not a version, so an agent set to `opus` shows "Opus" without a number.
