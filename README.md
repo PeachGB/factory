@@ -269,11 +269,16 @@ Whatever the reason, an agent that only reads looks into it once, and the ticket
   the project's code and the extra folders the project allows, and use that network, including services on your computer. It cannot see your
   keys or other files. It runs on the code the ticket started from: a ticket can change which packages are installed, and the card says so,
   but no command it wrote is run. If it changed how the project is built or the settings of the package manager, this is not offered. Checks and
-  agents then use the downloads without network and cannot change them. New lock files need a new press.
+  agents then use the downloads without network and cannot change them. One press covers every ticket of the project with the same lock
+  files; new lock files need a new press.
 - Let the sandbox read the folder of a program that you have installed.
 - Raise the time limit of the checks, up to 2 hours, for this project. It is also the limit of each command of the agents.
 - Replace the checks. The card says what is no longer tested.
 - Give an instruction to the agent that goes on, or close the ticket when the project already does what it asks.
+
+One press is enough for all the tickets of the project that stopped at the checks: the others go on by themselves with the project's new
+settings, also when you change those settings by hand (if the new checks already fail before the ticket, it asks you first). A ticket keeps waiting only if it needs a download or a folder that you have not allowed
+yet. A stop before the first build is about the project, so its tickets share one diagnosis for a day.
 
 The same happens at the round limit and when a build changes nothing. You can always answer something else: at the first stop, any text makes
 the ticket go on anyway, which is what you want when the ticket is there to repair the checks. If the agent cannot find the reason, the card

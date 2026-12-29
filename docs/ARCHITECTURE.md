@@ -539,7 +539,7 @@ Defaults: `integration_branch = "factory/integration"`, `target_branch` = the re
 | `ticket.diff` | `{id, path?, offset, limit<=200000}` | `{files:str[], text, total, truncated, live:bool}` | `NOT_FOUND` |
 | `ticket.try` | `{id, run:bool}` | `{path, running:bool}` | `BAD_STATE`, `LIMIT` |
 | `ticket.try_stop` | `{id}` | `{}` | |
-| `ticket.fix` | `{id, interrupt_id}` | `TicketRow` | applies the changes stored in the question (6.2.1); `CONFLICT` when the question or the project's value changed |
+| `ticket.fix` | `{id, interrupt_id}` | `TicketRow` | applies what is left of the stored changes (6.2.1); `CONFLICT` when the question changed |
 | `ticket.diagnose` | `{id, interrupt_id}` | `TicketRow` | an agent looks for the reason again |
 
 Repeating `create` with the same `client_key` returns the first ticket. `cancel` of a running ticket also interrupts it. `diff` uses the worktree while it exists, else `result.diff.{base, head}`:
@@ -973,7 +973,7 @@ between a stop of `rescue.AUTOMATIC` and `ask`: one agent (the lead, or the firs
 `Rescue.cause` names a cause only while the checks were never seen to run here; after that a failure is about the code, and goes to the
 builder. The exception is `same`: a failure identical to the one of the untouched code. Checks that an agent proposed must also pass on the
 untouched code, or the ticket stops before any build (`proposed`). `Rescue.changes` turns the cause and the diagnosis into a closed list: `prepare`, `path`, `timeout`, `checks`, `guidance`, `close`. The question stores the list, and `ticket.fix {id,
-interrupt_id}` applies what is stored: it takes nothing else from the client, and refuses when the project's value is not the one shown.
+interrupt_id}` applies what is stored: it takes nothing else from the client.
 A change with a hidden secret in it is not offered.
 
 Prepared dependencies live in `deps/<project>/<key>`; the key is the hash of the command and of every manifest. The command comes from
@@ -985,6 +985,18 @@ ticket changed any other manifest (`.npmrc`, `pnpm-workspace.yaml`, `uv.toml`...
 `node_modules` only if no folder on the way became a link. Commands of checks and agents see the result as overlays whose writes are thrown away. With them
 and no network, `UV_OFFLINE` and `CARGO_NET_OFFLINE` are set: uv would ask for its index again after some minutes. Folders
 not used for 14 days are removed at the next preparation, and all of them with the project.
+
+A stored stop never decides on its own what a press does (`stops.py`). `Stops.card` compares it with the project of now: a change whose
+starting value is not the project's any more, a folder already added and a download already allowed are left out. `ticket.get` shows that
+card (`outdated`, `now`) and `ticket.fix` applies it; the answer carries in `skip` what was left out, and the ticket takes the project's checks
+instead. Before each scheduler pass `Stops.settle` sends on every `checks_blocked` or `check_unavailable` whose project changed, unless a
+download or a folder is still waiting for the user, and never twice for the same reason until the next press. Stops at which an agent already worked (`round_limit`
+and others) wait for the press.
+
+`deps/<project>/allow-<key>` is the user's permission for one download, for every ticket with that key. It names the folders that the packages
+could read when the user pressed, and does not count when there are more now. The download uses it up, also when it fails, and unused it ends
+after a day. `deps/<project>/why-<hash>` is the diagnosis of a stop before any build, by base commit, checks, settings, lock files and cause (and
+how the download failed), for a day (a failed one for 30 minutes). Its agent does not get the ticket's text and gives no `guidance`.
 
 ### 6.3 Try the result (`trial.py`)
 

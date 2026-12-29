@@ -28,6 +28,8 @@ export function Stop({ ticket, help }: { ticket: Ticket; help: string }) {
       {stop.why && <><h3>{t("stopWhy")}</h3>{cause && <p>{cause}</p>}<ModelText>{stop.why}</ModelText></>}
       {stop.error && <div className="notice"><Icon name="warn" /><span className="grow wrap-anywhere selectable">{t("stopAgentFailed", { error: visible(stop.error) })}</span></div>}
       {stop.refused.length > 0 && <p className="wrap-anywhere">{t("stopRefused", { files: visible(stop.refused.join(", ")) })}</p>}
+      {stop.now && <div className="notice"><Icon name="warn" /><div className="grow stack"><p>{t("stopOutdated")}</p>
+        {stop.now.checks.length > 0 && <Commands lines={stop.now.checks} />}<p>{t("stopNowLimit", { time: duration(stop.now.limit) })}</p></div></div>}
       {stop.changes.length > 0 && (
         <section className="well stack stop-changes" aria-label={t("stopWillChange")}>
           <h3>{t("stopWillChange")}</h3>
@@ -36,8 +38,8 @@ export function Stop({ ticket, help }: { ticket: Ticket; help: string }) {
         </section>
       )}
       <div className="row">
-        {stop.changes.length > 0 && <Button kind="call" busy={act.busy} onClick={() => send("ticket.fix")}>{close ? t("stopFixClose") : t("stopFix")}</Button>}
-        {!stop.why && <Button kind={stop.changes.length ? "quiet" : "call"} busy={act.busy} onClick={() => send("ticket.diagnose")}>{stop.error ? t("stopLookAgain") : t("stopLook")}</Button>}
+        {(stop.changes.length > 0 || stop.now) && <Button kind="call" busy={act.busy} onClick={() => send("ticket.fix")}>{close ? t("stopFixClose") : stop.changes.length ? t("stopFix") : t("stopGoOn")}</Button>}
+        {!stop.why && <Button kind={stop.changes.length || stop.now ? "quiet" : "call"} busy={act.busy} onClick={() => send("ticket.diagnose")}>{stop.error ? t("stopLookAgain") : t("stopLook")}</Button>}
       </div>
       <ErrorNote error={act.error} />
     </div>
