@@ -210,6 +210,7 @@ class GraphState(TypedDict, total=False):
     feedback: list[str]
     notes: dict[str, list[str]]
     reports: dict[str, dict[str, Any]]
+    builder_report: dict[str, Any] | None   # the report of the last finished build round
     verdicts: dict[str, dict[str, Any]]
     attempts: dict[str, int]
     invalid: dict[str, int]
@@ -288,6 +289,7 @@ def initial_state(
         "feedback": [],
         "notes": {},
         "reports": {},
+        "builder_report": None,
         "verdicts": {},
         "attempts": {},
         "invalid": {},
@@ -487,6 +489,35 @@ def _head_tail(text: str, limit: int = 8000) -> str:
         return text
     half = limit // 2
     return text[:half] + "\n...[output truncated]...\n" + text[-half:]
+
+
+BUILDER_SUMMARY_MAX = 800
+BUILDER_RISK_MAX = 300
+BUILDER_RISKS_MAX = 3
+
+
+def _capped(text: Any, limit: int) -> str:
+    """One line of text, cut to `limit` characters with a mark that it was cut."""
+    value = " ".join(str(text or "").split())
+    if len(value) <= limit:
+        return value
+    return value[: limit - 3].rstrip() + "..."
+
+
+def _builder_explanation(report: Any) -> tuple[str, dict[str, Any] | None]:
+    """Why the last build round left no file, in the builder's own words and short enough for a question, plus
+    the same report shortened for the question's context (None when there is no report)."""
+    if not isinstance(report, Mapping):
+        return "No builder report is available to say why.", None
+    summary = _capped(report.get("summary"), BUILDER_SUMMARY_MAX)
+    risks = [_capped(risk, BUILDER_RISK_MAX) for risk in (report.get("risks") or []) if str(risk).strip()]
+    risks = risks[:BUILDER_RISKS_MAX]
+    said = f"It reported: {summary}" if summary else "It reported no summary."
+    if summary and summary[-1] not in ".!?":
+        said += "."
+    if risks:
+        said += " Risks: " + "; ".join(risks) + "."
+    return said, {"summary": summary, "risks": risks}
 
 
 def _format_check_result(checks: Mapping[str, Any], timeout_s: int | None = None) -> str:
@@ -1215,6 +1246,7 @@ def _build_node(
         base_updates["reports"] = {**base_updates["reports"], key: {"tree": None, "report": report}}
     return {
         **base_updates,
+        "builder_report": report,
         "attempts": _bumped_attempts(state, key),
         "follow_ups": _add_followups(deps, state, session_id, report),
         "runs": runs,
@@ -1424,10 +1456,16 @@ def _checks_node(deps: GraphDeps, state: GraphState, flow: Flow) -> dict[str, An
     # A merge may come out equal to the target, and its parts were reviewed one by one, whatever their size.
     merge = flow.kind == "merge"
     if not diff.files and not merge:
+        explained, report = _builder_explanation(state.get("builder_report"))
+        ran = (
+            "the configured checks did not run"
+            if state.get("checks") else "no checks are configured, so none ran"
+        )
         payload = _ask_payload(
             "no_changes",
-            "No changed files: nothing to land. Add a change and answer, or 'abandon'.",
-            {"ticket_id": state["ticket_id"]},
+            "No changed files: nothing to land. The builder finished without changing any file and "
+            f"{ran}. {explained} Say what to change: answering starts another build round, or 'abandon'.",
+            {"ticket_id": state["ticket_id"], "report": report},
         )
         return _ask_update(str(flow.fixer), payload, last={"node": "checks", "kind": "no_changes"})
     over_limit = bool(diff.truncated) or len(diff.text) > int(limits.max_diff_chars)
@@ -2225,6 +2263,8 @@ def _ask_node(deps: GraphDeps, state: GraphState, flow: Flow) -> dict[str, Any]:
         updates["conflict_limit"] = int(state.get("conflict_round") or 0) + int(deps.limits.conflict_rounds)
     elif kind == "moved_limit":
         updates["moved_rounds"] = 0
+    elif kind == "no_changes":
+        updates["round_limit"] = max(int(state.get("round_limit") or 0), int(state.get("round") or 0) + 1)
     elif kind == "diff_too_large":
         updates["large_diff_consent_tree"] = str(context.get("tree") or state.get("tree") or "")
         updates["resume_to"] = resume_to = str(flow.checks)
@@ -2239,7 +2279,13 @@ def _ask_node(deps: GraphDeps, state: GraphState, flow: Flow) -> dict[str, Any]:
     elif flow.roles.get(resume_to) == "lead":
         updates["plan_guidance"] = [*(state.get("plan_guidance") or []), text]
     elif resume_to in flow.writers:
-        updates["feedback"] = [*(state.get("feedback") or []), f"User guidance: {text}"]
+        feedback = list(state.get("feedback") or [])
+        if kind == "no_changes":
+            # The next round has to know that the last one left no file, whatever it reported.
+            explained, _ = _builder_explanation(context.get("report"))
+            feedback.append("The previous build round finished without changing any file. " + explained)
+        feedback.append(f"User guidance: {text}")
+        updates["feedback"] = feedback
     else:
         # The answer to a group goes to the members it was about.
         keys = [str(r) for r in context.get("roles") or []] if resume_to in flow.groups else [resume_to]

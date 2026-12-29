@@ -442,12 +442,14 @@ prepare -> plan -> [product] -> [architect] -> [design] -> build -> checks -> [q
 ```
 
 - `plan`: a `question` goes to `ask`, and the answer returns to `plan` as guidance.
-- `checks`: `tree = snapshot`; no changed files -> `ask` ("nothing to land"). The configured commands run
-  as one `set -e` script, each in its own subshell, in one sandbox with WRITE access, on `Workspace.export(ws, tree)`: what is
-  tested is what would land, without ignored files. State keeps `checked_tree`. A failure is feedback to build:
-  the command, exit code or time limit, and the head and tail of the output.
-  A check that cannot start (no sandbox) goes to `ask`, never "passed". No checks configured is stated
-  to the reviewer and in the result.
+- `checks`: `tree = snapshot`; no changed files -> `ask` ("nothing to land"), saying the checks did not run
+  and carrying the builder's own explanation from its report (summary and risks, shortened; or a note that
+  there is no report). The answer goes back to `build` with that explanation and grants one round. The
+  configured commands run as one `set -e` script, each in its own subshell, in one sandbox with WRITE
+  access, on `Workspace.export(ws, tree)`: what is tested is what would land, without ignored files. State
+  keeps `checked_tree`. A failure is feedback to build: the command, exit code or time limit, and the head
+  and tail of the output. A check that cannot start (no sandbox) goes to `ask`, never "passed". No checks
+  configured is stated to the reviewer and in the result.
 - `qa`, `security`, `review` produce verdicts for the current snapshot. Reject: findings become feedback,
   back to `build`. A rebuild re-runs all of them.
 - Every entry to `build` does `round += 1` and is a *fresh* session that gets the plan, all feedback and
