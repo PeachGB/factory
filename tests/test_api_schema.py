@@ -37,7 +37,7 @@ EXPECTED_METHODS = {
     "branch.list", "branch_merge.list", "branch_merge.get",
     "branch_merge.create", "branch_merge.renew", "branch_merge.apply",
     "branch_merge.discard",
-    "external.projects", "external.create", "external.change", "external.status",
+    "external.projects", "external.create", "external.change", "external.checks", "external.status",
     "request.list", "request.confirm", "request.discard",
 }
 

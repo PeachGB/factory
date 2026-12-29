@@ -6,7 +6,7 @@ from typing import Any
 from .. import external, templates
 from ..docstore import NotFound
 from ..queue import StateError, Ticket
-from . import h_tickets
+from . import h_projects, h_tickets
 from . import schema as s
 from .server import RequestContext, RpcError, handler
 
@@ -60,6 +60,13 @@ def _new_ticket_id(queue: Any, change_id: int | None) -> str | None:
 def _status(ctx: RequestContext, row: dict[str, Any], repeated: bool) -> dict[str, Any]:
     queue = ctx.context.queue
     kind = row["kind"]
+    if kind == "checks":
+        return {
+            "request_id": row["id"], "request_state": row["state"], "kind": "checks",
+            "project_id": row["project_id"], "title": external.plain(row["title"], 200),
+            "ticket_id": None, "new_ticket_id": None,
+            "ticket_state": None, "waiting_for": None, "repeated": repeated,
+        }
     if kind == "ticket":
         ticket_id = row["ticket_id"]
         ticket = queue.get(ticket_id) if ticket_id else None
@@ -172,6 +179,28 @@ def change(ctx: RequestContext, params: s.ExternalChangeParams) -> Any:
     return _status(ctx, row, repeated)
 
 
+@handler("external.checks")
+def checks(ctx: RequestContext, params: s.ExternalChecksParams) -> Any:
+    """File a request to replace the project's checks. Commands run on the user's machine, so the user confirms."""
+    project = ctx.context.projects.get(params.project_id).doc
+    wanted = [command.strip() for command in params.checks]
+    issues = _text_issues("checks", wanted)
+    if sum(len(command) for command in wanted) > external.MAX_CHARS:
+        issues.append(templates.issue("checks", "too_long", "Los checks son demasiado largos."))
+    candidate = project.model_copy(update={"checks": wanted})
+    issues.extend(ctx.context.projects.validate(candidate))
+    _check(issues)
+    body = {"checks": wanted, "base_checks": list(project.checks)}
+    try:
+        row, repeated = _store(ctx).create(
+            kind="checks", project_id=project.id, title="", body=body,
+            client=_client(ctx),
+        )
+    except external.TooMany as exc:
+        raise RpcError("LIMIT", str(exc), what=exc.what) from None
+    return _status(ctx, row, repeated)
+
+
 @handler("external.status")
 def status(ctx: RequestContext, params: s.ExternalStatusParams) -> Any:
     queue = ctx.context.queue
@@ -205,7 +234,7 @@ def status(ctx: RequestContext, params: s.ExternalStatusParams) -> Any:
 
 @handler("request.list")
 def request_list(ctx: RequestContext, params: s.RequestListParams) -> Any:
-    ctx.context.projects.get(params.project_id)
+    current_checks = list(ctx.context.projects.get(params.project_id).doc.checks)
     queue = ctx.context.queue
     rows = _store(ctx).list(
         params.project_id, ticket_id=params.ticket_id, states=params.states,
@@ -215,12 +244,18 @@ def request_list(ctx: RequestContext, params: s.RequestListParams) -> Any:
         body = row["body"]
         kind = row["kind"]
         template = body.get("template") if kind == "ticket" else None
-        text = (
-            templates.render(template, body.get("fields") or {})
-            if kind == "ticket" else str(body.get("text") or "")
-        )
         outcome = None
-        if kind == "change":
+        checks = None
+        checks_changed = None
+        if kind == "checks":
+            checks = [str(command) for command in body.get("checks") or []]
+            text = "\n".join(checks)
+            base = [str(command) for command in body.get("base_checks") or []]
+            checks_changed = base != current_checks
+        elif kind == "ticket":
+            text = templates.render(template, body.get("fields") or {})
+        else:
+            text = str(body.get("text") or "")
             target = queue.get(row["ticket_id"]) if row["ticket_id"] else None
             outcome = _outcome(target)
         requests.append({
@@ -229,8 +264,47 @@ def request_list(ctx: RequestContext, params: s.RequestListParams) -> Any:
             "title": row["title"], "template": template, "text": text,
             "client": row["client"], "created_at": row["created_at"],
             "decided_at": row["decided_at"], "outcome": outcome,
+            "checks": checks, "checks_changed": checks_changed,
         })
     return {"requests": requests}
+
+
+def _settle_checks(queue: Any, store: external.ExternalStore, request_id: str) -> None:
+    try:
+        with queue.transaction() as conn:
+            store.settle(conn, request_id, "confirmed")
+    except StateError:
+        raise RpcError(
+            "BAD_STATE", "request changed meanwhile", state="changed", allowed=["pending"],
+        ) from None
+
+
+def _confirm_checks(
+    ctx: RequestContext, row: dict[str, Any], store: external.ExternalStore,
+) -> dict[str, Any]:
+    """Save the request's commands as the project's checks, unless those moved since it was filed.
+
+    The project is written through the project update path: its validation, its "updated"
+    event, the integration refresh and the scheduler kick. `start` means nothing here.
+    """
+    queue = ctx.context.queue
+    stored = ctx.context.projects.get(row["project_id"])
+    current = list(stored.doc.checks)
+    body = row["body"]
+    proposed = [str(command) for command in body.get("checks") or []]
+    base = [str(command) for command in body.get("base_checks") or []]
+    if current == proposed:
+        # Already applied; a second confirm only settles the request.
+        _settle_checks(queue, store, row["id"])
+        return {"ticket_id": None}
+    if current != base:
+        raise RpcError(
+            "CONFLICT", "the project's checks changed since the request was filed",
+        )
+    candidate = stored.doc.model_copy(update={"checks": proposed})
+    h_projects.update(ctx, s.ProjectUpdateParams(doc=candidate, base_hash=stored.hash))
+    _settle_checks(queue, store, row["id"])
+    return {"ticket_id": None}
 
 
 @handler("request.confirm")
@@ -245,6 +319,8 @@ def confirm(ctx: RequestContext, params: s.RequestConfirmParams) -> Any:
             "BAD_STATE", f"request is {row['state']}",
             state=row["state"], allowed=["pending"],
         )
+    if row["kind"] == "checks":
+        return _confirm_checks(ctx, row, store)
     if row["kind"] == "ticket":
         body = row["body"]
         create_params = s.TicketCreateParams(

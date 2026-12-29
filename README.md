@@ -341,11 +341,17 @@ The tools are:
 - `create_ticket`: file a request for a new ticket from a template (`feature`, `bug`, `refactor` or
   `research`), with a title and its fields.
 - `request_change`: file a change for an existing ticket id (`t-...`).
+- `set_project_checks`: file a request that replaces the project's checks with a list of commands (at
+  most 30 commands and 20,000 characters in total).
 - `ticket_status`: read the state of a request (`r-...`) or a ticket (`t-...`) by id.
 
 The tools only file a request. **Nothing is created and nothing runs until you confirm it in the
 factory-graph app.** The app shows each request as a card with its whole text; confirm creates the
-ticket or change (in manual mode you can also confirm and start), and discard throws it away. A change
+ticket or change (in manual mode you can also confirm and start), and discard throws it away. A checks
+request shows every command in full next to the project's current checks and says they will run on the
+project's tickets; confirming replaces the project's checks, and discarding changes nothing. If the
+project's checks changed after the request was filed, the card warns you before you click and confirm
+cannot be used: ask the chat to send the request again. A change
 filed against a ticket follows the same rules as a change written in the app: it shows whether it will
 be applied now, after a question or approval, on retry, or as a new ticket, and a cancelled ticket
 cannot take a change. Confirmed text reaches the agents as your own request; the sandbox, reviews and
@@ -354,7 +360,8 @@ approval still apply.
 Sending the same content again returns the same request, including from another chat, and is not
 counted twice. A discarded request cannot be filed again for 24 hours. Limits: 20 waiting requests per
 project, 30 new requests per hour across all projects, and 20,000 characters for the title plus the
-rendered ticket text, or for a change text. Invisible and control characters and long runs of blank
+rendered ticket text, for a change text, or for the commands of a checks request, which also takes at
+most 30 commands. Invisible and control characters and long runs of blank
 lines or spaces are refused. The client name is whatever the chat says it is, is stored as plain text,
 shown as not verified, and is dropped from the request identity.
 

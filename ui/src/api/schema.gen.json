@@ -2578,6 +2578,30 @@
       "title": "ExternalChangeParams",
       "type": "object"
     },
+    "ExternalChecksParams": {
+      "additionalProperties": false,
+      "properties": {
+        "checks": {
+          "items": {
+            "type": "string"
+          },
+          "maxItems": 30,
+          "title": "Checks",
+          "type": "array"
+        },
+        "project_id": {
+          "pattern": "^[a-z][a-z0-9-]{0,31}$",
+          "title": "Project Id",
+          "type": "string"
+        }
+      },
+      "required": [
+        "project_id",
+        "checks"
+      ],
+      "title": "ExternalChecksParams",
+      "type": "object"
+    },
     "ExternalCreateParams": {
       "additionalProperties": false,
       "properties": {
@@ -2666,7 +2690,8 @@
             {
               "enum": [
                 "ticket",
-                "change"
+                "change",
+                "checks"
               ],
               "type": "string"
             },
@@ -7107,6 +7132,33 @@
     "Request": {
       "additionalProperties": false,
       "properties": {
+        "checks": {
+          "anyOf": [
+            {
+              "items": {
+                "type": "string"
+              },
+              "type": "array"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Checks"
+        },
+        "checks_changed": {
+          "anyOf": [
+            {
+              "type": "boolean"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Checks Changed"
+        },
         "client": {
           "title": "Client",
           "type": "string"
@@ -7137,7 +7189,8 @@
         "kind": {
           "enum": [
             "ticket",
-            "change"
+            "change",
+            "checks"
           ],
           "title": "Kind",
           "type": "string"
@@ -7247,14 +7300,19 @@
       "additionalProperties": false,
       "properties": {
         "ticket_id": {
-          "pattern": "^[a-z][a-z0-9-]{0,31}$",
-          "title": "Ticket Id",
-          "type": "string"
+          "anyOf": [
+            {
+              "pattern": "^[a-z][a-z0-9-]{0,31}$",
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Ticket Id"
         }
       },
-      "required": [
-        "ticket_id"
-      ],
       "title": "RequestConfirmResult",
       "type": "object"
     },
@@ -12324,6 +12382,21 @@
         "$ref": "#/$defs/ExternalStatus"
       }
     },
+    "external.checks": {
+      "errors": [
+        "INVALID_PARAMS",
+        "NOT_FOUND",
+        "LIMIT",
+        "INVALID_DOCUMENT"
+      ],
+      "mutates": true,
+      "params": {
+        "$ref": "#/$defs/ExternalChecksParams"
+      },
+      "result": {
+        "$ref": "#/$defs/ExternalStatus"
+      }
+    },
     "external.create": {
       "errors": [
         "INVALID_PARAMS",
@@ -12730,7 +12803,9 @@
       "errors": [
         "NOT_FOUND",
         "BAD_STATE",
-        "INVALID_PARAMS"
+        "INVALID_PARAMS",
+        "CONFLICT",
+        "INVALID_DOCUMENT"
       ],
       "mutates": true,
       "params": {

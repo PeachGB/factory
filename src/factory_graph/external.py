@@ -1,4 +1,4 @@
-"""Requests filed by chats outside the app. Nothing here makes a ticket or a change."""
+"""Requests filed by chats outside the app. Nothing here makes a ticket, a change or a checks change."""
 from __future__ import annotations
 
 import hashlib
@@ -115,7 +115,7 @@ class ExternalStore:
         client: str,
         ticket_id: str | None = None,
     ) -> tuple[dict[str, Any], bool]:
-        if kind not in ("ticket", "change"):
+        if kind not in ("ticket", "change", "checks"):
             raise ValueError(f"unknown request kind: {kind}")
         moment = datetime.now(timezone.utc)
         now = moment.isoformat(timespec="microseconds")

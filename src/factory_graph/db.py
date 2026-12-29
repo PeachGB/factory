@@ -338,22 +338,54 @@ def _ensure_branch_merges_table(conn: sqlite3.Connection) -> None:
     conn.execute(_BRANCH_MERGES_TABLE)
 
 
-def _ensure_requests_table(conn: sqlite3.Connection) -> None:
-    conn.execute("""CREATE TABLE IF NOT EXISTS requests (
+_REQUESTS_COLUMNS = """(
     id TEXT PRIMARY KEY,                 -- r- and 8 hex digits
-    kind TEXT NOT NULL CHECK (kind IN ('ticket', 'change')),
+    kind TEXT NOT NULL CHECK (kind IN ('ticket', 'change', 'checks')),
     project_id TEXT NOT NULL,
     ticket_id TEXT,                      -- change: its target. ticket: the ticket made by the confirm
     change_id INTEGER,
     title TEXT NOT NULL,                 -- change: title of the target when it was filed
-    body_json TEXT NOT NULL,             -- {"template", "fields"} or {"text"}
+    body_json TEXT NOT NULL,             -- {"template", "fields"}, {"text"} or {"checks", "base_checks"}
     client TEXT NOT NULL,                -- self-declared name, display only
     digest TEXT NOT NULL,
     state TEXT NOT NULL DEFAULT 'pending' CHECK (state IN ('pending', 'confirmed', 'discarded')),
     created_at TEXT NOT NULL,
     decided_at TEXT
-) STRICT""")
+) STRICT"""
+
+
+def _requests_table_sql(name: str) -> str:
+    return f"CREATE TABLE {name} " + _REQUESTS_COLUMNS
+
+
+def _ensure_requests_table(conn: sqlite3.Connection) -> None:
+    conn.execute(f"CREATE TABLE IF NOT EXISTS requests {_REQUESTS_COLUMNS}")
     conn.execute("CREATE INDEX IF NOT EXISTS idx_requests_project ON requests(project_id, state)")
+
+
+def _widen_requests_kind(conn: sqlite3.Connection) -> None:
+    """Let `requests` hold kind 'checks' on a database created before it existed.
+
+    The table is rebuilt in one transaction, like the migration of 1.1: the rows stay and
+    an older binary still reads them, because it never writes kind 'checks'.
+    """
+    row = conn.execute(
+        "SELECT sql FROM sqlite_master WHERE type = 'table' AND name = 'requests'"
+    ).fetchone()
+    if row is None or "'checks'" in str(row[0]):
+        return
+    _run_in_transaction(conn, [
+        _requests_table_sql("requests_wide"),
+        (
+            "INSERT INTO requests_wide(id, kind, project_id, ticket_id, change_id, title, "
+            "body_json, client, digest, state, created_at, decided_at) "
+            "SELECT id, kind, project_id, ticket_id, change_id, title, body_json, client, "
+            "digest, state, created_at, decided_at FROM requests"
+        ),
+        "DROP TABLE requests",
+        "ALTER TABLE requests_wide RENAME TO requests",
+        "CREATE INDEX IF NOT EXISTS idx_requests_project ON requests(project_id, state)",
+    ])
 
 
 def _ensure_crash_index(conn: sqlite3.Connection) -> None:
@@ -406,6 +438,7 @@ def open(path: str | Path) -> sqlite3.Connection:
             _ensure_thread_model_column(conn)
             _ensure_branch_merges_table(conn)
             _ensure_requests_table(conn)
+            _widen_requests_kind(conn)
             _ensure_crash_index(conn)
         finally:
             conn.close()

@@ -1,6 +1,6 @@
 import { describe, expect, it } from "vitest";
 import { createText, type MessageKey } from "../text";
-import { outcomeForCard, outcomeKey } from "./Requests";
+import { checksCard, outcomeForCard, outcomeKey } from "./Requests";
 
 const copy: Record<"es" | "en", Partial<Record<MessageKey, string>>> = {
   es: {
@@ -71,5 +71,26 @@ describe("request outcome text", () => {
     expect(outcomeForCard(request, "manual", { state: "loaded", start: "now" })).toEqual({ key: "requestOutcomeNewAuto", confirmDisabled: false });
     expect(outcomeForCard(request, "manual", { state: "loaded", start: "auto" })).toEqual({ key: "requestOutcomeNew", confirmDisabled: false });
     expect(outcomeForCard(request, "auto", { state: "none", start: "auto" })).toEqual({ key: "requestOutcomeNewAuto", confirmDisabled: false });
+  });
+});
+
+describe("checks request card", () => {
+  it("is stale when the project's checks moved since filing", () => {
+    const request = { checks: ["echo one", "echo two"], checks_changed: true };
+    expect(checksCard(request, ["echo moved"])).toEqual({ stale: true, empty: false });
+    expect(checksCard({ ...request, checks_changed: false }, ["echo one", "echo two"]))
+      .toEqual({ stale: false, empty: false });
+  });
+
+  it("is not stale when the project already has the proposed checks", () => {
+    const request = { checks: ["echo one"], checks_changed: true };
+    expect(checksCard(request, ["echo one"])).toEqual({ stale: false, empty: false });
+  });
+
+  it("flags an empty proposed list and accepts an empty current list", () => {
+    expect(checksCard({ checks: [], checks_changed: false }, ["echo one"]))
+      .toEqual({ stale: false, empty: true });
+    expect(checksCard({ checks: ["echo one"], checks_changed: false }, []))
+      .toEqual({ stale: false, empty: false });
   });
 });

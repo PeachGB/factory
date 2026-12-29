@@ -439,6 +439,11 @@ export interface ExternalChangeParams {
   text: string;
 }
 
+export interface ExternalChecksParams {
+  checks: string[];
+  project_id: string;
+}
+
 export interface ExternalCreateParams {
   fields: Record<string, unknown>;
   project_id: string;
@@ -459,7 +464,7 @@ export interface ExternalProjectsResult {
 }
 
 export interface ExternalStatus {
-  kind?: "ticket" | "change" | null;
+  kind?: "ticket" | "change" | "checks" | null;
   new_ticket_id?: string | null;
   project_id: string;
   repeated: boolean;
@@ -1224,11 +1229,13 @@ export interface ReportNode {
 }
 
 export interface Request {
+  checks?: string[] | null;
+  checks_changed?: boolean | null;
   client: string;
   created_at: string;
   decided_at?: string | null;
   id: string;
-  kind: "ticket" | "change";
+  kind: "ticket" | "change" | "checks";
   outcome?: "applied" | "on_retry" | "after_answer" | "after_approval" | "new_ticket" | "cancelled" | null;
   project_id: string;
   state: "pending" | "confirmed" | "discarded";
@@ -1244,7 +1251,7 @@ export interface RequestConfirmParams {
 }
 
 export interface RequestConfirmResult {
-  ticket_id: string;
+  ticket_id?: string | null;
 }
 
 export interface RequestDiscardParams {
@@ -1964,6 +1971,7 @@ export interface Methods {
   "event.unsubscribe": { params: EventUnsubscribeParams; result: EventUnsubscribeResult };
   "export.get": { params: ExportGetParams; result: ExportGetResult };
   "external.change": { params: ExternalChangeParams; result: ExternalStatus };
+  "external.checks": { params: ExternalChecksParams; result: ExternalStatus };
   "external.create": { params: ExternalCreateParams; result: ExternalStatus };
   "external.projects": { params: ExternalProjectsParams; result: ExternalProjectsResult };
   "external.status": { params: ExternalStatusParams; result: ExternalStatus };

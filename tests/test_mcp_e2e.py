@@ -254,6 +254,13 @@ def _add_project(
         return app.call("project.add", {"doc": suggested})["doc"]["id"]
 
 
+def _project(app: RpcClient, pid: str) -> dict[str, Any]:
+    return next(
+        p for p in app.call("project.list", {})["projects"]
+        if p["doc"]["id"] == pid
+    )
+
+
 def _tool_text(reply: dict[str, Any]) -> str:
     return reply["result"]["content"][0]["text"]
 
@@ -661,5 +668,73 @@ def test_real_service_limit_pending_text(
         assert sentence == FILED_TEXT
         assert again["request_id"] == ids[0]
         assert again["repeated"] is True
+    finally:
+        service.stop()
+
+
+def test_real_service_set_project_checks_confirm_and_discard(
+    service: RealService, mcp_processes
+) -> None:
+    repo = _repo(service.root)
+    service.start()
+    try:
+        pid = _add_project(service, repo)
+        client = mcp_processes()
+        arguments = {
+            "project_id": pid,
+            "checks": ["python -m pytest", "ruff check ."],
+        }
+        reply = client.call_tool("set_project_checks", arguments)
+        assert reply["result"]["isError"] is False
+        sentence, filed = _tool_json(reply)
+        assert sentence == FILED_TEXT
+        assert filed["request_id"].startswith("r-")
+        assert filed["request_state"] == "pending"
+        assert filed["kind"] == "checks"
+        assert filed["project_id"] == pid
+        assert filed["title"] == ""
+        assert filed["ticket_id"] is None
+        assert filed["new_ticket_id"] is None
+        assert filed["ticket_state"] is None
+        assert filed["waiting_for"] is None
+        assert filed["repeated"] is False
+        rid = filed["request_id"]
+
+        repeated = client.call_tool("set_project_checks", arguments)
+        repeat_sentence, again = _tool_json(repeated)
+        assert repeat_sentence == FILED_TEXT
+        assert again["request_id"] == rid
+        assert again["repeated"] is True
+
+        with _app(service) as app:
+            project = _project(app, pid)
+            assert project["doc"]["checks"] == ["test -f README.md"]
+            requests = app.call(
+                "request.list", {"project_id": pid, "states": ["pending"]},
+            )["requests"]
+            assert [r["id"] for r in requests] == [rid]
+            assert requests[0]["checks"] == ["python -m pytest", "ruff check ."]
+            assert requests[0]["checks_changed"] is False
+            assert app.call(
+                "request.confirm", {"id": rid, "start": False},
+            ) == {"ticket_id": None}
+            project = _project(app, pid)
+            assert project["doc"]["checks"] == ["python -m pytest", "ruff check ."]
+            status_reply = client.call_tool("ticket_status", {"id": rid})
+            status_sentence, status = _tool_json(status_reply)
+            assert status_sentence == CURRENT_STATE_TEXT
+            assert status["request_state"] == "confirmed"
+            assert status["kind"] == "checks"
+
+            second = client.call_tool(
+                "set_project_checks",
+                {"project_id": pid, "checks": ["echo other"]},
+            )
+            assert second["result"]["isError"] is False
+            second_sentence, second_filed = _tool_json(second)
+            assert second_sentence == FILED_TEXT
+            app.call("request.discard", {"id": second_filed["request_id"]})
+            project = _project(app, pid)
+            assert project["doc"]["checks"] == ["python -m pytest", "ruff check ."]
     finally:
         service.stop()
