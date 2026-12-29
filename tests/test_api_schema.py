@@ -22,7 +22,7 @@ EXPECTED_METHODS = {
     "ticket.list", "ticket.get", "ticket.preflight", "ticket.create",
     "ticket.update", "ticket.start", "ticket.interrupt", "ticket.change",
     "ticket.answer", "ticket.approve", "ticket.reject", "ticket.cancel",
-    "ticket.retry", "ticket.priority", "ticket.diff", "ticket.try",
+    "ticket.retry", "ticket.priority", "ticket.diagnose", "ticket.diff", "ticket.fix", "ticket.try",
     "ticket.try_stop",
     "run.get", "event.list", "event.subscribe", "event.unsubscribe",
     "pipeline.list", "pipeline.get", "pipeline.validate", "pipeline.save",

@@ -865,7 +865,7 @@ class TicketQueue:
         decision: str | None = None,
     ) -> Ticket:
         ticket_id = _ticket_id(ticket_id)
-        if decision is not None and decision not in ("approve", "reject"):
+        if decision is not None and decision not in ("approve", "reject", "fix", "diagnose"):
             raise ValueError(f"unknown decision: {decision}")
         with self._connect(immediate=True) as conn:
             ticket = self._get_on(conn, ticket_id)

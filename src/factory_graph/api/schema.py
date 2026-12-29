@@ -131,6 +131,7 @@ class ProjectDocInput(_Strict):
     checks: list[str]
     network: bool | None = None
     extra_ro_paths: list[str]
+    check_timeout_s: int | None = Field(default=None, ge=10, le=7200)
     integration_branch: str
     target_branch: str | None = None
     pipeline: Id
@@ -838,6 +839,25 @@ class TicketAnswerParams(_Strict):
 
 
 class TicketAnswerResult(TicketRow):
+    pass
+
+
+class TicketFixParams(_Strict):
+    """Apply the changes that the question of the ticket shows. There is nothing to choose here."""
+    id: Id
+    interrupt_id: str
+
+
+class TicketFixResult(TicketRow):
+    pass
+
+
+class TicketDiagnoseParams(_Strict):
+    id: Id
+    interrupt_id: str
+
+
+class TicketDiagnoseResult(TicketRow):
     pass
 
 
@@ -2022,6 +2042,12 @@ METHODS: dict[str, Method] = {
     "ticket.change": Method(TicketChangeParams, TicketChangeResult, ("BAD_STATE",), True),
     "ticket.answer": Method(
         TicketAnswerParams, TicketAnswerResult, ("BAD_STATE", "CONFLICT"), True,
+    ),
+    "ticket.fix": Method(
+        TicketFixParams, TicketFixResult, ("BAD_STATE", "CONFLICT", "INVALID_DOCUMENT"), True,
+    ),
+    "ticket.diagnose": Method(
+        TicketDiagnoseParams, TicketDiagnoseResult, ("BAD_STATE", "CONFLICT"), True,
     ),
     "ticket.approve": Method(
         TicketApproveParams, TicketApproveResult, ("BAD_STATE", "CONFLICT"), True,

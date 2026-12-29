@@ -6,7 +6,7 @@ import os
 import queue
 import threading
 from collections.abc import Callable, Iterable, Mapping, Sequence
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from fnmatch import fnmatchcase
 from functools import lru_cache
 from importlib import resources
@@ -16,6 +16,7 @@ from typing import Any, Protocol, TypedDict
 from langgraph.graph import END, START, StateGraph
 from langgraph.types import interrupt
 
+from . import rescue
 from .config import ROLE_OUTPUT
 from .contracts import (
     MERGE_FILES_MAX,
@@ -23,6 +24,8 @@ from .contracts import (
     Access,
     ChangesPort,
     Checks,
+    CommandResult,
+    Diagnosis,
     FollowUps,
     Harness,
     MergeResult,
@@ -45,6 +48,7 @@ from .contracts import (
 )
 from .pipeline import Compiled, reachable
 from .pipeline import compile as compile_pipeline
+from .rescue import Rescue
 
 def _disable_tracing() -> None:
     # Tracing would upload prompts, diffs and state. Always off inside the worker process.
@@ -115,6 +119,8 @@ class GraphDeps:
     # Asked each time the gate is reached, so switching the project to manual also holds a running ticket.
     approval_required: Callable[[], bool] = lambda: False
     escalated_harness_for: Callable[[str], Harness | None] = lambda key: None
+    # Tells why the checks cannot run and what would fix it (rescue.py). None: every stop is a plain question.
+    rescue: Rescue | None = None
 
 
 class Flow:
@@ -240,6 +246,8 @@ class GraphState(TypedDict, total=False):
     reported_tree: str | None
     integrated_base: str | None
     merge_step: dict[str, Any] | None
+    prepare_ok: str | None          # the dependencies the user allowed to download (rescue.Plan.key)
+    checks_proposed: bool               # an agent proposed the checks: they have to pass on the untouched code
 
 
 def initial_state(
@@ -314,6 +322,7 @@ def initial_state(
         "approval": None,
         "reported_tree": None,
         "integrated_base": None,
+        "prepare_ok": None,
     }
 
 
@@ -750,7 +759,8 @@ def _resolve(deps: GraphDeps, flow: Flow, target: str, state: Mapping[str, Any])
 
 def _route(deps: GraphDeps, flow: Flow, name: str, state: Mapping[str, Any]) -> str:
     if state.get("ask"):
-        return "ask"
+        automatic = deps.rescue is not None and state["ask"].get("kind") in rescue.AUTOMATIC
+        return "diagnose" if automatic and name != "diagnose" else "ask"
     if state.get("redirect"):
         return str(state["redirect"])
     if state.get("worktree_repair") and flow.fixer:
@@ -759,7 +769,8 @@ def _route(deps: GraphDeps, flow: Flow, name: str, state: Mapping[str, Any]) -> 
     if result == "again":
         return name
     engine = {
-        ("prepare", "ok"): flow.entry,
+        ("prepare", "ok"): "precheck",
+        ("precheck", "ok"): flow.entry,
         (GATE, "approved"): "commit",
         ("commit", "ok"): "sync",
         ("sync", "ok"): "integrate",
@@ -780,14 +791,8 @@ def _route(deps: GraphDeps, flow: Flow, name: str, state: Mapping[str, Any]) -> 
 def _route_after_ask(state: GraphState) -> str:
     if state.get("failed_reason"):
         return "finish"
-    return str(state.get("resume_to") or "finish")
-
-
-# --- routing ----------------------------------------------------------------
-
-def _route_after_ask(state: GraphState) -> str:
-    if state.get("failed_reason"):
-        return "finish"
+    if state.get("ask"):
+        return "diagnose"
     return str(state.get("resume_to") or "finish")
 
 
@@ -1220,6 +1225,194 @@ def _build_node(
     }
 
 
+def _run_checks(
+    deps: GraphDeps, state: Mapping[str, Any], ws: WorkspaceInfo, tree: str, configured: Sequence[str],
+    *, untouched: bool = False,
+) -> tuple[CommandResult | None, dict[str, Any] | None]:
+    """The result, and why the checks cannot run here when that is the reason. With `untouched` the tree is
+    the one the ticket starts from, and there is no result when it is known that they can run."""
+    script = "set -e\n" + "".join(f"(\n{command}\n)\n" for command in configured)
+    look = None
+    with deps.workspace.export(ws, tree) as exported:
+        root = Path(exported)
+        if deps.rescue is not None:
+            if state.get("prepare_ok"):
+                # What installs the dependencies runs next to the code the ticket started from, never an agent's:
+                # of the ticket it takes only which packages to install.
+                with deps.workspace.export(ws, ws.base_sha) as base:
+                    made = deps.rescue.prepare(Path(base), root, str(state["prepare_ok"]))
+                if made is not None and made.exit_code != 0:
+                    detail = "timeout" if made.timed_out else ""
+                    return made, {"cause": "prepare", "detail": detail, "changes": []}
+            look = deps.rescue.look(root, configured, lambda: deps.workspace.export(ws, ws.base_sha))
+            if untouched and look.known and state.get("checks_proposed"):
+                look = replace(look, known=None)            # known to fail: the proposed checks have to pass
+            if untouched and look.known is not None:
+                return None, None
+        result = deps.checks.run(script, root, Access.WRITE, int(deps.check_timeout_s))
+    if look is None or deps.rescue is None or (result.exit_code is None and not result.timed_out):
+        return result, None
+    if result.exit_code == 0 and not result.timed_out:
+        deps.rescue.remember(look)
+        return result, None
+    stop = deps.rescue.cause(look, result)
+    if stop is not None and look.refused:
+        stop["refused"] = list(look.refused)
+    if stop is None and untouched:
+        deps.rescue.remember(look, result)
+    return result, stop
+
+
+def _not_started(deps: GraphDeps, configured: Sequence[str], result: CommandResult) -> dict[str, Any]:
+    output = deps.redact(str(result.output or ""))
+    error = deps.redact(str(result.error or "")) or output or "unknown error"
+    return _ask_payload(
+        "check_unavailable",
+        f"Checks could not start: {json.dumps(error[:1000])}. Suggested answer: retry.",
+        {"commands": list(configured), "error": error[:2000], "output": output[:2000]},
+    )
+
+
+_BLOCKED_TEXT = {
+    "dependencies": "the packages of the project are not here and the checks have no network",
+    "tool": "a program they need is not available",
+    "timeout": "they did not finish before the time limit",
+    "nested": "they need their own sandbox or container, which this one does not allow",
+    "prepare": "the packages of the project could not be downloaded",
+    "proposed": "the checks that were proposed finish, but fail on the code as it was before the ticket",
+    "same": "they fail exactly as they did before the ticket changed anything",
+}
+
+
+def _blocked(
+    deps: GraphDeps, configured: Sequence[str], result: CommandResult, stop: Mapping[str, Any], *, before_build: bool,
+) -> dict[str, Any]:
+    output = deps.redact(str(result.output or result.error or ""))
+    changes = [dict(c) for c in stop["changes"]]
+    return _ask_payload(
+        "checks_blocked", f"The checks cannot run here: {_BLOCKED_TEXT[stop['cause']]}.",
+        {
+            "cause": stop["cause"], "detail": deps.redact(str(stop["detail"])), "commands": list(configured),
+            "output": _head_tail(output, 4000), "before_build": before_build, "given": changes, "changes": changes,
+            # The factory does not install from these files of the ticket: they could run a command with network.
+            **({"refused_files": stop["refused"]} if stop.get("refused") else {}),
+        },
+    )
+
+
+def _stage(deps: GraphDeps, state: Mapping[str, Any], name: str) -> None:
+    deps.recorder.event(
+        "stage", {"node": name, "round": int(state.get("round") or 0)}, ticket_id=str(state["ticket_id"]),
+    )
+
+
+def _precheck_node(deps: GraphDeps, state: GraphState, flow: Flow) -> dict[str, Any]:
+    """Can the checks run here at all? Asked on the untouched code, before any agent spends a turn."""
+    done = {"ask": None, "resume_to": None, "outcome": "ok", "last": {"node": "precheck", "kind": "ok"}}
+    configured = [str(c) for c in (state.get("checks") or [])]
+    if deps.rescue is None or not configured or flow.checks is None:
+        return done
+    ws = _ws(state)
+    _stage(deps, state, "precheck")
+    result, stop = _run_checks(deps, state, ws, ws.base_sha, configured, untouched=True)
+    if result is None:
+        return done
+    if stop is not None:
+        payload = _blocked(deps, configured, result, stop, before_build=True)
+    elif result.exit_code is None and not result.timed_out:
+        payload = _not_started(deps, configured, result)
+    elif state.get("checks_proposed") and result.exit_code != 0:
+        # The fix did not lead to checks that can pass. No builder can help with that.
+        payload = _blocked(deps, configured, result, {"cause": "proposed", "detail": "", "changes": []}, before_build=True)
+    else:
+        return done
+    return _ask_update("precheck", payload, last={"node": "precheck", "kind": payload["kind"]})
+
+
+DIAGNOSIS_TURNS = 24
+DIAGNOSIS_TIMEOUT_S = 600
+
+
+def _diagnose_node(deps: GraphDeps, state: GraphState, flow: Flow) -> dict[str, Any]:
+    """An agent that only reads says why the ticket stopped. Once per stop; it never applies anything."""
+    ask = dict(state.get("ask") or {})
+    context = dict(ask.get("context") or {})
+    given = [dict(c) for c in context.get("given") or []]
+    kind = str(ask.get("kind") or "")
+    resume_to = str(state.get("resume_to") or "")
+
+    def end(**found: Any) -> dict[str, Any]:
+        return {
+            "ask": {**ask, "context": {**context, "given": given, "changes": given, **found}},
+            "resume_to": state.get("resume_to"), "last": {"node": "diagnose", "kind": kind},
+        }
+
+    helper = deps.rescue
+    if helper is None:
+        return end(diagnosis={"error": "not available"})
+    _stage(deps, state, "diagnose")
+    keys = sorted(deps.roles, key=lambda k: (k != "lead", deps.roles[k].access is Access.WRITE))
+    key = keys[0]
+    checks = [str(c) for c in state.get("checks") or []]
+    recent = [str(f) for f in state.get("feedback") or []][-3:]
+    task = "\n\n".join(part for part in (
+        f"Write for a person who reads {'Spanish (rioplatense, voseo)' if helper.language == 'es' else 'English'}.",
+        f"The ticket stopped with this: {ask.get('question')}",
+        "Details:\n" + json.dumps(
+            {k: v for k, v in context.items() if k not in ("given", "changes", "diagnosis")},
+            ensure_ascii=False, indent=2,
+        )[:12_000],
+        "Changes that will be offered anyway:\n" + json.dumps(given, ensure_ascii=False) if given else "",
+        "Current checks:\n" + "\n".join(f"- {c}" for c in checks) if checks else "No checks are configured.",
+        helper.settings_text(),
+        rescue.facts(Path(str(state["ws_path"]))) if kind in ("checks_blocked", "check_unavailable") else "",
+        rescue.measured(str(context.get("output") or ""), int(deps.check_timeout_s))
+        if context.get("cause") == "timeout" else "",
+        _ticket_text(state),
+        "Plan:\n" + _plan_text(state.get("plan")) if state.get("plan") else "",
+        _checks_text(state) if state.get("checks_result") else "",
+        "Last feedback for the agent that writes the code:\n" + "\n\n".join(recent) if recent else "",
+        _reports_text(state, tuple(sorted(state.get("reports") or {})), "Reports").strip(),
+        f"Find out why and finish with your diagnosis. You have {DIAGNOSIS_TURNS} turns in all: use about ten, and finish "
+        "with what you know rather than run out of them.",
+    ) if part)
+    session = f"{state['ticket_id']}-g{state['generation']}-diagnose-{int(state.get('steps') or 0)}"
+    request = RoleRequest(
+        ticket_id=str(state["ticket_id"]), role=key, instructions=helper.prompt, task=deps.redact(task),
+        cwd=Path(str(state["ws_path"])), access=Access.READ, output=Output.DIAGNOSIS, session_id=session,
+        model=deps.model_for(key), timeout_s=DIAGNOSIS_TIMEOUT_S, max_turns=DIAGNOSIS_TURNS,
+    )
+    deps.recorder.run_started(
+        key=session, ticket_id=request.ticket_id, generation=int(state["generation"]), node="diagnose",
+        agent=flow.agent(key), role=flow.role(key), round=int(state.get("round") or 0), tree=state.get("tree"),
+    )
+    result = _redact_result(deps, deps.harness_for(key).run(request))
+    output = _parse_output(result, Output.DIAGNOSIS)
+    error = None if output is not None else str(result.error or "the agent gave no valid diagnosis")
+    deps.recorder.run_finished(
+        session, state="ok" if output is not None else _RUN_STATE.get(result.status, "failed").replace("ok", "failed"),
+        model=result.model, handovers=result.handovers, output=output, error=error, usage=result.usage,
+    )
+    runs = _append_run(state, _run_entry(request, result))
+    if output is None:
+        return {**end(diagnosis={"error": str(error)[:500]}), "runs": runs}
+    look = None
+    try:
+        ws = _ws(state)
+        with deps.workspace.export(ws, deps.workspace.snapshot(ws)) as exported:
+            look = helper.look(Path(exported), checks, lambda: deps.workspace.export(ws, ws.base_sha))
+    except WorkspaceError:
+        pass                # the explanation still counts; only the dependencies cannot be offered
+    changes = helper.changes(
+        kind, given, Diagnosis.model_validate(output), checks, look,
+        # Only where some agent will read it.
+        can_guide=resume_to == "precheck" or (resume_to == flow.checks and flow.fixer is not None)
+        or flow.is_agent(resume_to) or resume_to in flow.groups,
+    )
+    told = {k: output.get(k) for k in ("what", "why", "checks_note")}
+    return {**end(diagnosis=told, changes=changes), "runs": runs}
+
+
 def _checks_node(deps: GraphDeps, state: GraphState, flow: Flow) -> dict[str, Any]:
     ws = _ws(state)
     limits = deps.limits
@@ -1254,6 +1447,7 @@ def _checks_node(deps: GraphDeps, state: GraphState, flow: Flow) -> dict[str, An
         return _ask_update(str(flow.checks), payload, last={"node": "checks", "kind": "diff_too_large"})
 
     configured = [str(c) for c in (state.get("checks") or [])]
+    stop: dict[str, Any] | None = None
     if not configured:
         checks_result = {
             "configured": [],
@@ -1266,25 +1460,15 @@ def _checks_node(deps: GraphDeps, state: GraphState, flow: Flow) -> dict[str, An
         }
         passed = True
     else:
-        script = "set -e\n" + "".join(f"(\n{command}\n)\n" for command in configured)
-        with deps.workspace.export(ws, tree) as exported:
-            command_result = deps.checks.run(
-                script, Path(exported), Access.WRITE, int(deps.check_timeout_s)
-            )
+        command_result, stop = _run_checks(deps, state, ws, tree, configured)
+        assert command_result is not None
         raw_output = deps.redact(str(command_result.output or ""))
         raw_error = deps.redact(str(command_result.error or ""))
-        if command_result.exit_code is None and not command_result.timed_out:
-            error = raw_error or raw_output or "unknown error"
-            payload = _ask_payload(
-                "check_unavailable",
-                f"Checks could not start: {json.dumps(error[:1000])}. Suggested answer: retry.",
-                {
-                    "commands": configured,
-                    "error": error[:2000],
-                    "output": raw_output[:2000],
-                },
+        if stop is None and command_result.exit_code is None and not command_result.timed_out:
+            return _ask_update(
+                str(flow.checks), _not_started(deps, configured, command_result),
+                last={"node": "checks", "kind": "check_unavailable"},
             )
-            return _ask_update(str(flow.checks), payload, last={"node": "checks", "kind": "check_unavailable"})
         passed = command_result.exit_code == 0 and not command_result.timed_out
         output = raw_output or raw_error
         checks_result = {
@@ -1301,6 +1485,11 @@ def _checks_node(deps: GraphDeps, state: GraphState, flow: Flow) -> dict[str, An
         "passed": bool(passed), "exit_code": checks_result["exit_code"], "timed_out": checks_result["timed_out"],
         "commands": configured, "output": checks_result["output"],
     }, ticket_id=str(state["ticket_id"]))
+    if stop is not None:
+        return _ask_update(
+            str(flow.checks), _blocked(deps, configured, command_result, stop, before_build=False),
+            checks_result=checks_result, last={"node": "checks", "kind": "checks_blocked"},
+        )
     updates: dict[str, Any] = {
         "tree": tree,
         "checked_tree": tree,
@@ -1975,7 +2164,9 @@ def _ask_node(deps: GraphDeps, state: GraphState, flow: Flow) -> dict[str, Any]:
     decision = None
     if isinstance(answer, Mapping):
         text = str(answer.get("text") or "")
-        decision = answer.get("decision") if kind == "approval" else None
+        decision = answer.get("decision")
+        if (decision in ("fix", "diagnose")) == (kind == "approval"):
+            decision = None
     else:
         text = answer if isinstance(answer, str) else str(answer)
     if decision is None and text.strip().lower() == "abandon":
@@ -1987,14 +2178,46 @@ def _ask_node(deps: GraphDeps, state: GraphState, flow: Flow) -> dict[str, Any]:
         }
     context = payload["context"]
     resume_to = str(state.get("resume_to") or flow.entry)
+    if decision == "diagnose":
+        asked_again = {k: v for k, v in (request.get("context") or {}).items() if k != "diagnosis"}
+        return {
+            "ask": {**request, "context": asked_again}, "resume_to": resume_to,
+            "last": {"node": "ask", "kind": "diagnose"},
+        }
+    fixed: dict[str, Any] = {}
+    if decision == "fix":
+        changes = {str(c["kind"]): c for c in context.get("changes") or []}
+        if "close" in changes:
+            return _already_done(deps, state, context)
+        fixed, resume_to, text = _fixed(flow, state, kind, changes, context, resume_to)
+        if not text:
+            return {**fixed, "ask": None, "resume_to": resume_to, "last": {"node": "ask", "kind": "fixed"}}
     if kind == "approval":
         approve = decision == "approve" if decision else text.strip().lower() == "approve"
         return _decided(deps, flow, state, resume_to, str(context.get("tree") or ""), approve, text)
+    if kind in ("checks_blocked", "check_unavailable") and deps.rescue is not None:
+        # The project may have been fixed from another ticket: try again with what it says now.
+        fresh = {"ask": None, "last": {"node": "ask", "kind": "answered"}}
+        if deps.rescue.checks is not None:
+            fresh["checks"] = list(deps.rescue.checks)
+            if fresh["checks"] != list(state.get("checks") or []):
+                fresh["checks_proposed"] = False            # the user wrote others in the project meanwhile
+        if text.strip().lower() == "retry":
+            return {**fresh, "resume_to": resume_to}
+        if resume_to == "precheck":             # "go on anyway": the ticket may be the one that fixes the checks
+            return {**fresh, "resume_to": flow.entry, **_told_at_the_start(flow, state, f"User guidance: {text}")}
+        if flow.fixer is not None:
+            return {
+                **fresh, "resume_to": flow.fixer,
+                "feedback": [*(state.get("feedback") or []), f"User guidance: {text}"],
+                "round_limit": max(int(state.get("round_limit") or 0), int(state.get("round") or 0) + 1),
+            }
     updates: dict[str, Any] = {
         "ask": None,
         "resume_to": resume_to,
         "worktree_repair": False,
         "last": {"node": "ask", "kind": "answered"},
+        **fixed,
     }
     if kind == "round_limit":
         updates["round_limit"] = int(state.get("round") or 0) + _rounds(deps, flow)
@@ -2029,6 +2252,57 @@ def _ask_node(deps: GraphDeps, state: GraphState, flow: Flow) -> dict[str, Any]:
         updates["notes"] = notes
         updates["invalid"] = invalid
     return updates
+
+
+def _told_at_the_start(flow: Flow, state: Mapping[str, Any], text: str) -> dict[str, Any]:
+    """Where an instruction goes when no agent has worked yet, so that the ones to come read it."""
+    if flow.roles.get(flow.entry) == "lead":
+        return {"plan_guidance": [*(state.get("plan_guidance") or []), text]}
+    if flow.kind == "merge":                    # each branch starts without feedback; the ticket's text stays
+        return {"details": f"{state.get('details') or ''}\n\n{text}".strip()}
+    return {"feedback": [*(state.get("feedback") or []), text]}
+
+
+def _fixed(
+    flow: Flow, state: Mapping[str, Any], kind: str, changes: Mapping[str, Mapping[str, Any]],
+    context: Mapping[str, Any], resume_to: str,
+) -> tuple[dict[str, Any], str, str]:
+    """What the fix changes in the ticket, where it goes on, and what to tell the agent there (none: "").
+    The time limit and the folders are the project's: this worker started with the new ones."""
+    updates: dict[str, Any] = {}
+    if "prepare" in changes:
+        updates["prepare_ok"] = str(changes["prepare"]["key"])
+    if "checks" in changes:
+        updates["checks"] = [str(c) for c in changes["checks"]["to"]]
+        updates["checks_proposed"] = True
+    guidance = str((changes.get("guidance") or {}).get("to") or "")
+    settings = any(k in changes for k in ("prepare", "checks", "timeout", "path"))
+    if kind in ("checks_blocked", "check_unavailable") and not guidance:
+        return updates, resume_to, ""
+    if guidance and resume_to == "precheck":
+        return {**updates, **_told_at_the_start(flow, state, f"Guidance: {guidance}")}, resume_to if settings else flow.entry, ""
+    if guidance and resume_to == flow.checks and flow.fixer is not None:       # the checks read nothing: the fixer does
+        updates["feedback"] = [*(state.get("feedback") or []), f"Guidance: {guidance}"]
+        updates["round_limit"] = max(int(state.get("round_limit") or 0), int(state.get("round") or 0) + 1)
+        return updates, str(flow.fixer), ""
+    if kind == "round_limit" and settings and not guidance and flow.checks is not None:
+        updates.update(_back_to_checks())
+        resume_to = flow.checks
+    if kind == "no_changes":
+        updates["round_limit"] = max(int(state.get("round_limit") or 0), int(state.get("round") or 0) + 1)
+    return updates, resume_to, guidance or "retry"
+
+
+def _already_done(deps: GraphDeps, state: Mapping[str, Any], context: Mapping[str, Any]) -> dict[str, Any]:
+    """The user agreed that the project already has what the ticket asks: it ends with a report and no commit."""
+    tree = deps.workspace.snapshot(_ws(state))
+    why = str((context.get("diagnosis") or {}).get("why") or "The project already does what the ticket asks.")
+    report = {"summary": why, "files_changed": [], "checks_run": [], "risks": [], "follow_ups": []}
+    return {
+        "ask": None, "resume_to": "finish", "reported_tree": tree,
+        "reports": {"diagnosis": {"tree": tree, "report": report}},
+        "last": {"node": "ask", "kind": "already_done"},
+    }
 
 
 def _decided(
@@ -2199,6 +2473,8 @@ def build_graph(deps: GraphDeps, checkpointer: Any, pipeline: Compiled | None = 
         return lambda s: fn(deps, flow, s, name)
 
     add("prepare", lambda s: _prepare(deps, s, flow), stage="prepare")
+    add("precheck", lambda s: _precheck_node(deps, s, flow))
+    add("diagnose", lambda s: _diagnose_node(deps, s, flow))
     for name, item in flow.nodes.items():
         if item.type == "integrate" or (item.type == "agent" and item.group):
             continue

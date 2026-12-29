@@ -55,6 +55,14 @@ class SandboxSettings:
     max_output_chars: int = 30_000
 
 
+@dataclass(frozen=True)
+class Prepared:
+    """Downloaded dependencies. Commands see them as their own files, and what they write there is thrown away."""
+
+    home: Path
+    trees: tuple[tuple[str, Path], ...] = ()     # folder of the project it belongs to, and the files
+
+
 def _identity(text: str) -> str:
     return text
 
@@ -101,6 +109,7 @@ class SandboxRunner:
         redact: Callable[[str], str] | None = None,
         *,
         bwrap: str = "bwrap",
+        prepared: Callable[[Path], Prepared | None] | None = None,
     ) -> None:
         self.mode = str(settings.mode)
         if self.mode not in ("required", "off"):
@@ -115,6 +124,7 @@ class SandboxRunner:
         self.redact = redact or _identity
         self.state_dir = os.path.realpath(os.fspath(state_dir))
         self._bwrap = bwrap
+        self._prepared = prepared
         self._extra_paths = self._validate_extra_paths(tuple(str(p) for p in settings.extra_ro_paths))
         self._overlay: bool | None = None
         self._checked = False
@@ -222,10 +232,12 @@ class SandboxRunner:
             known.add(item)
 
     def _build_argv(
-        self, bwrap_bin: str, command: str, cwd: Path, access: Access,
+        self, bwrap_bin: str, command: str, cwd: Path, access: Access, *, download_to: Path | None = None,
     ) -> list[str]:
+        """`download_to` is only for prepare(): that one command has network and keeps its home folder."""
+        network = self.network or download_to is not None
         args = [bwrap_bin, *_BWRAP_FLAGS[:1]]
-        if self.network:
+        if network:
             args.append("--share-net")
         args += list(_BWRAP_FLAGS[1:])
         known: set[str] = set(_SANDBOX_ROOTS)
@@ -237,8 +249,19 @@ class SandboxRunner:
                 args += ["--symlink", os.readlink(path), path]
             elif os.path.isdir(path):
                 args += ["--ro-bind", path, path]
-        args += ["--proc", "/proc", "--dev", "/dev", "--tmpfs", "/tmp", "--tmpfs", "/tmp/home"]
-        if self.network:
+        args += ["--proc", "/proc", "--dev", "/dev", "--tmpfs", "/tmp"]
+        ready = None
+        if download_to is None and self._prepared is not None and self._supports_overlay(bwrap_bin):
+            ready = self._prepared(cwd)
+        if download_to is not None:
+            args += ["--bind", str(download_to), "/tmp/home"]
+        elif ready is not None:
+            args += ["--overlay-src", str(ready.home), "--tmp-overlay", "/tmp/home"]
+            if not network:                     # else uv asks for its index again once the download is some minutes old
+                args += ["--setenv", "UV_OFFLINE", "1", "--setenv", "CARGO_NET_OFFLINE", "true"]
+        else:
+            args += ["--tmpfs", "/tmp/home"]
+        if network:
             self._add_resolv(args, known)
         for extra in self._extra_paths:
             self._add_parents(args, extra, known)
@@ -256,6 +279,10 @@ class SandboxRunner:
             pass
         elif os.path.isfile(git_entry) or os.path.isdir(git_entry):
             args += ["--ro-bind", str(git_entry), str(git_entry)]
+        for folder, files in ready.trees if ready is not None else ():
+            place = cwd / folder / "node_modules"
+            if not os.path.lexists(place) or (place.is_dir() and not place.is_symlink()):
+                args += ["--overlay-src", str(files), "--tmp-overlay", str(place)]
         args.append("--chdir")
         args.append(cwd_text)
         for name, value in self._child_env().items():
@@ -343,6 +370,22 @@ class SandboxRunner:
             self._ready_error = None
             return None
         return result.error
+
+    def prepare(self, command: str, cwd: Path, home: Path, timeout_s: float) -> CommandResult:
+        """Run a command of rescue.RECIPES with network, once, keeping what it downloads in `home`."""
+        bwrap_bin = self._bwrap_bin()
+        if self.mode != "required" or not bwrap_bin:
+            return CommandResult(exit_code=None, output="", error="dependencies need the sandbox")
+        if not self._supports_overlay(bwrap_bin):
+            return CommandResult(
+                exit_code=None, output="", error="this version of bubblewrap has no overlays; update it (0.11 or later)",
+            )
+        error = self._ready()
+        if error is not None:
+            return CommandResult(exit_code=None, output="", error=error)
+        cwd = Path(os.path.realpath(cwd))
+        args = self._build_argv(bwrap_bin, command, cwd, Access.WRITE, download_to=Path(os.path.realpath(home)))
+        return self._run_process(args, env={"PATH": _HOST_PATH}, cwd=None, timeout_s=timeout_s)
 
     def argv(
         self,

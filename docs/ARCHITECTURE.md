@@ -539,6 +539,8 @@ Defaults: `integration_branch = "factory/integration"`, `target_branch` = the re
 | `ticket.diff` | `{id, path?, offset, limit<=200000}` | `{files:str[], text, total, truncated, live:bool}` | `NOT_FOUND` |
 | `ticket.try` | `{id, run:bool}` | `{path, running:bool}` | `BAD_STATE`, `LIMIT` |
 | `ticket.try_stop` | `{id}` | `{}` | |
+| `ticket.fix` | `{id, interrupt_id}` | `TicketRow` | applies the changes stored in the question (6.2.1); `CONFLICT` when the question or the project's value changed |
+| `ticket.diagnose` | `{id, interrupt_id}` | `TicketRow` | an agent looks for the reason again |
 
 Repeating `create` with the same `client_key` returns the first ticket. `cancel` of a running ticket also interrupts it. `diff` uses the worktree while it exists, else `result.diff.{base, head}`:
 `IntegrationResult` gains `base: str | None = None`, the integration tip before the update.
@@ -959,6 +961,29 @@ The answer row becomes `{interrupt_id, text, decision?: "approve"|"reject"}`, an
 - Approve: `approval = {"tree": <tree of the question>}`, back to `approval`, which checks the snapshot again. Changed: `checks`.
 - Reject: feedback `The user rejected the result: ...`, verdicts and approval cleared, `rejections += 1`, `round_limit = max(round_limit, round + 1)` so the user's own request never dies at the limit; go to the `rejected` edge or the `fixer`.
 
+### 6.2.1 Stops with a fix (`rescue.py`)
+
+The graph has two engine nodes that no drawing shows. `precheck` (after `prepare`) runs the checks on the untouched code, unless
+`deps/<project>/ok-<hash>` says that they already ran here with the same checks, network, folders, limit and lock files. `diagnose` runs
+between a stop of `rescue.AUTOMATIC` and `ask`: one agent (the lead, or the first that only reads) with access `read` and the output
+`Diagnosis`, at most 24 turns. It runs once per stop, because an answer never leads back to it, except `ticket.diagnose`.
+
+`Rescue.cause` names a cause only while the checks were never seen to run here; after that a failure is about the code, and goes to the
+builder. The exception is `same`: a failure identical to the one of the untouched code. Checks that an agent proposed must also pass on the
+untouched code, or the ticket stops before any build (`proposed`). `Rescue.changes` turns the cause and the diagnosis into a closed list: `prepare`, `path`, `timeout`, `checks`, `guidance`, `close`. The question stores the list, and `ticket.fix {id,
+interrupt_id}` applies what is stored: it takes nothing else from the client, and refuses when the project's value is not the one shown.
+A change with a hidden secret in it is not offered.
+
+Prepared dependencies live in `deps/<project>/<key>`; the key is the hash of the command and of every manifest. The command comes from
+`rescue.RECIPES`, never from the repository or a model. It runs with network and a home folder of its own on the ticket's base commit, with
+only the package lists of the ticket put over it (`_package_list`): the dependency sections of `package.json`, a `package-lock.json` without
+`scripts`, `pyproject.toml` only when the build system, the entry points and `[tool]` are the base's, and lock files as they are, if they are text and no block
+of them looks like the header of a tar archive. When the
+ticket changed any other manifest (`.npmrc`, `pnpm-workspace.yaml`, `uv.toml`...) nothing is offered. After the installation the factory moves
+`node_modules` only if no folder on the way became a link. Commands of checks and agents see the result as overlays whose writes are thrown away. With them
+and no network, `UV_OFFLINE` and `CARGO_NET_OFFLINE` are set: uv would ask for its index again after some minutes. Folders
+not used for 14 days are removed at the next preparation, and all of them with the project.
+
 ### 6.3 Try the result (`trial.py`)
 
 `ticket.try` while the approval question is open exports `context.tree` with `Workspace.export` into `<state>/try/<ticket_id>/` (replaced each time, deleted with the ticket's worktree or after 7 days). It has no `.git`, so git there starts nothing.
@@ -1172,6 +1197,8 @@ Same user, other programs: out of scope, as in the README (they can read our mem
 
 | Surface | Threat | Required mitigation |
 |---|---|---|
+| Preparing dependencies (`rescue.py`) | install code of a package sends the project's code out, or leaves something that later runs outside | one press per set of lock files; fixed commands; base commit plus the package lists, never a command or code of an agent; no keys, no home, no other folder; the result is only ever mounted inside the sandbox, read-only |
+| Diagnosis of a stop | hostile repository text makes the agent propose something harmful | closed list of changes, each checked by the service; no way to turn on the network, no own command for it, no folder of its choice; the card shows the exact values; only the user applies them |
 | Socket | other users | 0700 directory, 0600 socket, `SO_PEERCRED` |
 | | a command of an agent connects and approves its own work | `/run` is not in the sandbox; paths rule of 0.3; service refuses `mode = "off"`; test: from a sandboxed command with network on, the socket cannot be reached |
 | | huge or slow messages | caps of 3.1, 30 s write timeout |
@@ -1229,7 +1256,8 @@ Chromium drives the real UI against a real service with `--harness demo`.
 | `sandbox.py` ext | WP3 | path rule, `argv()` |
 | `db.py` new, `queue.py` ext | WP4 | schema, migration, `claim(id)`, `start`, answers with a decision, changes, change tickets |
 | `runlog.py` new; `harness/tools.py`, `native.py` ext | WP5 | section 2; model progress and `run_model` |
-| `harness/demo.py` new | WP5 | scripted harness that really edits files, with delays; `[reject]`, `[question]`, `[limit]`, `[slow]` in the title choose the path |
+| `rescue.py` new | after WP17 | why a ticket stopped and the changes that let it go on (6.2.1) |
+| `harness/demo.py` new | WP5 | scripted harness that really edits files, with delays; `[reject]`, `[question]`, `[limit]`, `[slow]`, `[faster]`, `[already]`, `[nodiagnosis]` in the title choose the path |
 | `api/schema.py`, `api/server.py` new | WP6 | 3.1 to 3.3, all models, transport, subscriptions |
 | `keys.py` new, `secrets.py` ext | WP7 | 1.4; `KeyRing.get` for model lists |
 | `service.py`, `scheduler.py`, `notify.py`, `unit.py` new | WP8 | 1.1 to 1.3, 3.12, retention |

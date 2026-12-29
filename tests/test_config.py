@@ -685,7 +685,7 @@ def test_owned_files_have_no_forbidden_references() -> None:
     }
     extra_agents = {"researcher", "resolver", "merge-tester", "merge-reviewer"}
     assert prompt_names == {
-        "contract.md", *[f"{role}.md" for role in ROLE_OUTPUTS], *[f"{name}.md" for name in extra_agents],
+        "contract.md", "diagnose.md", *[f"{role}.md" for role in ROLE_OUTPUTS], *[f"{name}.md" for name in extra_agents],
     }
 
 

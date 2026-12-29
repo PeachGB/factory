@@ -255,6 +255,30 @@ git for-each-ref --format='delete %(refname)' refs/factory-graph/merge | git upd
 git for-each-ref --format='delete %(refname)' refs/factory-graph/pins | git update-ref --stdin
 ```
 
+## When a ticket stops
+
+Before the first agent works on a ticket, the project's checks run once on the untouched code. No model is used, and the result is kept
+until the checks, the project's settings or its lock files change. If they cannot run in the sandbox (missing dependencies, a missing
+program, the time limit, tests that open their own sandbox), the ticket stops there instead of paying for builds that cannot help.
+
+Whatever the reason, an agent that only reads looks into it once, and the ticket shows what happened, why, and exactly what would change.
+**Arreglar y seguir** / **Fix it and go on** applies that and the ticket goes on by itself. It can only be one or more of these:
+
+- Download the dependencies with a fixed command for the lock file it finds: `uv sync --frozen`, `pnpm install --frozen-lockfile`,
+  `npm ci`, `cargo fetch --locked` or `go mod download`. Only this step has network. The code that packages run while they install can read
+  the project's code and the extra folders the project allows, and use that network, including services on your computer. It cannot see your
+  keys or other files. It runs on the code the ticket started from: a ticket can change which packages are installed, and the card says so,
+  but no command it wrote is run. If it changed how the project is built or the settings of the package manager, this is not offered. Checks and
+  agents then use the downloads without network and cannot change them. New lock files need a new press.
+- Let the sandbox read the folder of a program that you have installed.
+- Raise the time limit of the checks, up to 2 hours, for this project. It is also the limit of each command of the agents.
+- Replace the checks. The card says what is no longer tested.
+- Give an instruction to the agent that goes on, or close the ticket when the project already does what it asks.
+
+The same happens at the round limit and when a build changes nothing. You can always answer something else: at the first stop, any text makes
+the ticket go on anyway, which is what you want when the ticket is there to repair the checks. If the agent cannot find the reason, the card
+says so and lets you try again.
+
 ## Merge your own branches
 
 On the project page, **Merge branches** opens a dialog. Choose a destination branch and 1 to 10 local

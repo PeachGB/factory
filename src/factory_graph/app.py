@@ -52,6 +52,7 @@ from .harness.fallback import FallbackHarness
 from .harness.registry import build_harnesses, load_harness
 from .keys import KeyStore, load_keys
 from .queue import Change, Ticket, TicketQueue
+from .rescue import Rescue
 from .runlog import Recorder
 from .sandbox import SandboxRunner, SandboxSettings
 from .secrets import SecretStore
@@ -256,6 +257,7 @@ class App:
         key_stores: Sequence[KeyStore] = (),
         prompts: Mapping[str, str] | None = None,
         app_read: Callable[[Mapping[str, Any]], str] | None = None,
+        rescue: Callable[[App], Rescue] | None = None,
     ) -> None:
         """`config.roles` is keyed by whatever the graph looks agents up by: the nine roles, or the nodes
         of a ticket's own pipeline (assignment.py), and then `prompts` has their instructions."""
@@ -272,6 +274,7 @@ class App:
         self._clock = clock or time.monotonic
         self._checks_override = checks
         self._sandbox_cache: dict[str, SandboxRunner] = {}
+        self.rescue = None if rescue is None else rescue(self)
         self.plain_dirs: set[Path] = set()      # folders a job reads that are no ticket's worktree
 
         self.secrets = SecretStore()
@@ -531,6 +534,7 @@ class App:
         if runner is None:
             runner = SandboxRunner(
                 self._sandbox_settings(repo), self.state_dir, self.secrets.redact,
+                prepared=None if self.rescue is None else self.rescue.prepared,
             )
             self._sandbox_cache[cache_key] = runner
         return runner
@@ -589,6 +593,7 @@ class App:
             changes=NullChanges() if self.queue is None else _QueueChanges(self.queue),
             approval_required=approval_required,
             escalated_harness_for=self.escalated_harnesses.get,
+            rescue=self.rescue,
         )
 
     def sandbox_self_test(self) -> CommandResult:

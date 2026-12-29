@@ -16,6 +16,7 @@ export function ProjectSettings({ project }: { project: Project }) {
   const pipelines = useQuery("pipeline.list", {}, (e) => e.kind === "document").data?.pipelines ?? [];
   const settings = useQuery("settings.get", {}, (e) => e.kind === "settings");
   const probe = useQuery("project.probe", { path: base.doc.repo });
+  const generalTimeout = (settings.data?.values as { sandbox?: { command_timeout_s?: number } } | undefined)?.sandbox?.command_timeout_s;
   const inheritedNetwork = (settings.data?.values as { sandbox?: { network?: boolean } } | undefined)?.sandbox?.network === true;
   const network = doc.network ?? inheritedNetwork;
   const save = useAction();
@@ -49,6 +50,7 @@ export function ProjectSettings({ project }: { project: Project }) {
       </div>
       <h2>{t("checksAndTryHeading")}</h2>
       <Lines label={t("checksLabel")} hint={t("checksHintProject")} mono placeholder={t("checksPlaceholder")} add={t("addCheck")} value={doc.checks} onChange={(checks) => set({ checks })} />
+      <TextField label={t("checkTimeoutLabel")} hint={t("checkTimeoutHint", { value: generalTimeout ?? "?" })} type="number" min={10} max={7200} value={doc.check_timeout_s ?? ""} onChange={(e) => set({ check_timeout_s: e.target.value ? Math.round(Number(e.target.value)) : null })} />
       <Check checked={network} onChange={(on) => set({ network: on })}>{t("networkCheck")}</Check>
       {(doc.network === null || doc.network === undefined) && <p className="field-hint">{t("networkInherited", { value: inheritedNetwork ? t("networkOn") : t("networkOff") })}</p>}
       <TextField label={t("tryCommandLabel")} hint={t("tryCommandHint")} className="mono" placeholder={t("tryCommandPlaceholder")} value={doc.try_command ?? ""} onChange={(e) => set({ try_command: e.target.value })} />

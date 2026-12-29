@@ -469,7 +469,7 @@ def _crash_at(monkeypatch: pytest.MonkeyPatch, point: int) -> list[str]:
     return nodes
 
 
-CRASH_POINTS = 14
+CRASH_POINTS = 15
 
 
 @pytest.mark.parametrize("point", range(1, CRASH_POINTS + 2))

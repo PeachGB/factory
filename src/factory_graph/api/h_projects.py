@@ -4,6 +4,7 @@ from __future__ import annotations
 from collections import Counter
 from typing import Any
 
+from .. import rescue
 from ..external import ExternalStore
 from ..projects import StoredProject
 from . import schema as s
@@ -111,6 +112,7 @@ def remove(ctx: RequestContext, params: s.ProjectRemoveParams) -> Any:
     ExternalStore(ctx.context.queue).discard_project(params.id)
     ctx.context.branches.removed(stored.doc)
     ctx.context.integration.remove(stored.doc)
+    rescue.forget(ctx.context.state_dir, params.id)
     _event(ctx, params.id, "removed")
     return {}
 

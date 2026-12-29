@@ -28,7 +28,7 @@ from .tools import create_toolbox
 
 SESSION_ID_RE = re.compile(r"[A-Za-z0-9._-]{1,120}")
 _TAG_BRACKET_RE = re.compile(
-    r"\[(reject|question|limit|fail|slow)\]", re.IGNORECASE,
+    r"\[(reject|question|limit|fail|slow|faster|already|nodiagnosis)\]", re.IGNORECASE,
 )
 _TICKET_LINE_RE = re.compile(r"^Ticket [^\n:]+:\s*(.*)$", re.MULTILINE)
 _REQUEST_RE = re.compile(
@@ -254,6 +254,8 @@ class DemoHarness:
                 return self._preflight(request, toolbox, title, slow)
             if request.output is Output.REPLY:
                 return self._reply(request, toolbox, slow)
+            if request.output is Output.DIAGNOSIS:
+                return self._diagnosis(request, toolbox, tags, slow)
             if request.output is Output.PLAN:
                 return self._plan(request, toolbox, title, tags, slow)
             if request.output is Output.VERDICT:
@@ -613,6 +615,26 @@ class DemoHarness:
             )
             payload = {"text": reply_text, "proposals": []}
         return self._finish(request, toolbox, "submit_reply", payload, reply_text, slow)
+
+    def _diagnosis(
+        self, request: RoleRequest, toolbox: ToolBox, tags: set[str], slow: bool,
+    ) -> RoleResult:
+        if "nodiagnosis" in tags:
+            return self._failed(request, "the demo agent does not diagnose this ticket")
+        self._call(toolbox, request, "list_dir", {"path": "."}, slow)
+        payload: dict[str, Any] = {
+            "what": "El ticket se detuvo y el agente de demostración leyó el motivo.",
+            "why": "Es una explicación de ejemplo: el agente de demostración no analiza el proyecto.",
+        }
+        if "faster" in tags:
+            payload |= {
+                "checks": ["test -f README.md"], "checks_note": "Ya no se corren las pruebas lentas.",
+            }
+        elif "already" in tags:
+            payload["already_done"] = True
+        else:
+            payload["guidance"] = "Follow the ticket step by step and leave the files changed."
+        return self._finish(request, toolbox, "submit_diagnosis", payload, payload["what"], slow)
 
     def _preflight(
         self, request: RoleRequest, toolbox: ToolBox, title: str, slow: bool,

@@ -208,6 +208,25 @@ def test_auto_project_works_through_its_queue_and_a_restart(flow: Flow) -> None:
     assert done["result"]["sha"] == git(flow.repo, "rev-parse", "factory/integration")
 
 
+def test_one_press_fixes_a_stop_and_an_old_card_does_nothing(flow: Flow) -> None:
+    project = flow.project(mode="auto", checks=["sleep 30"], check_timeout_s=10)
+    ticket = flow.ticket(project, "Uno [faster]")
+    stopped = flow.reach(ticket, "needs_you")
+    asked = stopped["question"]
+    assert asked["kind"] == "checks_blocked" and [c["kind"] for c in asked["context"]["changes"]] == ["checks"]
+    assert not [r for r in flow("ticket.get", id=ticket)["runs"] if r["role"] == "build"]
+    assert flow.error("ticket.fix", id=ticket, interrupt_id="another")[0] == "CONFLICT"
+    now = flow("project.list")["projects"][0]
+    mine = flow("project.update", doc={**now["doc"], "checks": ["true"]}, base_hash=now["hash"])
+    assert flow.error("ticket.fix", id=ticket, interrupt_id=asked["interrupt_id"])[0] == "CONFLICT"
+    assert flow("project.list")["projects"][0]["doc"]["checks"] == ["true"]
+    flow("project.update", doc=now["doc"], base_hash=mine["hash"])
+    flow("ticket.fix", id=ticket, interrupt_id=asked["interrupt_id"])
+    flow.reach(ticket, "done")
+    assert flow("project.list")["projects"][0]["doc"]["checks"] == ["test -f README.md"]
+    assert flow.error("ticket.fix", id=ticket, interrupt_id=asked["interrupt_id"])[0] == "BAD_STATE"
+
+
 def test_running_ticket_is_stopped_and_started_again(flow: Flow) -> None:
     project = flow.project(mode="auto")
     ticket = flow.ticket(project, "Lento [slow]")

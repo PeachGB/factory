@@ -1,4 +1,4 @@
-import { useState } from "react";
+import { useState, type ReactNode } from "react";
 import { call, transport, useAction, useQuery } from "../../api/client";
 import type { Project, Run, Ticket } from "../../api/types.gen";
 import { keepTyped, typedText } from "../../app/place";
@@ -10,6 +10,8 @@ import { Icon } from "../../ui/Icon";
 import { RoleIcon } from "../../ui/RoleIcon";
 import { Confirm, ErrorNote } from "../../ui/kit-extra";
 import { ModelText } from "../../ui/ModelText";
+import { Stop } from "./Stop";
+import { readStop } from "./stopInfo";
 
 export function NeedsYou({ ticket, project, runs, slot, onDiff }: { ticket: Ticket; project: Project; runs: Run[]; slot: Slot | undefined; onDiff: () => void }) {
   if (ticket.question!.kind === "approval") return <Approval ticket={ticket} project={project} runs={runs} onDiff={onDiff} />;
@@ -61,6 +63,8 @@ function Question({ ticket, slot }: { ticket: Ticket; slot: Slot | undefined }) 
   const moreFiles = merge && fileCount !== null && fileCount - listed > 0 ? fileCount - listed : 0;
   const [text, setText] = useTyped(ticket, "answer");
   const act = useAction();
+  const stop = readStop(kind, context);
+  const fixable = !!stop?.changes.length;
   const answer = (value: string) => void act.run(async () => {
     await call("ticket.answer", { id: ticket.id, interrupt_id: interrupt_id ?? null, text: value });
     setText("");
@@ -71,7 +75,7 @@ function Question({ ticket, slot }: { ticket: Ticket; slot: Slot | undefined }) 
       <div className="grow stack">
         <h2>{known?.title ?? (slot ? t("needsYouAsk", { name: slot.label }) : t("needsYouFactoryAsk"))}</h2>
         {warning && <div className="notice notice-bad" role="alert"><Icon name="warn" /><span className="grow wrap-anywhere selectable">{visible(backendText(warning))}</span></div>}
-        {known ? <><p>{known.help}</p><details><summary>{t("seeDetails")}</summary><pre className="well wrap-anywhere" style={{ whiteSpace: "pre-wrap", marginTop: 8 }}>{visible(question)}</pre></details></> : <ModelText>{question}</ModelText>}
+        {known ? <><Stop ticket={ticket} help={known.help} /><details><summary>{t("seeDetails")}</summary><pre className="well wrap-anywhere" style={{ whiteSpace: "pre-wrap", marginTop: 8 }}>{visible(typeof ctx.output === "string" && ctx.output ? `${question}\n\n${ctx.output}` : question)}</pre></details></> : <ModelText>{question}</ModelText>}
         {merge && <div className="well stack" style={{ gap: 6 }}>
           <p className="wrap-anywhere"><strong>
             {stepPrefix && <>{stepPrefix}{merge.branch || merge.sha ? ": " : ""}</>}
@@ -82,21 +86,29 @@ function Question({ ticket, slot }: { ticket: Ticket; slot: Slot | undefined }) 
           {merge.files.length > 0 && <ul className="bullets mono">{merge.files.map((file, i) => <li key={`${i}-${file}`} className="wrap-anywhere">{visible(file)}</li>)}</ul>}
           {moreFiles > 0 && <p className="small muted wrap-anywhere">{t(moreFiles === 1 ? "branchMoreFilesOne" : "branchMoreFilesMany", { n: moreFiles })}</p>}
         </div>}
+        <Other open={!fixable}>
         <form className="stack" onSubmit={(e) => { e.preventDefault(); if (text.trim()) answer(text.trim()); }}>
-          <TextArea label={known ? t("needsYouHintOptional") : t("needsYouAnswer")} rows={3} value={text} maxLength={20000} onChange={(e) => setText(e.target.value)}
+          <TextArea label={fixable ? t("stopOtherHint") : known ? t("needsYouHintOptional") : t("needsYouAnswer")} rows={3} value={text} maxLength={20000} onChange={(e) => setText(e.target.value)}
             onKeyDown={(e) => { if (e.key === "Enter" && e.ctrlKey && text.trim()) answer(text.trim()); }} />
           <div className="row">
             {(!known?.quick || text.trim()) && <Button kind="call" type="submit" busy={act.busy} disabled={!text.trim()}>{t("needsYouRespond")}</Button>}
-            {known?.quick && !text.trim() && <Button kind="call" busy={act.busy} onClick={() => answer(known.quick!.text)}>{known.quick.label}</Button>}
+            {known?.quick && !text.trim() && <Button kind={stop ? "quiet" : "call"} busy={act.busy} onClick={() => answer(known.quick!.text)}>{known.quick.label}</Button>}
             {known?.settings && <Button icon="gear" onClick={() => go({ at: "settings" })}>{t("needsYouGoSettings")}</Button>}
             <span className="grow" />
             <Confirm kind="quiet" label={t("needsYouAbandon")} ask={t("needsYouAbandonAsk")} busy={act.busy} onYes={() => answer("abandon")} />
           </div>
         </form>
+        </Other>
         <ErrorNote error={act.error} />
       </div>
     </section>
   );
+}
+
+/** With a fix to accept, answering by hand is the second choice and stays folded. */
+function Other({ open, children }: { open: boolean; children: ReactNode }) {
+  const { t } = useText();
+  return open ? <>{children}</> : <details><summary>{t("stopOther")}</summary><div style={{ marginTop: 8 }}>{children}</div></details>;
 }
 
 function Approval({ ticket, project, runs, onDiff }: { ticket: Ticket; project: Project; runs: Run[]; onDiff: () => void }) {

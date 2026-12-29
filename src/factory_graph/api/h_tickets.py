@@ -5,7 +5,7 @@ import json
 from collections.abc import Callable, Mapping, Sequence
 from typing import Any
 
-from .. import templates
+from .. import rescue, templates
 from ..queue import Ticket, TicketQueue
 from . import schema as s
 from .server import RequestContext, RpcError, handler
@@ -310,6 +310,52 @@ def ticket_answer(ctx: RequestContext, params: s.TicketAnswerParams) -> Any:
         # Only ticket.approve and ticket.reject say which tree the user looked at.
         _check([templates.issue("text", "approval", "Este ticket espera que apruebes o rechaces el resultado.")])
     return _changed(ctx, ctx.context.queue.answer(ticket.id, params.text, interrupt_id=params.interrupt_id))
+
+
+def _stopped(ctx: RequestContext, params: Any) -> tuple[Ticket, dict[str, Any]]:
+    ticket = _ticket(ctx, params.id, "needs_you")
+    question = ticket.question or {}
+    if question.get("interrupt_id") != params.interrupt_id:
+        raise RpcError("CONFLICT", "the ticket is waiting for something else now")
+    return ticket, question
+
+
+@handler("ticket.diagnose")
+def ticket_diagnose(ctx: RequestContext, params: s.TicketDiagnoseParams) -> Any:
+    """An agent that only reads looks for the reason, and the ticket stops again with what it found."""
+    ticket, question = _stopped(ctx, params)
+    if question.get("kind") not in rescue.ON_REQUEST:
+        raise RpcError("BAD_STATE", "there is nothing to look into", state="needs_you", allowed=sorted(rescue.ON_REQUEST))
+    return _changed(ctx, ctx.context.queue.answer(ticket.id, "", interrupt_id=params.interrupt_id, decision="diagnose"))
+
+
+@handler("ticket.fix")
+def ticket_fix(ctx: RequestContext, params: s.TicketFixParams) -> Any:
+    """What is applied is what the worker stored with the question, which is what the user saw."""
+    ticket, question = _stopped(ctx, params)
+    changes = {c["kind"]: c for c in (question.get("context") or {}).get("changes") or []}
+    if question.get("kind") not in rescue.ON_REQUEST or not changes:
+        raise RpcError("BAD_STATE", "there is no fix to apply", state="needs_you", allowed=[])
+    core = ctx.context
+    stored = core.projects.get(str(ticket.project_id))
+    doc = stored.doc
+    update: dict[str, Any] = {}
+    if "timeout" in changes:
+        now = doc.check_timeout_s or core.config.sandbox.command_timeout_s
+        if now not in (changes["timeout"]["from"], changes["timeout"]["to"]):
+            raise RpcError("CONFLICT", "the time limit of the checks changed meanwhile")
+        update["check_timeout_s"] = int(changes["timeout"]["to"])
+    if "checks" in changes and not ticket.checks:
+        if list(doc.checks) not in (list(changes["checks"]["from"]), list(changes["checks"]["to"])):
+            raise RpcError("CONFLICT", "the checks of the project changed meanwhile")
+        update["checks"] = [str(c) for c in changes["checks"]["to"]]
+    if "path" in changes and changes["path"]["to"] not in doc.extra_ro_paths:
+        update["extra_ro_paths"] = [*doc.extra_ro_paths, str(changes["path"]["to"])]
+    if update:
+        core.projects.update(doc.model_copy(update=update), stored.hash)
+        with core.queue.transaction() as conn:
+            core.queue.append_event(conn, None, "project", {"id": doc.id, "action": "updated"}, project_id=doc.id)
+    return _changed(ctx, core.queue.answer(ticket.id, "", interrupt_id=params.interrupt_id, decision="fix"))
 
 
 def _decide(ctx: RequestContext, params: Any, decision: str, text: str) -> Any:

@@ -977,6 +977,7 @@ export interface ProjectCounts {
 }
 
 export interface ProjectDoc {
+  check_timeout_s?: number | null;
   checks: string[];
   devops_pipeline: string;
   extra_ro_paths: string[];
@@ -995,6 +996,7 @@ export interface ProjectDoc {
 }
 
 export interface ProjectDocInput {
+  check_timeout_s?: number | null;
   checks: string[];
   devops_pipeline: string;
   extra_ro_paths: string[];
@@ -1607,6 +1609,29 @@ export interface TicketCreateResult {
   updated_at: string;
 }
 
+export interface TicketDiagnoseParams {
+  id: string;
+  interrupt_id: string;
+}
+
+export interface TicketDiagnoseResult {
+  created_at: string;
+  error?: string | null;
+  id: string;
+  kind: "work" | "research" | "merge";
+  not_before?: string | null;
+  parent_id?: string | null;
+  priority: "high" | "normal" | "low";
+  project_id?: string | null;
+  question_kind?: string | null;
+  stage?: string | null;
+  start: "auto" | "now" | "hold";
+  state: "queued" | "running" | "needs_you" | "failed" | "done" | "cancelled";
+  template: "free" | "feature" | "bug" | "refactor" | "research";
+  title: string;
+  updated_at: string;
+}
+
 export interface TicketDiffParams {
   id: string;
   limit: number;
@@ -1624,6 +1649,29 @@ export interface TicketDiffResult {
 
 export interface TicketEventData {
   [key: string]: unknown;
+}
+
+export interface TicketFixParams {
+  id: string;
+  interrupt_id: string;
+}
+
+export interface TicketFixResult {
+  created_at: string;
+  error?: string | null;
+  id: string;
+  kind: "work" | "research" | "merge";
+  not_before?: string | null;
+  parent_id?: string | null;
+  priority: "high" | "normal" | "low";
+  project_id?: string | null;
+  question_kind?: string | null;
+  stage?: string | null;
+  start: "auto" | "now" | "hold";
+  state: "queued" | "running" | "needs_you" | "failed" | "done" | "cancelled";
+  template: "free" | "feature" | "bug" | "refactor" | "research";
+  title: string;
+  updated_at: string;
 }
 
 export interface TicketGetParams {
@@ -1968,7 +2016,9 @@ export interface Methods {
   "ticket.cancel": { params: TicketCancelParams; result: TicketCancelResult };
   "ticket.change": { params: TicketChangeParams; result: TicketChangeResult };
   "ticket.create": { params: TicketCreateParams; result: TicketCreateResult };
+  "ticket.diagnose": { params: TicketDiagnoseParams; result: TicketDiagnoseResult };
   "ticket.diff": { params: TicketDiffParams; result: TicketDiffResult };
+  "ticket.fix": { params: TicketFixParams; result: TicketFixResult };
   "ticket.get": { params: TicketGetParams; result: TicketGetResult };
   "ticket.interrupt": { params: TicketInterruptParams; result: TicketInterruptResult };
   "ticket.list": { params: TicketListParams; result: TicketListResult };
