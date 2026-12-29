@@ -36,6 +36,9 @@ MIN_TIMEOUT_S = 10
 MAX_TIMEOUT_S = 7200
 PREPARE_TIMEOUT_S = 1800
 KEEP_S = 14 * 24 * 3600
+KEEP_WHY_S = 24 * 3600
+KEEP_ALLOW_S = 24 * 3600
+KEEP_ERROR_S = 30 * 60
 MAX_MANIFEST = 32 * 1024 * 1024
 MAX_FOLDERS = 5
 _SKIP_DIRS = frozenset({"node_modules", ".git", ".venv", "venv", "target", "vendor", "dist", "build"})
@@ -372,6 +375,17 @@ class Rescue:
             if work.exists():
                 _remove_tree(work)
 
+    def allowed(self, root: Path) -> str | None:
+        """The key of this tree when the user already allowed its download, from this ticket or another one."""
+        wanted = plan(root)
+        if wanted is None or not _permitted(self._root, wanted.key, self._sandbox().extra_ro_paths):
+            return None
+        return wanted.key
+
+    def used(self, key: str) -> None:
+        """One permission is one download. Done, the packages are here; failed, the user is asked again."""
+        (self._root / f"allow-{key}").unlink(missing_ok=True)
+
     def _drop_old(self) -> None:
         now = time.time()
         for path in self._root.iterdir():
@@ -382,6 +396,32 @@ class Rescue:
                 old = True
             if old:
                 _remove_tree(path)
+
+    # --- one diagnosis for all the tickets that stop for the same thing ---
+
+    def _why(self, look: Look, base: str, context: Mapping[str, Any]) -> Path:
+        """What stops a ticket before any build is about the project: this commit, settings and lock files."""
+        cause = str(context.get("cause"))
+        # Which package the checks miss first says nothing. Which tests fail does, and why a download failed.
+        failed = signature(str(context.get("output") or ""), None) if cause in ("proposed", "prepare") else ""
+        detail = str(context.get("detail") or "") if cause in ("tool", "prepare") else ""
+        text = json.dumps([base, look.marker.name, cause, failed, detail, self.language])
+        return self._root / f"why-{hashlib.sha256(text.encode()).hexdigest()[:32]}"
+
+    def recall(self, look: Look, base: str, context: Mapping[str, Any]) -> dict[str, Any] | None:
+        path = self._why(look, base, context)
+        try:
+            age = time.time() - path.stat().st_mtime
+            found = json.loads(path.read_text("utf-8"))
+            if "error" in found:
+                return {"error": str(found["error"])} if age < KEEP_ERROR_S else None
+            return Diagnosis.model_validate(found).model_dump(mode="json") if age < KEEP_WHY_S else None
+        except (OSError, ValueError, TypeError):
+            return None
+
+    def keep(self, look: Look, base: str, context: Mapping[str, Any], found: Mapping[str, Any]) -> None:
+        self._make_root()
+        self._why(look, base, context).write_text(json.dumps(dict(found), ensure_ascii=False), "utf-8")
 
     # --- can the checks run here? ---
 
@@ -426,7 +466,7 @@ class Rescue:
         output = f"{result.output or ''}\n{result.error or ''}"
         settings = self._sandbox()
         limit = int(settings.command_timeout_s)
-        deps = self._offer(look)
+        deps = self.offer(look)
         if result.timed_out:
             found = [] if limit >= MAX_TIMEOUT_S else [_timeout(limit, min(limit * 3, MAX_TIMEOUT_S))]
             return {"cause": "timeout", "detail": str(limit), "changes": found}
@@ -436,7 +476,7 @@ class Rescue:
             name = match.group(1)
             folder = self._tool_folder(name)
             if folder:
-                return {"cause": "tool", "detail": name, "changes": _seen_together([{"kind": "path", "tool": name, "to": folder}, *deps])}
+                return {"cause": "tool", "detail": name, "changes": seen_together([{"kind": "path", "tool": name, "to": folder}, *deps])}
             if deps or look.refused:
                 return {"cause": "dependencies", "detail": match.group(0).strip(), "changes": deps}
             if result.exit_code == 127:
@@ -447,7 +487,8 @@ class Rescue:
             return {"cause": "nested", "detail": line, "changes": []}
         return None
 
-    def _offer(self, look: Look) -> list[dict[str, Any]]:
+    def offer(self, look: Look) -> list[dict[str, Any]]:
+        """The download of what is missing, for the user to allow."""
         if not look.pending or look.wanted is None:
             return []
         return [{
@@ -489,7 +530,7 @@ class Rescue:
         if kind == "no_changes":                # the settings of the checks have no part in it
             found = found.model_copy(update={"dependencies": False, "tool": None, "checks": None, "timeout_s": None})
         if found.dependencies and "prepare" not in kinds and look is not None:
-            result += self._offer(look)
+            result += self.offer(look)
         if found.tool and "path" not in kinds and (folder := self._tool_folder(found.tool)):
             result.insert(0, {"kind": "path", "tool": found.tool, "to": folder})
         proposed = [c.strip() for c in found.checks or [] if c.strip()]
@@ -501,12 +542,12 @@ class Rescue:
             result.append(_timeout(limit, int(found.timeout_s)))
         if found.guidance and found.guidance.strip() and can_guide:
             result.append({"kind": "guidance", "to": found.guidance.strip()})
-        result = _seen_together(result)
+        result = seen_together(result)
         # A hidden secret would come back as different text: such a change is not offered.
         return [c for c in result if self._redact(json.dumps(c, ensure_ascii=False)) == json.dumps(c, ensure_ascii=False)]
 
 
-def _seen_together(changes: list[dict[str, Any]]) -> list[dict[str, Any]]:
+def seen_together(changes: list[dict[str, Any]]) -> list[dict[str, Any]]:
     """The folder that this same press adds can be read by the packages too: the card has to name it."""
     added = [c["to"] for c in changes if c["kind"] == "path"]
     return [
@@ -638,6 +679,45 @@ def _write_lists(root: Path, lists: Mapping[str, bytes | None]) -> None:
         path.parent.mkdir(parents=True, exist_ok=True)
         path.unlink(missing_ok=True)
         path.write_bytes(data)
+
+
+def project_settings(project: Any) -> dict[str, Any]:
+    """What a stop remembers of the project, besides the checks."""
+    return {
+        "check_timeout_s": getattr(project, "check_timeout_s", None),
+        "extra_ro_paths": list(getattr(project, "extra_ro_paths", ())),
+        "network": getattr(project, "network", None),
+    }
+
+
+def allow(state_dir: Path, project_id: str, key: str, folders: Sequence[str]) -> None:
+    """The user pressed: these lock files may be downloaded, for every ticket of the project that has them,
+    by packages that may read these folders."""
+    if not re.fullmatch(r"[0-9a-f]{32}", key):
+        raise ValueError("not a key")
+    root = Path(state_dir) / "deps" / project_id
+    for folder in (root.parent, root):
+        folder.mkdir(mode=0o700, parents=True, exist_ok=True)
+    (root / f"allow-{key}").write_text(json.dumps(list(folders)), "utf-8")
+
+
+def _permitted(root: Path, key: str, folders: Sequence[str]) -> bool:
+    """Whether the user allowed this download, not long ago, with every folder that it could read now."""
+    marker = root / f"allow-{key}"
+    try:
+        accepted = json.loads(marker.read_text("utf-8"))
+        fresh = time.time() - marker.stat().st_mtime < KEEP_ALLOW_S
+    except (OSError, ValueError):
+        return False
+    return fresh and isinstance(accepted, list) and set(folders) <= set(accepted)
+
+
+def settled(state_dir: Path, project_id: str, key: str, folders: Sequence[str]) -> bool:
+    """Whether the download of a card needs no press any more: it is here, or it was allowed."""
+    root = Path(state_dir) / "deps" / project_id
+    return re.fullmatch(r"[0-9a-f]{32}", key) is not None and (
+        (root / key / "ready").is_file() or _permitted(root, key, folders)
+    )
 
 
 def forget(state_dir: Path, project_id: str) -> None:

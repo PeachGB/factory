@@ -129,7 +129,8 @@ def ticket_get(ctx: RequestContext, params: s.TicketGetParams) -> Any:
     cursor = queue.last_seq()
     ticket = _ticket(ctx, params.id)
     ticket_runs = runs(queue, ticket_id=ticket.id)
-    return {"ticket": view(queue, ticket, ticket_runs), "runs": ticket_runs, "cursor": cursor}
+    shown = ctx.context.stops.shown(ticket, view(queue, ticket, ticket_runs))
+    return {"ticket": shown, "runs": ticket_runs, "cursor": cursor}
 
 
 @handler("run.get")
@@ -331,31 +332,12 @@ def ticket_diagnose(ctx: RequestContext, params: s.TicketDiagnoseParams) -> Any:
 
 @handler("ticket.fix")
 def ticket_fix(ctx: RequestContext, params: s.TicketFixParams) -> Any:
-    """What is applied is what the worker stored with the question, which is what the user saw."""
-    ticket, question = _stopped(ctx, params)
-    changes = {c["kind"]: c for c in (question.get("context") or {}).get("changes") or []}
-    if question.get("kind") not in rescue.ON_REQUEST or not changes:
+    """Applies what the worker stored with the question, less what the project has solved since."""
+    ticket, _question = _stopped(ctx, params)
+    fixed = ctx.context.stops.fix(ticket, params.interrupt_id)
+    if fixed is None:
         raise RpcError("BAD_STATE", "there is no fix to apply", state="needs_you", allowed=[])
-    core = ctx.context
-    stored = core.projects.get(str(ticket.project_id))
-    doc = stored.doc
-    update: dict[str, Any] = {}
-    if "timeout" in changes:
-        now = doc.check_timeout_s or core.config.sandbox.command_timeout_s
-        if now not in (changes["timeout"]["from"], changes["timeout"]["to"]):
-            raise RpcError("CONFLICT", "the time limit of the checks changed meanwhile")
-        update["check_timeout_s"] = int(changes["timeout"]["to"])
-    if "checks" in changes and not ticket.checks:
-        if list(doc.checks) not in (list(changes["checks"]["from"]), list(changes["checks"]["to"])):
-            raise RpcError("CONFLICT", "the checks of the project changed meanwhile")
-        update["checks"] = [str(c) for c in changes["checks"]["to"]]
-    if "path" in changes and changes["path"]["to"] not in doc.extra_ro_paths:
-        update["extra_ro_paths"] = [*doc.extra_ro_paths, str(changes["path"]["to"])]
-    if update:
-        core.projects.update(doc.model_copy(update=update), stored.hash)
-        with core.queue.transaction() as conn:
-            core.queue.append_event(conn, None, "project", {"id": doc.id, "action": "updated"}, project_id=doc.id)
-    return _changed(ctx, core.queue.answer(ticket.id, "", interrupt_id=params.interrupt_id, decision="fix"))
+    return _changed(ctx, fixed)
 
 
 def _decide(ctx: RequestContext, params: Any, decision: str, text: str) -> Any:

@@ -770,6 +770,8 @@ class Worker:
                     reply: Any = answer["text"]
                     if answer.get("decision"):
                         reply = {"decision": answer["decision"], "text": answer["text"]}
+                        if isinstance(answer.get("skip"), list):
+                            reply["skip"] = answer["skip"]
                     command = Command(resume={pending["interrupt_id"]: reply})
                     if self._run_graph(compiled, command, config, claim):
                         return

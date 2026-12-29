@@ -64,7 +64,7 @@ function Question({ ticket, slot }: { ticket: Ticket; slot: Slot | undefined }) 
   const [text, setText] = useTyped(ticket, "answer");
   const act = useAction();
   const stop = readStop(kind, context);
-  const fixable = !!stop?.changes.length;
+  const fixable = !!stop && (stop.changes.length > 0 || stop.now !== null);
   const answer = (value: string) => void act.run(async () => {
     await call("ticket.answer", { id: ticket.id, interrupt_id: interrupt_id ?? null, text: value });
     setText("");

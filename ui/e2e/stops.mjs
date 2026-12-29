@@ -243,17 +243,26 @@ try {
   // 1. The dependencies are missing: nothing was built, one press downloads them and the ticket ends by itself.
   await setChecks(["test -d $HOME/.cache/uv || { echo 'error: Temporary failure in name resolution'; exit 1; }"]);
   const deps = await ticket("Sumar un saludo");
-  assert.equal(builds(await reach(deps, "needs_you")), 0, "no build was spent");
+  const others = [await ticket("Sumar una despedida"), await ticket("Sumar un título")];
+  for (const id of [deps, ...others]) assert.equal(builds(await reach(id, "needs_you")), 0, "no build was spent");
   await open(deps);
   await page.getByText("Los checks no pueden correr acá").waitFor();
   await page.locator(".stop-command", { hasText: "uv sync --frozen" }).waitFor();
   await shoot("dependencies");
+  // The project changes while they wait: the open card says so, and still asks for the download.
+  await setChecks(["test -d $HOME/.cache/uv || { echo 'getaddrinfo ENOTFOUND pypi.org'; exit 1; }"]);
+  await page.getByText("El proyecto cambió después de esta parada").waitFor();
+  await page.locator(".stop-command", { hasText: "ENOTFOUND" }).waitFor();
+  await shoot("project-changed");
+  // One press for the three: the others have the same lock files and go on by themselves.
   await fix.click();
-  await reach(deps, "done");
+  for (const id of [deps, ...others]) await reach(id, "done");
+  const looked = await Promise.all([deps, ...others].map((id) => rpcOk("ticket.get", { id })));
+  assert.equal(looked.flatMap((d) => d.runs).filter((run) => run.node === "diagnose").length, 1, "one diagnosis for the three");
 
   // 2. The time limit, and a faster check that the agent proposes. The project keeps it.
-  await setChecks(["sleep 30"]);
-  const slow = await ticket("Cambiar el título [faster]");
+  await setChecks(["sleep 30 # [faster]"]);
+  const slow = await ticket("Cambiar el título");
   await reach(slow, "needs_you");
   await open(slow);
   await page.locator(".stop-command", { hasText: "test -f README.md" }).waitFor();
@@ -264,8 +273,8 @@ try {
   assert.deepEqual((await project()).doc.checks, ["test -f README.md"]);
 
   // 3. The agent cannot say why: the card says so, keeps the change that is certain, and looks again on request.
-  await setChecks(["sleep 31"]);
-  const unknown = await ticket("Otra cosa [nodiagnosis]");
+  await setChecks(["sleep 31 # [nodiagnosis]"]);
+  const unknown = await ticket("Otra cosa");
   await reach(unknown, "needs_you");
   await open(unknown);
   await page.getByText("Un agente intentó buscar el motivo y no pudo").waitFor();

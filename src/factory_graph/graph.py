@@ -246,7 +246,6 @@ class GraphState(TypedDict, total=False):
     reported_tree: str | None
     integrated_base: str | None
     merge_step: dict[str, Any] | None
-    prepare_ok: str | None          # the dependencies the user allowed to download (rescue.Plan.key)
     checks_proposed: bool               # an agent proposed the checks: they have to pass on the untouched code
 
 
@@ -322,7 +321,6 @@ def initial_state(
         "approval": None,
         "reported_tree": None,
         "integrated_base": None,
-        "prepare_ok": None,
     }
 
 
@@ -1236,14 +1234,17 @@ def _run_checks(
     with deps.workspace.export(ws, tree) as exported:
         root = Path(exported)
         if deps.rescue is not None:
-            if state.get("prepare_ok"):
+            key = deps.rescue.allowed(root)
+            if key is not None:
                 # What installs the dependencies runs next to the code the ticket started from, never an agent's:
                 # of the ticket it takes only which packages to install.
                 with deps.workspace.export(ws, ws.base_sha) as base:
-                    made = deps.rescue.prepare(Path(base), root, str(state["prepare_ok"]))
+                    made = deps.rescue.prepare(Path(base), root, key)
+                deps.rescue.used(key)
                 if made is not None and made.exit_code != 0:
+                    look = deps.rescue.look(root, configured, lambda: deps.workspace.export(ws, ws.base_sha))
                     detail = "timeout" if made.timed_out else ""
-                    return made, {"cause": "prepare", "detail": detail, "changes": []}
+                    return made, {"cause": "prepare", "detail": detail, "changes": deps.rescue.offer(look)}
             look = deps.rescue.look(root, configured, lambda: deps.workspace.export(ws, ws.base_sha))
             if untouched and look.known and state.get("checks_proposed"):
                 look = replace(look, known=None)            # known to fail: the proposed checks have to pass
@@ -1269,7 +1270,10 @@ def _not_started(deps: GraphDeps, configured: Sequence[str], result: CommandResu
     return _ask_payload(
         "check_unavailable",
         f"Checks could not start: {json.dumps(error[:1000])}. Suggested answer: retry.",
-        {"commands": list(configured), "error": error[:2000], "output": output[:2000]},
+        {
+            "commands": list(configured), "error": error[:2000], "output": output[:2000],
+            "settings": rescue.project_settings(getattr(deps.rescue, "project", None)),
+        },
     )
 
 
@@ -1294,6 +1298,7 @@ def _blocked(
         {
             "cause": stop["cause"], "detail": deps.redact(str(stop["detail"])), "commands": list(configured),
             "output": _head_tail(output, 4000), "before_build": before_build, "given": changes, "changes": changes,
+            "settings": rescue.project_settings(getattr(deps.rescue, "project", None)),
             # The factory does not install from these files of the ticket: they could run a command with network.
             **({"refused_files": stop["refused"]} if stop.get("refused") else {}),
         },
@@ -1350,10 +1355,36 @@ def _diagnose_node(deps: GraphDeps, state: GraphState, flow: Flow) -> dict[str, 
     helper = deps.rescue
     if helper is None:
         return end(diagnosis={"error": "not available"})
+    # Before any build the reason is in the project, not in the ticket: one diagnosis serves all its tickets.
+    shared = kind == "checks_blocked" and bool(context.get("before_build"))
+    checks = [str(c) for c in state.get("checks") or []]
+    look = None
+    try:
+        ws = _ws(state)
+        # A ticket that starts again keeps what its agents wrote, and the diagnosis reads that folder.
+        shared = shared and not deps.workspace.diff(ws, max_chars=1000).files
+        with deps.workspace.export(ws, ws.base_sha if shared else deps.workspace.snapshot(ws)) as exported:
+            look = helper.look(Path(exported), checks, lambda: deps.workspace.export(ws, ws.base_sha))
+    except WorkspaceError:
+        pass                # the explanation still counts; only the dependencies cannot be offered
+
+    def told(output: Mapping[str, Any]) -> dict[str, Any]:
+        changes = helper.changes(
+            kind, given, Diagnosis.model_validate(output), checks, look,
+            # Only where some agent will read it, and only about this ticket.
+            can_guide=not shared and (
+                resume_to == "precheck" or (resume_to == flow.checks and flow.fixer is not None)
+                or flow.is_agent(resume_to) or resume_to in flow.groups
+            ),
+        )
+        return end(diagnosis={k: output.get(k) for k in ("what", "why", "checks_note")}, changes=changes)
+
+    again = context.pop("again", False)         # the user asked for another look
+    if shared and not again and look is not None and (known := helper.recall(look, ws.base_sha, context)) is not None:
+        return end(diagnosis=known) if "error" in known else told(known)
     _stage(deps, state, "diagnose")
     keys = sorted(deps.roles, key=lambda k: (k != "lead", deps.roles[k].access is Access.WRITE))
     key = keys[0]
-    checks = [str(c) for c in state.get("checks") or []]
     recent = [str(f) for f in state.get("feedback") or []][-3:]
     task = "\n\n".join(part for part in (
         f"Write for a person who reads {'Spanish (rioplatense, voseo)' if helper.language == 'es' else 'English'}.",
@@ -1368,7 +1399,8 @@ def _diagnose_node(deps: GraphDeps, state: GraphState, flow: Flow) -> dict[str, 
         rescue.facts(Path(str(state["ws_path"]))) if kind in ("checks_blocked", "check_unavailable") else "",
         rescue.measured(str(context.get("output") or ""), int(deps.check_timeout_s))
         if context.get("cause") == "timeout" else "",
-        _ticket_text(state),
+        "This happened before any work, on the code as it is. Write about the project, not about one ticket: the same "
+        "answer is shown for every ticket that stops here, and `guidance` is not used." if shared else _ticket_text(state),
         "Plan:\n" + _plan_text(state.get("plan")) if state.get("plan") else "",
         _checks_text(state) if state.get("checks_result") else "",
         "Last feedback for the agent that writes the code:\n" + "\n\n".join(recent) if recent else "",
@@ -1395,22 +1427,13 @@ def _diagnose_node(deps: GraphDeps, state: GraphState, flow: Flow) -> dict[str, 
     )
     runs = _append_run(state, _run_entry(request, result))
     if output is None:
-        return {**end(diagnosis={"error": str(error)[:500]}), "runs": runs}
-    look = None
-    try:
-        ws = _ws(state)
-        with deps.workspace.export(ws, deps.workspace.snapshot(ws)) as exported:
-            look = helper.look(Path(exported), checks, lambda: deps.workspace.export(ws, ws.base_sha))
-    except WorkspaceError:
-        pass                # the explanation still counts; only the dependencies cannot be offered
-    changes = helper.changes(
-        kind, given, Diagnosis.model_validate(output), checks, look,
-        # Only where some agent will read it.
-        can_guide=resume_to == "precheck" or (resume_to == flow.checks and flow.fixer is not None)
-        or flow.is_agent(resume_to) or resume_to in flow.groups,
-    )
-    told = {k: output.get(k) for k in ("what", "why", "checks_note")}
-    return {**end(diagnosis=told, changes=changes), "runs": runs}
+        failed = {"error": deps.redact(str(error))[:500]}
+        if shared and look is not None:
+            helper.keep(look, ws.base_sha, context, failed)
+        return {**end(diagnosis=failed), "runs": runs}
+    if shared and look is not None:
+        helper.keep(look, ws.base_sha, context, output)
+    return {**told(output), "runs": runs}
 
 
 def _checks_node(deps: GraphDeps, state: GraphState, flow: Flow) -> dict[str, Any]:
@@ -2181,15 +2204,20 @@ def _ask_node(deps: GraphDeps, state: GraphState, flow: Flow) -> dict[str, Any]:
     if decision == "diagnose":
         asked_again = {k: v for k, v in (request.get("context") or {}).items() if k != "diagnosis"}
         return {
-            "ask": {**request, "context": asked_again}, "resume_to": resume_to,
+            "ask": {**request, "context": {**asked_again, "again": True}}, "resume_to": resume_to,
             "last": {"node": "ask", "kind": "diagnose"},
         }
     fixed: dict[str, Any] = {}
     if decision == "fix":
-        changes = {str(c["kind"]): c for c in context.get("changes") or []}
+        # Without `skip` the card was up to date. With it, what it names is the project's own business now.
+        skip = answer.get("skip") if isinstance(answer, Mapping) else None
+        changes = {str(c["kind"]): c for c in context.get("changes") or [] if str(c["kind"]) not in (skip or ())}
         if "close" in changes:
             return _already_done(deps, state, context)
-        fixed, resume_to, text = _fixed(flow, state, kind, changes, context, resume_to)
+        fixed, resume_to, text = _fixed(flow, state, kind, changes, context, resume_to, refreshed=skip is not None)
+        ours = deps.rescue.checks if deps.rescue is not None else None
+        if skip is not None and "checks" not in changes and ours is not None and ours != list(state.get("checks") or []):
+            fixed = {**fixed, "checks": list(ours), "checks_proposed": True}
         if not text:
             return {**fixed, "ask": None, "resume_to": resume_to, "last": {"node": "ask", "kind": "fixed"}}
     if kind == "approval":
@@ -2265,18 +2293,17 @@ def _told_at_the_start(flow: Flow, state: Mapping[str, Any], text: str) -> dict[
 
 def _fixed(
     flow: Flow, state: Mapping[str, Any], kind: str, changes: Mapping[str, Mapping[str, Any]],
-    context: Mapping[str, Any], resume_to: str,
+    context: Mapping[str, Any], resume_to: str, *, refreshed: bool = False,
 ) -> tuple[dict[str, Any], str, str]:
     """What the fix changes in the ticket, where it goes on, and what to tell the agent there (none: "").
-    The time limit and the folders are the project's: this worker started with the new ones."""
+    The time limit and the folders are the project's: this worker started with the new ones. The permission to
+    download is the project's too (rescue.allow)."""
     updates: dict[str, Any] = {}
-    if "prepare" in changes:
-        updates["prepare_ok"] = str(changes["prepare"]["key"])
     if "checks" in changes:
         updates["checks"] = [str(c) for c in changes["checks"]["to"]]
         updates["checks_proposed"] = True
     guidance = str((changes.get("guidance") or {}).get("to") or "")
-    settings = any(k in changes for k in ("prepare", "checks", "timeout", "path"))
+    settings = refreshed or any(k in changes for k in ("prepare", "checks", "timeout", "path"))
     if kind in ("checks_blocked", "check_unavailable") and not guidance:
         return updates, resume_to, ""
     if guidance and resume_to == "precheck":
