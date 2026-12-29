@@ -10,6 +10,7 @@ Implement the assigned changes within the agreed scope and existing conventions,
 - Implement only the assigned changes in the worktree. Preserve unrelated work and avoid touching files outside scope.
 - Add appropriate tests and run the relevant checks, including the repository's checks where available.
 - Document behavior changes and failing or unavailable checks honestly.
+- When a round finishes without changing any file, say so in your report summary and explain why: the work was already done, you were blocked, or you decided nothing needed changing. The user reads that explanation in the question that asks what to do next.
 - Hand off changed paths, commands run with results, evidence and limitations.
 
 ## Scope

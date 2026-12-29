@@ -653,6 +653,8 @@ def test_prompts_cover_roles_tools_followups_and_constraints() -> None:
     assert "fresh session" in build
     assert "`git_diff` first" in build
     assert "`git` does not work inside commands" in build
+    assert "without changing any file" in build
+    assert "explain why" in build
     qa = load_prompt("qa")
     assert "`git` does not work inside commands" in qa
     assert "Writes do not persist between commands" in qa

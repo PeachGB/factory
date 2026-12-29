@@ -716,6 +716,108 @@ def test_no_changed_files_asks_and_never_integrates(tmp_path: Path) -> None:
     session.close()
 
 
+def test_no_changes_question_explains_with_the_builder_report(tmp_path: Path) -> None:
+    env = make_env(tmp_path)
+    env.harness.script[("build", 0)] = lambda r: rr(
+        r,
+        report_output("BLOCKED_EXPLANATION", risks=["RISK_ONE", "RISK_TWO"]),
+        text="blocked",
+    )
+    session = Session(tmp_path, env, checks=["pytest"])
+    session.start()
+    question = session.pending()
+    assert question is not None
+    assert question["kind"] == "no_changes"
+    text = question["question"]
+    assert "nothing to land" in text.lower()
+    assert "finished without changing any file" in text.lower()
+    assert "the configured checks did not run" in text.lower()
+    assert "answering starts another build round" in text.lower()
+    assert "BLOCKED_EXPLANATION" in text
+    assert "RISK_ONE" in text and "RISK_TWO" in text
+    assert question["context"]["report"] == {
+        "summary": "BLOCKED_EXPLANATION",
+        "risks": ["RISK_ONE", "RISK_TWO"],
+    }
+    assert env.checks.calls == []
+    assert session.result() is None
+    assert_no_integration(env)
+    session.close()
+
+
+def test_no_changes_question_shortens_a_long_builder_report(tmp_path: Path) -> None:
+    env = make_env(tmp_path)
+    summary = "HEAD_MARKER " + ("x" * 2000) + " TAIL_MARKER"
+    risks = [f"RISK_{i} " + ("y" * 600) for i in range(5)]
+    env.harness.script[("build", 0)] = lambda r: rr(
+        r, report_output(summary, risks=risks), text="long"
+    )
+    session = Session(tmp_path, env, checks=["pytest"])
+    session.start()
+    question = session.pending()
+    assert question is not None
+    assert question["kind"] == "no_changes"
+    text = question["question"]
+    assert "HEAD_MARKER" in text
+    assert "TAIL_MARKER" not in text
+    assert "RISK_0" in text and "RISK_2" in text
+    assert "RISK_3" not in text and "RISK_4" not in text
+    assert len(text) < 2500
+    report = question["context"]["report"]
+    assert report["summary"].startswith("HEAD_MARKER")
+    assert len(report["summary"]) <= 800
+    assert len(report["risks"]) == 3
+    assert all(len(risk) <= 300 for risk in report["risks"])
+    session.close()
+
+
+def test_no_changes_without_a_builder_report_still_asks(tmp_path: Path) -> None:
+    env = make_env(tmp_path)
+    state = prepared_state(tmp_path, env, checks=["pytest"])
+    state.pop("builder_report", None)      # an older checkpoint does not have the key
+    updates = graph_mod._checks_node(env.deps, state, graph_mod.classic())
+    payload = updates["ask"]
+    assert payload["kind"] == "no_changes"
+    assert "nothing to land" in payload["question"].lower()
+    assert "finished without changing any file" in payload["question"].lower()
+    assert "the configured checks did not run" in payload["question"].lower()
+    assert "no builder report is available" in payload["question"].lower()
+    assert "answering starts another build round" in payload["question"].lower()
+    assert payload["context"]["ticket_id"] == state["ticket_id"]
+    assert payload["context"]["report"] is None
+    assert updates["resume_to"] == graph_mod.classic().fixer
+    assert updates["last"] == {"node": "checks", "kind": "no_changes"}
+    assert env.checks.calls == []
+
+
+def test_no_changes_answer_tells_the_next_build_round_what_was_reported(tmp_path: Path) -> None:
+    limits = types.SimpleNamespace(build_rounds=1, conflict_rounds=2, max_diff_chars=200_000)
+    env = make_env(tmp_path, limits=limits)
+    env.harness.script[("build", 0)] = lambda r: rr(
+        r,
+        report_output("BLOCKED_EXPLANATION", risks=["RISK_ONE", "RISK_TWO"]),
+        text="blocked",
+    )
+    env.harness.script[("build", 1)] = build_callback(env.ws)
+    session = Session(tmp_path, env, checks=["pytest"])
+    session.start()
+    question = session.pending()
+    assert question is not None and question["kind"] == "no_changes"
+    session.resume("the tests are missing; add them")
+    result = session.result()
+    assert result is not None and result[0] == "integrated"
+    builds = requests_for(env, "build")
+    assert len(builds) == 2
+    assert builds[0].session_id != builds[1].session_id
+    task = builds[1].task
+    assert "the tests are missing; add them" in task
+    assert "previous build round finished without changing any file" in task
+    assert "BLOCKED_EXPLANATION" in task
+    assert "RISK_ONE" in task and "RISK_TWO" in task
+    assert session.pending() is None
+    session.close()
+
+
 def test_diff_over_limit_asks_and_reviewer_gets_full_file_list(tmp_path: Path) -> None:
     limits = types.SimpleNamespace(build_rounds=3, conflict_rounds=2, max_diff_chars=20)
     env = make_env(tmp_path, limits=limits)
