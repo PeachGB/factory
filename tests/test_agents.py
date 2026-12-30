@@ -29,7 +29,7 @@ def builtin(cfg):
 EXPECTED_IDS = {
     "lead", "product", "architect", "design", "build", "qa", "security",
     "release", "review", "researcher", "resolver", "merge-tester",
-    "merge-reviewer", "chat", "intake",
+    "merge-reviewer", "chat", "intake", "splitter",
 }
 
 EXPECTED_NAMES = {
@@ -48,6 +48,7 @@ EXPECTED_NAMES = {
     "merge-reviewer": "Merge Reviewer",
     "chat": "Chat",
     "intake": "Intake",
+    "splitter": "Splitter",
 }
 
 def test_cards_have_role_names_and_descriptions() -> None:
@@ -98,7 +99,7 @@ def test_builtin_agents_take_role_config_fields(cfg, builtin) -> None:
         "security": "security", "release": "release", "review": "review",
         "researcher": "architect", "resolver": "build",
         "merge-tester": "qa", "merge-reviewer": "review",
-        "chat": "chat", "intake": "intake",
+        "chat": "chat", "intake": "intake", "splitter": "splitter",
     }
     for agent_id, agent in builtin.items():
         assert agent.id == agent_id
@@ -201,3 +202,17 @@ def test_legacy_default_names_and_football_descriptions_migrate_for_builtins() -
               "timeout_s": 3600, "max_turns": 150, "skills": []}
     got = agents_module.AgentDoc.model_validate(custom)
     assert got.name == "Tano Custom" and got.description == "My own description."
+
+def test_splitter_builtin_agent_loads_with_role_config(cfg, builtin) -> None:
+    agent = builtin["splitter"]
+    assert agent.id == "splitter"
+    assert agent.name == "Splitter"
+    assert agent.description == "Parte un ticket demasiado grande en subtickets que se sostienen solos."
+    assert agent.role == "splitter"
+    assert agent.access == "read"
+    assert agent.models == ["claude-code/opus", "opencode-go/glm-5.3"]
+    assert agent.effort == "high"
+    assert agent.max_turns == 300
+    assert agent.timeout_s == 7200
+    assert agent.prompt is None
+    assert not [issue for issue in agents_module.validate_agent(agent) if issue.severity == "error"]

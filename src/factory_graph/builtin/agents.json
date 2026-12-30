@@ -88,5 +88,11 @@
     "name": "Intake",
     "description": "Hace preguntas sobre el pedido para completar el ticket antes de planificarlo.",
     "role": "intake"
+  },
+  {
+    "id": "splitter",
+    "name": "Splitter",
+    "description": "Parte un ticket demasiado grande en subtickets que se sostienen solos.",
+    "role": "splitter"
   }
 ]

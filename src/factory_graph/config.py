@@ -18,7 +18,7 @@ from .contracts import Access, ModelRef, Output
 
 ROLES = (
     "lead", "product", "architect", "design", "build",
-    "qa", "security", "release", "review", "chat", "intake",
+    "qa", "security", "release", "review", "chat", "intake", "splitter",
 )
 
 ROLE_OUTPUT: dict[str, Output] = {
@@ -33,6 +33,7 @@ ROLE_OUTPUT: dict[str, Output] = {
     "review": Output.VERDICT,
     "chat": Output.REPLY,
     "intake": Output.PREFLIGHT,
+    "splitter": Output.SPLIT,
 }
 
 ROLE_DEFAULT_ACCESS: dict[str, Access] = {
@@ -47,6 +48,7 @@ ROLE_DEFAULT_ACCESS: dict[str, Access] = {
     "review": Access.READ,
     "chat": Access.READ,
     "intake": Access.READ,
+    "splitter": Access.READ,
 }
 
 _ACCESS_RANK = {Access.READ: 0, Access.VERIFY: 1, Access.WRITE: 2}

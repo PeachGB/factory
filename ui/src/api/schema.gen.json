@@ -121,7 +121,8 @@
             "release",
             "review",
             "chat",
-            "intake"
+            "intake",
+            "splitter"
           ],
           "title": "Role",
           "type": "string"
@@ -3236,7 +3237,8 @@
                 "release",
                 "review",
                 "chat",
-                "intake"
+                "intake",
+                "splitter"
               ],
               "type": "string"
             },
@@ -3269,7 +3271,8 @@
             "release",
             "review",
             "chat",
-            "intake"
+            "intake",
+            "splitter"
           ],
           "title": "Role",
           "type": "string"
@@ -7448,7 +7451,8 @@
                 "release",
                 "review",
                 "chat",
-                "intake"
+                "intake",
+                "splitter"
               ],
               "type": "string"
             },
@@ -7632,7 +7636,8 @@
                 "release",
                 "review",
                 "chat",
-                "intake"
+                "intake",
+                "splitter"
               ],
               "type": "string"
             },

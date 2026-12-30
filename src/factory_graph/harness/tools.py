@@ -34,6 +34,7 @@ _FINISHING: dict[Output, tuple[str, type[BaseModel]]] = {
     Output.REPLY: ("submit_reply", OUTPUT_MODELS[Output.REPLY]),
     Output.PREFLIGHT: ("submit_preflight", OUTPUT_MODELS[Output.PREFLIGHT]),
     Output.DIAGNOSIS: ("submit_diagnosis", OUTPUT_MODELS[Output.DIAGNOSIS]),
+    Output.SPLIT: ("submit_split", OUTPUT_MODELS[Output.SPLIT]),
 }
 
 

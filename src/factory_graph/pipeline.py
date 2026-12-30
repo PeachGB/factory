@@ -42,6 +42,7 @@ _ROLE_OUTPUT_KIND = {
 }
 _ROLE_OUTPUT_KIND.setdefault("chat", "reply")
 _ROLE_OUTPUT_KIND.setdefault("intake", "preflight")
+_ROLE_OUTPUT_KIND.setdefault("splitter", "split")
 
 
 # --- small graph helpers ----------------------------------------------------

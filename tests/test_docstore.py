@@ -232,7 +232,7 @@ def test_pipeline_delete_is_in_use_by_default_and_project(env: Env) -> None:
 def test_agents_builtin_override_delete_and_restore(env: Env) -> None:
     store = env.store
     rows = {row.id: row for row in store.list_agents()}
-    assert len(rows) == 15
+    assert len(rows) == 16
     assert rows["build"].builtin and not rows["build"].modified
     original, original_hash, builtin, issues = store.get_agent("build")
     assert builtin and _errors(issues) == []

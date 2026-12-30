@@ -16,6 +16,7 @@ export const ROLE_ICON: Record<AgentRole, IconName> = {
   review: "review",
   chat: "chat",
   intake: "intake",
+  splitter: "pipe",
 };
 
 /** One colour family per role, with a light and a dark step for the shell gradient. */
@@ -31,6 +32,7 @@ const ROLE_PAINT: Record<AgentRole, { light: string; dark: string; accent: strin
   review: { light: "#5eead4", dark: "#0f766e", accent: "#ccfbf1" },
   chat: { light: "#93c5fd", dark: "#1d4ed8", accent: "#dbeafe" },
   intake: { light: "#d8b4fe", dark: "#7e22ce", accent: "#f3e8ff" },
+  splitter: { light: "#bef264", dark: "#4d7c0f", accent: "#ecfccb" },
 };
 
 export type IconPose = "idle" | "working" | "calling" | "off";

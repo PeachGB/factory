@@ -19,7 +19,7 @@ export interface AgentDoc {
   models: string[];
   name: string;
   prompt?: string | null;
-  role: "lead" | "product" | "architect" | "design" | "build" | "qa" | "security" | "release" | "review" | "chat" | "intake";
+  role: "lead" | "product" | "architect" | "design" | "build" | "qa" | "security" | "release" | "review" | "chat" | "intake" | "splitter";
   schema: 1;
   skills: string[];
   timeout_s: number;
@@ -545,10 +545,10 @@ export interface ImportOptionalChange {
   agent: string;
   from: boolean;
   new_agent?: string | null;
-  new_role?: "lead" | "product" | "architect" | "design" | "build" | "qa" | "security" | "release" | "review" | "chat" | "intake" | null;
+  new_role?: "lead" | "product" | "architect" | "design" | "build" | "qa" | "security" | "release" | "review" | "chat" | "intake" | "splitter" | null;
   node: string;
   pipeline: string;
-  role: "lead" | "product" | "architect" | "design" | "build" | "qa" | "security" | "release" | "review" | "chat" | "intake";
+  role: "lead" | "product" | "architect" | "design" | "build" | "qa" | "security" | "release" | "review" | "chat" | "intake" | "splitter";
   to?: boolean | null;
 }
 
@@ -1275,7 +1275,7 @@ export interface Run {
   node: string;
   output?: Record<string, unknown> | null;
   resumes: number;
-  role?: "lead" | "product" | "architect" | "design" | "build" | "qa" | "security" | "release" | "review" | "chat" | "intake" | null;
+  role?: "lead" | "product" | "architect" | "design" | "build" | "qa" | "security" | "release" | "review" | "chat" | "intake" | "splitter" | null;
   round: number;
   started_at: string;
   state: "running" | "ok" | "failed" | "limit" | "timeout" | "interrupted";
@@ -1298,7 +1298,7 @@ export interface RunGetResult {
   node: string;
   output?: Record<string, unknown> | null;
   resumes: number;
-  role?: "lead" | "product" | "architect" | "design" | "build" | "qa" | "security" | "release" | "review" | "chat" | "intake" | null;
+  role?: "lead" | "product" | "architect" | "design" | "build" | "qa" | "security" | "release" | "review" | "chat" | "intake" | "splitter" | null;
   round: number;
   started_at: string;
   state: "running" | "ok" | "failed" | "limit" | "timeout" | "interrupted";

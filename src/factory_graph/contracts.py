@@ -12,7 +12,7 @@ from enum import StrEnum
 from pathlib import Path
 from typing import Any, Callable, Literal, Mapping, Protocol, Sequence, runtime_checkable
 
-from pydantic import BaseModel, ConfigDict, Field, model_serializer
+from pydantic import BaseModel, ConfigDict, Field, model_serializer, model_validator
 
 
 # --- harness ---------------------------------------------------------------
@@ -32,6 +32,7 @@ class Output(StrEnum):
     REPLY = "reply"
     PREFLIGHT = "preflight"
     DIAGNOSIS = "diagnosis"
+    SPLIT = "split"
 
 
 class Status(StrEnum):
@@ -133,22 +134,53 @@ class FollowUp(_Strict):
     details: str
 
 
+class SplitRequest(_Strict):
+    """The lead's judgement that this ticket cannot be landed in one run."""
+    reason: str = Field(min_length=1, max_length=4000)
+
+
 class Plan(_Strict):
     summary: str = Field(min_length=1)
-    acceptance_criteria: list[str] = Field(min_length=1)
-    roles: list[OptionalRole]              # build and review always run and are not listed
-    build_task: str = Field(min_length=1)
-    commit_message: str = Field(min_length=1)
+    split: SplitRequest | None = None
+    acceptance_criteria: list[str] | None = None      # required unless split is set
+    roles: list[OptionalRole] = []
+    build_task: str | None = None                     # required unless split is set
+    commit_message: str | None = None                 # required unless split is set
     question: str | None = None            # set only when a human decision is needed first
     follow_ups: list[FollowUp] = Field(default_factory=list, max_length=5)
     assumptions: list[str] = Field(default_factory=list)
+
+    @model_validator(mode="after")
+    def _plan_or_split(self) -> "Plan":
+        if self.split is not None:
+            if any((self.acceptance_criteria, self.build_task, self.commit_message,
+                    self.question, self.follow_ups)):
+                raise ValueError(
+                    "a split plan must not carry build_task, acceptance_criteria, "
+                    "commit_message, question or follow_ups"
+                )
+        else:
+            for name in ("acceptance_criteria", "build_task", "commit_message"):
+                if not getattr(self, name):
+                    raise ValueError(f"missing {name} without a split")
+        return self
 
     @model_serializer(mode="wrap")
     def _drop_empty_assumptions(self, handler, info):
         # Keep old plan payloads stable when the new optional field is empty.
         data = handler(self)
-        if isinstance(data, dict) and not self.assumptions:
-            data.pop("assumptions", None)
+        if isinstance(data, dict):
+            if self.split is not None:
+                for key in (
+                    "acceptance_criteria", "roles", "build_task", "commit_message",
+                    "question", "follow_ups", "assumptions",
+                ):
+                    if not data.get(key):
+                        data.pop(key, None)
+            else:
+                data.pop("split", None)
+                if not self.assumptions:
+                    data.pop("assumptions", None)
         return data
 
 
@@ -225,6 +257,17 @@ class Diagnosis(_Strict):
     already_done: bool = False                                     # nothing to change: the project has it
 
 
+class SubticketSpec(_Strict):
+    title: str = Field(min_length=1, max_length=200)
+    details: str = Field(min_length=1)
+    acceptance: list[str] = Field(min_length=1, max_length=20)
+
+
+class Split(_Strict):
+    reason: str = Field(min_length=1, max_length=4000)
+    subtickets: list[SubticketSpec] = Field(min_length=1, max_length=8)
+
+
 OUTPUT_MODELS: dict[Output, type[_Strict]] = {
     Output.PLAN: Plan,
     Output.VERDICT: Verdict,
@@ -232,6 +275,7 @@ OUTPUT_MODELS: dict[Output, type[_Strict]] = {
     Output.REPLY: Reply,
     Output.PREFLIGHT: Preflight,
     Output.DIAGNOSIS: Diagnosis,
+    Output.SPLIT: Split,
 }
 
 
@@ -376,6 +420,18 @@ class FollowUps(Protocol):
     def add(self, parent_id: str, key: str, title: str, details: str) -> str:
         """Add a ticket once per (parent_id, key); returns its id. ValueError when over a limit."""
         ...
+
+
+class Subtickets(Protocol):
+    def add(self, parent_id: str, key: str, title: str, details: str) -> str:
+        """Add one subticket once per (parent_id, key); returns its id.
+        ValueError when over a limit."""
+        ...
+
+
+class NullSubtickets:
+    def add(self, parent_id: str, key: str, title: str, details: str) -> str:
+        raise ValueError("subtickets are not configured")
 
 
 class RecorderPort(Protocol):

@@ -111,6 +111,14 @@ def test_specs_match_access_and_exactly_one_finishing_tool(tmp_path):
     plan_box = create_toolbox(_request(worktree, access=Access.READ, output=Output.PLAN), deps)
     assert _names(plan_box, Access.READ, Output.PLAN)[-1] == "submit_plan"
 
+    split_box = create_toolbox(_request(worktree, access=Access.READ, output=Output.SPLIT), deps)
+    split_names = _names(split_box, Access.READ, Output.SPLIT)
+    assert split_names == ["read_file", "list_dir", "search", "git_diff", "submit_split"]
+    assert [s.name for s in split_box.specs(Access.READ, Output.SPLIT) if s.finishing] == [
+        "submit_split"
+    ]
+    assert "subtickets" in split_box.specs(Access.READ, Output.SPLIT)[-1].input_schema["properties"]
+
 
 def test_read_role_cannot_call_write_or_command_tools(tmp_path):
     worktree = tmp_path / "wt"
@@ -247,6 +255,18 @@ def test_finishing_tools_validate_strict_pydantic_and_return_data(tmp_path):
     assert plan_box.call("submit_plan", {
         "summary": "plan", "acceptance_criteria": [], "roles": ["qa"],
         "build_task": "do it", "commit_message": "do it",
+    }).is_error is True
+
+    split_box = create_toolbox(_request(worktree, access=Access.READ, output=Output.SPLIT), deps)
+    split = split_box.call("submit_split", {
+        "reason": "many independent deliverables",
+        "subtickets": [{
+            "title": "first", "details": "standalone task", "acceptance": ["works"],
+        }],
+    })
+    assert split.is_error is False and split.finished["reason"] == "many independent deliverables"
+    assert split_box.call("submit_split", {
+        "reason": "big", "subtickets": [{"title": "x", "details": "y", "acceptance": []}],
     }).is_error is True
 
 

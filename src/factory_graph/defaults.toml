@@ -69,6 +69,13 @@ access = "read"
 models = ["opencode-go/glm-5.3", "claude-code/sonnet"]
 access = "read"
 
+[roles.splitter]
+models = ["claude-code/opus", "opencode-go/glm-5.3"]
+effort = "high"
+access = "read"
+max_turns = 300
+timeout_s = 7200
+
 [service]
 max_parallel = 2
 event_days = 30

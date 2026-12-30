@@ -36,6 +36,7 @@ ROLE_OUTPUTS = {
     "review": Output.VERDICT,
     "chat": Output.REPLY,
     "intake": Output.PREFLIGHT,
+    "splitter": Output.SPLIT,
 }
 ROLE_ACCESS = {
     "lead": Access.READ,
@@ -49,6 +50,7 @@ ROLE_ACCESS = {
     "review": Access.READ,
     "chat": Access.READ,
     "intake": Access.READ,
+    "splitter": Access.READ,
 }
 FINISH_TOOL = {
     "lead": "submit_plan",
@@ -62,6 +64,7 @@ FINISH_TOOL = {
     "review": "submit_verdict",
     "chat": "submit_reply",
     "intake": "submit_preflight",
+    "splitter": "submit_split",
 }
 
 
@@ -104,6 +107,12 @@ def test_defaults_shape_roles_providers_and_new_settings(tmp_path: Path) -> None
     )
     assert cfg.roles["chat"].models == (ModelRef("opencode-go", "glm-5.3"), sonnet_fallback)
     assert cfg.roles["intake"].models == (ModelRef("opencode-go", "glm-5.3"), sonnet_fallback)
+    assert cfg.roles["splitter"].models == claude_chain
+    assert cfg.roles["splitter"].effort == "high"
+    assert cfg.roles["splitter"].access is Access.READ
+    assert cfg.roles["splitter"].output is Output.SPLIT
+    assert cfg.roles["splitter"].max_turns == 300
+    assert cfg.roles["splitter"].timeout_s == 7200
     for role in cfg.roles.values():
         assert len({model.provider for model in role.models}) >= 2
     assert all(model.provider != "anthropic" for role in cfg.roles.values() for model in role.models)
@@ -369,6 +378,8 @@ models = ["claude-code/sonnet"]
         ('[roles.wizard]\nmodels = ["opencode-go/glm-5.3"]\naccess = "read"\n', "roles.wizard"),
         ('[roles.review]\naccess = "write"\n', "roles.review.access"),
         ('[roles.lead]\naccess = "verify"\n', "roles.lead.access"),
+        ('[roles.splitter]\naccess = "verify"\n', "roles.splitter.access"),
+        ('[roles.splitter]\naccess = "write"\n', "roles.splitter.access"),
         ('[roles.qa]\naccess = "write"\n', "roles.qa.access"),
         ('[roles.lead]\naccess = "admin"\n', "roles.lead.access"),
         ('[roles.lead]\nharness = "native"\n', "roles.lead.harness"),

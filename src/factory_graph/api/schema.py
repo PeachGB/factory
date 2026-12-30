@@ -73,7 +73,7 @@ ProposalKind = Literal[
 PipelineKind = Literal["work", "research", "merge"]
 BaseRole = Literal[
     "lead", "product", "architect", "design", "build", "qa", "security",
-    "release", "review", "chat", "intake",
+    "release", "review", "chat", "intake", "splitter",
 ]
 Effort = Literal["low", "medium", "high", "xhigh", "max"]
 AccessLevel = Literal["read", "verify", "write"]
