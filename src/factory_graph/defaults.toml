@@ -94,6 +94,8 @@ followup_depth = 1
 max_diff_chars = 200000
 crash_claims = 3
 limit_waits = 24
+subtickets_per_split = 4
+split_depth = 2
 
 [git]
 integration_branch = "dev"

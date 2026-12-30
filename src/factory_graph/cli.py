@@ -168,6 +168,8 @@ def _queue(config: Config, state_dir: Path) -> TicketQueue:
         config.limits.followups_per_ticket,
         config.limits.followup_depth,
         crash_claims=config.limits.crash_claims,
+        subtickets_per_split=config.limits.subtickets_per_split,
+        split_depth=config.limits.split_depth,
     )
 
 

@@ -4,6 +4,7 @@ import multiprocessing as mp
 import os
 import re
 import signal
+import sqlite3
 import stat
 import time
 from pathlib import Path
@@ -657,3 +658,252 @@ def test_add_warning_updates_error_or_question_without_changing_state(
     assert updated_failed is not None and updated_failed.state == "failed"
     assert updated_failed.error == "broken " + sentence
     assert queue.add_warning("missing", sentence) is None
+
+
+def test_constructor_rejects_negative_subticket_limits(tmp_path: Path) -> None:
+    for kwargs in (
+        {"subtickets_per_split": -1},
+        {"split_depth": -1},
+        {"followups_per_ticket": -1},
+        {"followup_depth": -1},
+        {"crash_claims": -1},
+    ):
+        with pytest.raises(ValueError):
+            TicketQueue(tmp_path / "state", **kwargs)
+
+
+def test_add_subticket_inherits_fields_and_is_idempotent(tmp_path: Path) -> None:
+    queue = TicketQueue(
+        tmp_path / "state", subtickets_per_split=2, split_depth=2,
+    )
+    parent = queue.add(
+        "parent", details="parent details", repo="/tmp/repo",
+        checks=["make test"], project_id="p1", start="now",
+        fields={"a": 1}, assumptions=["assume a"], priority="low",
+        kind="research", template="bug",
+    )
+    child_id = queue.add_subticket(
+        parent.id, "split:s1#0", "child", "child details",
+    )
+    child = queue.get(child_id)
+    assert child is not None
+    assert re.fullmatch(r"t-[0-9a-f]{8}", child.id)
+    assert child.parent_id == parent.id
+    assert child.depth == 1
+    assert child.priority == "high"
+    assert child.kind == "work"
+    assert child.template == "free"
+    assert child.fields == {}
+    assert child.assumptions == []
+    assert child.repo == parent.repo
+    assert child.checks == parent.checks
+    assert child.project_id == parent.project_id
+    assert child.start == "now"
+    assert child.state == "queued"
+    assert child.phase == "work"
+    assert child.title == "child"
+    assert child.details == "child details"
+    created = [
+        event for event in queue.events(child_id) if event.kind == "created"
+    ]
+    assert created[-1].data == {
+        "parent_id": parent.id, "key": "split:s1#0", "priority": "high",
+    }
+    again = queue.add_subticket(parent, "split:s1#0", "changed", "changed")
+    assert again == child_id
+    assert queue.get(child_id).title == "child"
+
+    auto_parent = queue.add("auto parent", start="auto")
+    auto_child = queue.add_subticket(auto_parent.id, "split:s2#0", "a", "d")
+    assert queue.get(auto_child).start == "auto"
+    hold_parent = queue.add("hold parent", start="hold")
+    hold_child = queue.add_subticket(hold_parent.id, "split:s3#0", "h", "d")
+    assert queue.get(hold_child).start == "auto"
+
+    with pytest.raises(ValueError):
+        queue.add_subticket("t-00000000", "split:x#0", "x", "")
+    with pytest.raises(ValueError):
+        queue.add_subticket(parent.id, "", "x", "")
+
+
+def test_subticket_limits_and_namespaces_are_independent(tmp_path: Path) -> None:
+    queue = TicketQueue(
+        tmp_path / "state", followups_per_ticket=2, followup_depth=1,
+        subtickets_per_split=2, split_depth=2,
+    )
+    parent = queue.add("parent")
+    queue.add_followup(parent.id, "fu-1", "f1", "")
+    queue.add_followup(parent.id, "fu-2", "f2", "")
+    with pytest.raises(ValueError):
+        queue.add_followup(parent.id, "fu-3", "f3", "")
+    first = queue.add_subticket(parent.id, "split:p#0", "s1", "")
+    second = queue.add_subticket(parent.id, "split:p#1", "s2", "")
+    with pytest.raises(ValueError):
+        queue.add_subticket(parent.id, "split:p#2", "s3", "")
+    assert queue.add_subticket(parent.id, "split:p#0", "dup", "") == first
+    assert queue.add_subticket(parent.id, "split:p#1", "dup", "") == second
+
+    other = queue.add("other")
+    queue.add_subticket(other.id, "split:o#0", "o1", "")
+    queue.add_subticket(other.id, "split:o#1", "o2", "")
+    queue.add_followup(other.id, "fu-o-1", "fo1", "")
+    queue.add_followup(other.id, "fu-o-2", "fo2", "")
+    with pytest.raises(ValueError):
+        queue.add_followup(other.id, "fu-o-3", "fo3", "")
+
+
+def test_subticket_depth_limit(tmp_path: Path) -> None:
+    queue = TicketQueue(tmp_path / "state", split_depth=2)
+    root = queue.add("root")
+    child = queue.add_subticket(root.id, "split:r#0", "child", "")
+    grandchild = queue.add_subticket(child, "split:r#1", "grandchild", "")
+    assert queue.get(child).depth == 1
+    assert queue.get(grandchild).depth == 2
+    with pytest.raises(ValueError):
+        queue.add_subticket(grandchild, "split:r#2", "great grandchild", "")
+
+    shallow = TicketQueue(tmp_path / "shallow", split_depth=0)
+    shallow_root = shallow.add("root")
+    with pytest.raises(ValueError):
+        shallow.add_subticket(shallow_root.id, "split:r#0", "child", "")
+
+
+def test_verify_children_matches_only_own_children(tmp_path: Path) -> None:
+    queue = TicketQueue(tmp_path / "state")
+    first = queue.add("first")
+    second = queue.add("second")
+    a = queue.add_subticket(first.id, "split:a#0", "a", "")
+    b = queue.add_subticket(first.id, "split:a#1", "b", "")
+    c = queue.add_subticket(second.id, "split:b#0", "c", "")
+    assert queue.verify_children(first.id, [a, b, c, "t-00000000"]) == {a, b}
+    assert queue.verify_children(first.id, [a, a, b]) == {a, b}
+    assert queue.verify_children(first.id, []) == set()
+    assert queue.verify_children(second.id, [a, c]) == {c}
+
+
+def test_request_split_queues_subdivide_phase_and_is_guarded(
+    tmp_path: Path,
+) -> None:
+    queue = TicketQueue(tmp_path / "state")
+    ticket = queue.add("split me", start="now")
+    queue.set_pipeline_hash(ticket.id, "hash-old")
+    with queue.claim() as claim:
+        assert claim.ticket.id == ticket.id
+        assert claim.ticket.generation == 0
+        assert claim.ticket.phase == "work"
+        claim.request_split("too big for one run")
+        after = queue.get(ticket.id)
+        assert after is not None
+        assert after.state == "queued"
+        assert after.phase == "subdivide"
+        assert after.generation == 1
+        assert after.pipeline_hash is None
+        assert after.result == {
+            "status": "split_requested", "reason": "too big for one run",
+        }
+        assert after.start == "now"
+        events = queue.events(ticket.id)
+        assert events[-1].kind == "split_requested"
+        assert events[-1].data == {
+            "reason": "too big for one run", "generation": 1,
+        }
+        with pytest.raises(StateError):
+            claim.request_split("again")
+
+    with queue.claim() as reclaim:
+        assert reclaim.ticket.id == ticket.id
+        assert reclaim.ticket.phase == "subdivide"
+        assert reclaim.ticket.generation == 1
+        reclaim.release("later")
+    assert queue.get(ticket.id).phase == "subdivide"
+    assert queue.get(ticket.id).generation == 1
+
+
+def test_request_split_flips_to_cancelled_when_cancel_requested(
+    tmp_path: Path,
+) -> None:
+    queue = TicketQueue(tmp_path / "state")
+    ticket = queue.add("cancel me", start="now")
+    claim = queue.claim()
+    assert claim is not None
+    assert claim.ticket.id == ticket.id
+    queue.cancel(ticket.id)
+    assert queue.get(ticket.id).cancel_requested is True
+    claim.request_split("too big")
+    after = queue.get(ticket.id)
+    assert after is not None
+    assert after.state == "cancelled"
+    assert after.phase == "work"
+    assert after.generation == 0
+    assert after.result is None
+    assert after.error is None
+    assert after.start == "auto"
+    assert after.cancel_requested is False
+    assert queue.events(ticket.id)[-1].kind == "cancelled"
+    assert all(
+        event.kind != "split_requested" for event in queue.events(ticket.id)
+    )
+
+
+def test_claim_split_is_terminal_with_event_and_resets(tmp_path: Path) -> None:
+    queue = TicketQueue(tmp_path / "state")
+    ticket = queue.add("terminal", start="now")
+    claim = queue.claim()
+    assert claim is not None
+    assert claim.ticket.id == ticket.id
+    result = {
+        "status": "split",
+        "reason": "two parts",
+        "children": [
+            {"id": "t-11111111", "title": "one"},
+            {"id": "t-22222222", "title": "two"},
+        ],
+    }
+    claim.split(result)
+    after = queue.get(ticket.id)
+    assert after is not None
+    assert after.state == "split"
+    assert after.result == result
+    assert after.error is None
+    assert after.start == "auto"
+    assert after.crashes == 0
+    assert after.waits == 0
+    assert after.retry_requested is False
+    events = queue.events(ticket.id)
+    assert events[-1].kind == "split"
+    assert events[-1].data == {
+        "children": result["children"], "reason": "two parts",
+    }
+    assert [item.id for item in queue.list(state="split")] == [ticket.id]
+    with pytest.raises(StateError):
+        claim.split(result)
+    with pytest.raises(StateError):
+        queue.retry(ticket.id)
+    with pytest.raises(StateError):
+        queue.cancel(ticket.id)
+    with pytest.raises(StateError):
+        queue.answer(ticket.id, "nope")
+
+
+def test_state_and_phase_checks_accept_split_only(tmp_path: Path) -> None:
+    queue = TicketQueue(tmp_path / "state")
+    ticket = queue.add("checks")
+    with queue.transaction() as conn:
+        with pytest.raises(sqlite3.IntegrityError):
+            conn.execute(
+                "UPDATE tickets SET state = 'bogus' WHERE id = ?", (ticket.id,),
+            )
+        with pytest.raises(sqlite3.IntegrityError):
+            conn.execute(
+                "UPDATE tickets SET phase = 'bogus' WHERE id = ?", (ticket.id,),
+            )
+        conn.execute(
+            "UPDATE tickets SET state = 'split' WHERE id = ?", (ticket.id,),
+        )
+        conn.execute(
+            "UPDATE tickets SET phase = 'subdivide' WHERE id = ?", (ticket.id,),
+        )
+        row = conn.execute(
+            "SELECT state, phase FROM tickets WHERE id = ?", (ticket.id,),
+        ).fetchone()
+        assert (row["state"], row["phase"]) == ("split", "subdivide")

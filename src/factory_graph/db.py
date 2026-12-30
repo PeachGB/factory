@@ -10,7 +10,7 @@ from pathlib import Path
 from typing import Iterator
 
 _LOCK_TIMEOUT_MS = 30000
-SCHEMA_VERSION = 1
+SCHEMA_VERSION = 2
 
 # Version 0: the schema of queue.py at commit bf754ef.
 _SCHEMA_V0 = """
@@ -195,6 +195,72 @@ CREATE TABLE merges (
 PRAGMA user_version = 1;
 """
 
+# Migration v1 -> v2: terminal state 'split' and the subdivide phase. The column
+# list below was derived from PRAGMA table_info(tickets) on a real v1 database.
+# v2 rebuilds the tickets table because SQLite cannot alter a CHECK constraint.
+_MIGRATION_V2 = """
+-- v2: terminal state 'split' and the subdivide phase
+CREATE TABLE tickets_v2 (
+    id TEXT PRIMARY KEY,
+    title TEXT NOT NULL,
+    details TEXT NOT NULL DEFAULT '',
+    repo TEXT,
+    project_id TEXT,
+    priority TEXT NOT NULL DEFAULT 'normal'
+        CHECK (priority IN ('high', 'normal', 'low')),
+    state TEXT NOT NULL DEFAULT 'queued'
+        CHECK (state IN ('queued', 'running', 'needs_you', 'failed', 'done', 'cancelled', 'split')),
+    kind TEXT NOT NULL DEFAULT 'work' CHECK (kind IN ('work', 'research', 'merge')),
+    template TEXT NOT NULL DEFAULT 'free'
+        CHECK (template IN ('free', 'feature', 'bug', 'refactor', 'research')),
+    fields_json TEXT NOT NULL DEFAULT '{}',
+    assumptions_json TEXT NOT NULL DEFAULT '[]',
+    checks_json TEXT NOT NULL DEFAULT '[]',
+    parent_id TEXT,
+    depth INTEGER NOT NULL DEFAULT 0,
+    dedupe_key TEXT,
+    client_key TEXT,
+    created_at TEXT NOT NULL,
+    updated_at TEXT NOT NULL,
+    attempts INTEGER NOT NULL DEFAULT 0,
+    cancel_requested INTEGER NOT NULL DEFAULT 0,
+    question_json TEXT,
+    answer_json TEXT,
+    error TEXT,
+    result_json TEXT,
+    generation INTEGER NOT NULL DEFAULT 0,
+    crashes INTEGER NOT NULL DEFAULT 0,
+    waits INTEGER NOT NULL DEFAULT 0,
+    not_before TEXT,
+    retry_requested INTEGER NOT NULL DEFAULT 0,
+    start TEXT NOT NULL DEFAULT 'auto' CHECK (start IN ('auto', 'now', 'hold')),
+    pipeline_hash TEXT,
+    stage TEXT,
+    phase TEXT NOT NULL DEFAULT 'work' CHECK (phase IN ('work', 'subdivide'))
+) STRICT;
+INSERT INTO tickets_v2(
+    id, title, details, repo, project_id, priority, state, kind, template,
+    fields_json, assumptions_json, checks_json, parent_id, depth, dedupe_key,
+    client_key, created_at, updated_at, attempts, cancel_requested,
+    question_json, answer_json, error, result_json, generation, crashes,
+    waits, not_before, retry_requested, start, pipeline_hash, stage
+) SELECT
+    id, title, details, repo, project_id, priority, state, kind, template,
+    fields_json, assumptions_json, checks_json, parent_id, depth, dedupe_key,
+    client_key, created_at, updated_at, attempts, cancel_requested,
+    question_json, answer_json, error, result_json, generation, crashes,
+    waits, not_before, retry_requested, start, pipeline_hash, stage
+FROM tickets;
+DROP TABLE tickets;
+ALTER TABLE tickets_v2 RENAME TO tickets;
+CREATE UNIQUE INDEX idx_tickets_parent_dedupe ON tickets(parent_id, dedupe_key)
+    WHERE parent_id IS NOT NULL AND dedupe_key IS NOT NULL;
+CREATE UNIQUE INDEX idx_tickets_client_key ON tickets(client_key) WHERE client_key IS NOT NULL;
+CREATE INDEX idx_tickets_project ON tickets(project_id, state);
+CREATE INDEX idx_tickets_children ON tickets(parent_id, state) WHERE parent_id IS NOT NULL;
+PRAGMA user_version = 2;
+"""
+
 
 class DatabaseError(Exception):
     """The database cannot be opened at this schema version."""
@@ -258,15 +324,15 @@ def _statements(script: str) -> list[str]:
     return statements
 
 
-def _backup_v0(conn: sqlite3.Connection, state_dir: Path) -> Path:
+def _backup(conn: sqlite3.Connection, state_dir: Path, version: int) -> Path:
     backups = state_dir / "backups"
     backups.mkdir(mode=0o700, parents=True, exist_ok=True)
     os.chmod(backups, 0o700)
     stamp = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%S%fZ")
-    destination = backups / f"queue-v0-{stamp}.db"
+    destination = backups / f"queue-v{version}-{stamp}.db"
     counter = 1
     while destination.exists():
-        destination = backups / f"queue-v0-{stamp}-{counter}.db"
+        destination = backups / f"queue-v{version}-{stamp}-{counter}.db"
         counter += 1
     fd = os.open(destination, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600)
     os.close(fd)
@@ -394,13 +460,18 @@ def open(path: str | Path) -> sqlite3.Connection:
                     "SELECT COUNT(*) FROM sqlite_master "
                     "WHERE type = 'table' AND name NOT LIKE 'sqlite_%'",
                 ).fetchone()[0] == 0
-                if not fresh:
-                    _backup_v0(conn, state_dir)
-                    _ensure_retry_column(conn)
-                scripts = [_MIGRATION_V1]
                 if fresh:
-                    scripts.insert(0, _SCHEMA_V0)
-                _run_in_transaction(conn, scripts)
+                    _run_in_transaction(conn, [_SCHEMA_V0, _MIGRATION_V1, _MIGRATION_V2])
+                    version = SCHEMA_VERSION
+                else:
+                    _backup(conn, state_dir, 0)
+                    _ensure_retry_column(conn)
+                    _run_in_transaction(conn, [_MIGRATION_V1])
+                    version = 1
+            if version == 1:
+                _backup(conn, state_dir, 1)
+                _run_in_transaction(conn, [_MIGRATION_V2])
+                version = 2
             elif version == SCHEMA_VERSION:
                 _ensure_retry_column(conn)
             _ensure_thread_model_column(conn)

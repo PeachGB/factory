@@ -17,7 +17,7 @@ from typing import Any, Iterator
 from .db import connect as _db_connect, now as _now, open as _db_open, state_init_lock
 
 PRIORITIES = ("high", "normal", "low")
-STATES = ("queued", "running", "needs_you", "failed", "done", "cancelled")
+STATES = ("queued", "running", "needs_you", "failed", "done", "cancelled", "split")
 KINDS = ("work", "research", "merge")
 TEMPLATES = ("free", "feature", "bug", "refactor", "research")
 STARTS = ("auto", "now", "hold")
@@ -39,7 +39,7 @@ _FIELD_COLUMNS = {
     "cancel_requested", "question_json", "answer_json", "error", "result_json",
     "generation", "crashes", "waits", "not_before", "retry_requested",
     "kind", "template", "fields_json", "assumptions_json", "start",
-    "pipeline_hash", "stage", "client_key",
+    "pipeline_hash", "stage", "client_key", "phase",
 }
 _JSON_FIELDS = {
     "checks": "checks_json",
@@ -115,6 +115,7 @@ class Ticket:
     pipeline_hash: str | None = None
     stage: str | None = None
     client_key: str | None = None
+    phase: str = "work"
 
     def __str__(self) -> str:
         return self.id
@@ -203,8 +204,13 @@ class TicketQueue:
         followups_per_ticket: int = 5,
         followup_depth: int = 1,
         crash_claims: int = 3,
+        subtickets_per_split: int = 4,
+        split_depth: int = 2,
     ) -> None:
-        if followups_per_ticket < 0 or followup_depth < 0 or crash_claims < 0:
+        if (
+            followups_per_ticket < 0 or followup_depth < 0 or crash_claims < 0
+            or subtickets_per_split < 0 or split_depth < 0
+        ):
             raise ValueError("queue limits must be non-negative")
         self.state_dir = Path(state_dir)
         self.state_dir.mkdir(mode=0o700, parents=True, exist_ok=True)
@@ -216,6 +222,8 @@ class TicketQueue:
         self.followups_per_ticket = followups_per_ticket
         self.followup_depth = followup_depth
         self.crash_claims = crash_claims
+        self.subtickets_per_split = subtickets_per_split
+        self.split_depth = split_depth
         self._init_db()
 
     def _init_db(self) -> None:
@@ -275,6 +283,7 @@ class TicketQueue:
             pipeline_hash=row["pipeline_hash"],
             stage=row["stage"],
             client_key=row["client_key"],
+            phase=row["phase"],
         )
 
     def _row_to_event(self, row: sqlite3.Row) -> Event:
@@ -615,10 +624,10 @@ class TicketQueue:
                 created_at, updated_at, attempts, cancel_requested,
                 question_json, answer_json, error, result_json,
                 generation, crashes, waits, not_before, retry_requested,
-                pipeline_hash, stage
+                pipeline_hash, stage, phase
             ) VALUES (?, ?, ?, ?, ?, ?, 'queued', ?, ?, ?, ?, ?, ?, NULL,
                       0, NULL, ?, ?, ?, 0, 0, NULL, NULL, NULL, NULL,
-                      0, 0, 0, NULL, 0, NULL, NULL)
+                      0, 0, 0, NULL, 0, NULL, NULL, 'work')
             """,
             (
                 ticket_id, title, details, repo, project_id, priority, start,
@@ -705,10 +714,11 @@ class TicketQueue:
                 raise ValueError(
                     f"follow-up depth {depth} exceeds limit {self.followup_depth}",
                 )
-            # Change tickets share parent_id but are not follow-ups.
+            # Change tickets and subtickets share parent_id but are not follow-ups.
             count = conn.execute(
                 "SELECT COUNT(*) FROM tickets WHERE parent_id = ? "
-                "AND (dedupe_key IS NULL OR dedupe_key NOT LIKE 'change:%')",
+                "AND (dedupe_key IS NULL OR (dedupe_key NOT LIKE 'change:%' "
+                "AND dedupe_key NOT LIKE 'split:%'))",
                 (parent,),
             ).fetchone()[0]
             if count >= self.followups_per_ticket:
@@ -738,6 +748,80 @@ class TicketQueue:
                 {"parent_id": parent, "key": key, "priority": "low"},
             )
             return ticket_id
+
+    def add_subticket(
+        self, parent: str | Ticket, key: str, title: str, details: str,
+    ) -> str:
+        if not key:
+            raise ValueError("subticket key must not be empty")
+        parent = _ticket_id(parent)
+        with self._connect(immediate=True) as conn:
+            parent_row = conn.execute(
+                "SELECT * FROM tickets WHERE id = ?", (parent,),
+            ).fetchone()
+            if parent_row is None:
+                raise ValueError(f"unknown parent ticket: {parent}")
+            existing = conn.execute(
+                "SELECT id FROM tickets WHERE parent_id = ? AND dedupe_key = ?",
+                (parent, key),
+            ).fetchone()
+            if existing is not None:
+                return existing["id"]
+            depth = parent_row["depth"] + 1
+            if depth > self.split_depth:
+                raise ValueError(
+                    f"subticket depth {depth} exceeds limit {self.split_depth}",
+                )
+            count = conn.execute(
+                "SELECT COUNT(*) FROM tickets WHERE parent_id = ? "
+                "AND dedupe_key LIKE 'split:%'",
+                (parent,),
+            ).fetchone()[0]
+            if count >= self.subtickets_per_split:
+                raise ValueError(
+                    f"subticket limit {self.subtickets_per_split} reached for {parent}",
+                )
+            ticket_id = self._new_id(conn)
+            now = _now()
+            start = "now" if parent_row["start"] == "now" else "auto"
+            conn.execute(
+                """
+                INSERT INTO tickets(
+                    id, title, details, repo, project_id, priority, state,
+                    start, kind, template, fields_json, assumptions_json,
+                    checks_json, parent_id, depth, dedupe_key, client_key,
+                    created_at, updated_at, attempts, cancel_requested,
+                    question_json, answer_json, error, result_json,
+                    generation, crashes, waits, not_before, retry_requested,
+                    pipeline_hash, stage, phase
+                ) VALUES (?, ?, ?, ?, ?, 'high', 'queued', ?, 'work', 'free',
+                          '{}', '[]', ?, ?, ?, ?, NULL, ?, ?, 0, 0, NULL, NULL,
+                          NULL, NULL, 0, 0, 0, NULL, 0, NULL, NULL, 'work')
+                """,
+                (
+                    ticket_id, title, details, parent_row["repo"],
+                    parent_row["project_id"], start,
+                    parent_row["checks_json"], parent, depth, key, now, now,
+                ),
+            )
+            self._append_event(
+                conn, ticket_id, "created",
+                {"parent_id": parent, "key": key, "priority": "high"},
+            )
+            return ticket_id
+
+    def verify_children(self, ticket_id: str, ids: Sequence[str]) -> set[str]:
+        wanted = list(dict.fromkeys(str(item) for item in ids))
+        if not wanted:
+            return set()
+        placeholders = ", ".join("?" for _ in wanted)
+        with self._connect() as conn:
+            rows = conn.execute(
+                f"SELECT id FROM tickets WHERE id IN ({placeholders}) "
+                "AND parent_id = ?",
+                (*wanted, _ticket_id(ticket_id)),
+            ).fetchall()
+        return {str(row["id"]) for row in rows}
 
     def _mutate(self, ticket_id: str, from_states: Iterable[str], to_state: str,
                 event_kind: str, event_data: dict[str, Any] | None = None,
@@ -1750,7 +1834,8 @@ class Claim:
 
     def _finish(
         self, to_state: str, event_kind: str,
-        event_data: dict[str, Any] | None = None, **fields: Any,
+        event_data: dict[str, Any] | None = None, *,
+        cancel_fields: dict[str, Any] | None = None, **fields: Any,
     ) -> None:
         self._ensure_active()
         with self._queue._connect(immediate=True) as conn:
@@ -1773,6 +1858,7 @@ class Claim:
                         "start": "auto",
                         "not_before": None,
                         "cancel_requested": False,
+                        **(cancel_fields or {}),
                     }
             self._queue._transition(
                 self._ticket.id, ("running",), to_state, conn=conn, **fields,
@@ -1787,6 +1873,30 @@ class Claim:
         self._finish(
             "done", "done", {"result": result}, result=result, error=None,
             crashes=0, waits=0, retry_requested=False, start="auto",
+        )
+
+    def request_split(self, reason: str) -> None:
+        generation = self._ticket.generation
+        next_generation = generation + 1
+        self._finish(
+            "queued", "split_requested",
+            {"reason": reason, "generation": next_generation},
+            phase="subdivide", generation=next_generation, pipeline_hash=None,
+            result={"status": "split_requested", "reason": reason},
+            cancel_fields={
+                "phase": self._ticket.phase,
+                "generation": generation,
+                "pipeline_hash": self._ticket.pipeline_hash,
+            },
+        )
+
+    def split(self, result: Any) -> None:
+        data = result if isinstance(result, dict) else {}
+        self._finish(
+            "split", "split",
+            {"children": data.get("children"), "reason": data.get("reason")},
+            result=result, error=None, crashes=0, waits=0,
+            retry_requested=False, start="auto",
         )
 
     def needs_you(self, question: dict[str, Any], result: Any = None) -> None:

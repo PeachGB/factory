@@ -151,6 +151,8 @@ def test_defaults_shape_roles_providers_and_new_settings(tmp_path: Path) -> None
         max_diff_chars=200000,
         crash_claims=3,
         limit_waits=24,
+        subtickets_per_split=4,
+        split_depth=2,
     )
     assert cfg.git.integration_branch == "dev"
     assert cfg.repos == {}

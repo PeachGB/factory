@@ -120,6 +120,8 @@ class Worker:
                     config.limits.followups_per_ticket,
                     config.limits.followup_depth,
                     crash_claims=config.limits.crash_claims,
+                    subtickets_per_split=config.limits.subtickets_per_split,
+                    split_depth=config.limits.split_depth,
                 )
             )
         else:
@@ -128,6 +130,8 @@ class Worker:
                 config.limits.followups_per_ticket,
                 config.limits.followup_depth,
                 crash_claims=config.limits.crash_claims,
+                subtickets_per_split=config.limits.subtickets_per_split,
+                split_depth=config.limits.split_depth,
             )
             self.app = App(
                 config,

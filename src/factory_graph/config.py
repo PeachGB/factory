@@ -63,6 +63,7 @@ _SANDBOX_SETTINGS = {"network", "extra_ro_paths", "command_timeout_s", "max_outp
 _LIMIT_KEYS = {
     "build_rounds", "conflict_rounds", "followups_per_ticket", "followup_depth",
     "max_diff_chars", "crash_claims", "limit_waits",
+    "subtickets_per_split", "split_depth",
 }
 _HARNESS_KEYS = {"max_handovers", "limit_cooldown_s", "max_turn_continuations"}
 _SERVICE_KEYS = {"max_parallel", "event_days", "notify"}
@@ -145,6 +146,8 @@ class Limits:
     max_diff_chars: int = 200000
     crash_claims: int = 3
     limit_waits: int = 24
+    subtickets_per_split: int = 4
+    split_depth: int = 2
 
 
 @dataclass(frozen=True)
@@ -725,6 +728,7 @@ def _parse_limits(value: Any) -> Limits:
     allowed = {
         "build_rounds", "conflict_rounds", "followups_per_ticket", "followup_depth",
         "max_diff_chars", "crash_claims", "limit_waits",
+        "subtickets_per_split", "split_depth",
     }
     _reject_unknown(table, allowed, "limits")
     return Limits(
@@ -753,6 +757,14 @@ def _parse_limits(value: Any) -> Limits:
         limit_waits=_expect_int(
             _require_key(table, "limit_waits", "limits"),
             "limits.limit_waits", minimum=0,
+        ),
+        subtickets_per_split=_expect_int(
+            _require_key(table, "subtickets_per_split", "limits"),
+            "limits.subtickets_per_split", minimum=0,
+        ),
+        split_depth=_expect_int(
+            _require_key(table, "split_depth", "limits"),
+            "limits.split_depth", minimum=0,
         ),
     )
 

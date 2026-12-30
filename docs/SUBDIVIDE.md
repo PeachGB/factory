@@ -597,8 +597,9 @@ with its final continuation count.
 
 When the bound is exhausted, the final TURNS flows into the node's failure path:
 `_role_failed_updates` renders it as "`<role>` hit the turn limit: max turns exceeded (N turns, C
-continuations). Suggested answer: retry (runs again in a fresh session) or abandon." — the standard
-retry ask; the suggested answer bumps `attempts`, giving a fresh session and a fresh turn budget.
+continuations). Suggested answer: retry or abandon." — the standard retry ask (the shorter
+wording the TURNS branch actually renders); answering retry bumps `attempts`, giving a fresh
+session and a fresh turn budget.
 `_RUN_STATE` maps a final TURNS to `"failed"` with that error, so the `runs` table needs no schema
 change; `run_started` is called before each continuation, so a run with C continuations shows
 `resumes = C` on its single row (one insert plus C re-entries, the column's existing semantics for
@@ -618,7 +619,7 @@ a user answering "try splitting it" sends the lead a hint to split — free, no 
 
 ```toml
 [harness]
-max_turn_continuations = 2     # per role run; 0 restores today's fail-at-max-turns behaviour
+max_turn_continuations = 2     # per role run; 0: the ask runs on the first TURNS, as today
 ```
 
 `HarnessConfig` gains the field; `_HARNESS_KEYS` and the settable settings paths gain the key;
@@ -736,7 +737,7 @@ Every new limit, its default and its test:
 
 | Key | Default | Test |
 |---|---|---|
-| `harness.max_turn_continuations` | 2 | scripted harness returns TURNS twice then OK: one run row, `resumes = 3`, ok, `continuations[role] = 2`; three TURNS → the retry ask names turns and continuations; `0` → the ask on the first TURNS |
+| `harness.max_turn_continuations` | 2 | scripted harness returns TURNS twice then OK: one run row with `resumes = 2` (three `run_started` calls, the column counts re-entries) and `continuations[session_id] = 2`; three TURNS → the retry ask names turns and continuations; `0` → the ask on the first TURNS |
 | `limits.subtickets_per_split` | 4 | the splitter returns 5 → retry ask (invalid output); 4 → four children; a fifth `add_subticket` call on the same parent → ValueError |
 | `limits.split_depth` | 2 | a depth-2 ticket's lead plan carries split → ask `split_depth`; `add_subticket` at depth 3 → ValueError; depth-1 and depth-2 splits succeed |
 
@@ -915,7 +916,11 @@ except `worker.py`/`supervise.py` constructor lines in S1 — keep those lines w
   proves expensive, `[roles.splitter]` is user-configurable without code.
 - **Turn continuations multiply a run's budget** by up to `1 + max_turn_continuations` (3x turns
   and wall clock at the default). That is the intended trade (D6); the default is 2, configurable,
-  and 0 restores today's behaviour exactly.
+  and 0 sends the first TURNS to the ask as today. Three small deltas remain at 0 (lead decision,
+  intended): the state run row says `turns`, the ask names the turn limit, and — deliberately —
+  a TURNS result is never stored as a session's result (the rule for LIMIT and TIMEOUT), so a
+  crash in the narrow window before the ask re-runs the role once with a handoff instead of
+  replaying a cached failure.
 - **Assumption** (verified in code, re-check at implementation): nothing foreign-keys `tickets`, so
   the rebuild in §3.1 is safe; `add_followup`'s count query is the only place that must learn the
   `split:` prefix; the Claude Code max-turns subtype string must be confirmed on the installed

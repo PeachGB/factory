@@ -691,7 +691,7 @@ def test_old_database_gains_requests_table_and_schema_version(tmp_path: Path) ->
         conn.executescript(db._MIGRATION_V1)
     conn = db.open(path)
     try:
-        assert conn.execute("PRAGMA user_version").fetchone()[0] == 1
+        assert conn.execute("PRAGMA user_version").fetchone()[0] == db.SCHEMA_VERSION
         columns = [
             str(row[1]) for row in conn.execute("PRAGMA table_info(requests)")
         ]
