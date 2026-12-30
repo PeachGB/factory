@@ -72,8 +72,15 @@ def _bundle(ticket: Ticket, project: ProjectDoc, queue: TicketQueue, docs: DocSt
         if body is None:
             raise AssignmentError(f"the pipeline {ticket.pipeline_hash[:12]} of this ticket is gone")
         return ticket.pipeline_hash, body
-    wanted = {"work": project.pipeline, "research": project.research_pipeline, "merge": project.devops_pipeline}
-    digest, body = docs.bundle_for(wanted[ticket.kind])
+    if ticket.phase == "subdivide":
+        wanted = project.subdivide_pipeline
+    else:
+        wanted = {
+            "work": project.pipeline,
+            "research": project.research_pipeline,
+            "merge": project.devops_pipeline,
+        }[ticket.kind]
+    digest, body = docs.bundle_for(wanted)
     queue.put_document(digest, body)
     queue.set_pipeline_hash(ticket.id, digest)
     return digest, body

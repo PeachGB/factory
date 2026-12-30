@@ -167,8 +167,18 @@ def test_defaults_shape_roles_providers_and_new_settings(tmp_path: Path) -> None
     assert cfg.repos == {}
     assert cfg.service == ServiceConfig(max_parallel=2, event_days=30, notify=True)
     assert cfg.default_pipelines == DefaultPipelines(
-        work="default", research="research", merge="devops",
+        work="default", research="research", merge="devops", subdivide="subdivide",
     )
+
+
+def test_default_pipelines_subdivide_defaults_and_overrides(tmp_path: Path) -> None:
+    assert load(None, _env(tmp_path)).default_pipelines.subdivide == "subdivide"
+    cfg = _load_text(tmp_path, '[default_pipelines]\nsubdivide = "mine"\n')
+    assert cfg.default_pipelines.subdivide == "mine"
+    assert cfg.default_pipelines.work == "default"
+    snapshot = load_settings(tmp_path / "user.toml", _env(tmp_path))
+    assert snapshot.defaults["default_pipelines"]["subdivide"] == "subdivide"
+    assert snapshot.values["default_pipelines"]["subdivide"] == "mine"
 
 
 def test_deep_merge_overrides_and_list_replacement(tmp_path: Path) -> None:
@@ -396,6 +406,7 @@ models = ["claude-code/sonnet"]
         ('[service]\nnotify = "yes"\n', "service.notify"),
         ("[service]\nunknown = 1\n", "service.unknown"),
         ('[default_pipelines]\nwork = ""\n', "default_pipelines.work"),
+        ('[default_pipelines]\nsubdivide = ""\n', "default_pipelines.subdivide"),
         ("[default_pipelines]\nunknown = 1\n", "default_pipelines.unknown"),
         ('[harnesses]\ncustom = "nocolon"\n', "harnesses.custom"),
         ('[sandbox]\nmode = "maybe"\n', "sandbox.mode"),
@@ -735,7 +746,7 @@ def test_settings_json_layer_defaults_then_settings_then_config(tmp_path: Path) 
     assert cfg.limits.conflict_rounds == 2
     assert cfg.service == ServiceConfig(max_parallel=4, event_days=30, notify=False)
     assert cfg.default_pipelines == DefaultPipelines(
-        work="custom", research="research", merge="devops",
+        work="custom", research="research", merge="devops", subdivide="subdivide",
     )
     assert cfg.sandbox.network is True
     assert cfg.sandbox.extra_ro_paths == ("~/.cargo/bin",)

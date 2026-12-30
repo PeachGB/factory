@@ -33,6 +33,7 @@ _PIPELINE_FIELDS = (
     ("pipeline", "work"),
     ("research_pipeline", "research"),
     ("devops_pipeline", "merge"),
+    ("subdivide_pipeline", "subdivide"),
 )
 
 
@@ -368,6 +369,7 @@ class ProjectStore:
             pipeline=defaults.work,
             research_pipeline=defaults.research,
             devops_pipeline=defaults.merge,
+            subdivide_pipeline=defaults.subdivide,
             try_command=None,
             try_network=False,
         )

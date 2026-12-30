@@ -69,7 +69,7 @@ _LIMIT_KEYS = {
 }
 _HARNESS_KEYS = {"max_handovers", "limit_cooldown_s", "max_turn_continuations"}
 _SERVICE_KEYS = {"max_parallel", "event_days", "notify"}
-_PIPELINE_KEYS = {"work", "research", "merge"}
+_PIPELINE_KEYS = {"work", "research", "merge", "subdivide"}
 
 
 class ConfigError(ValueError):
@@ -176,6 +176,7 @@ class DefaultPipelines:
     work: str = "default"
     research: str = "research"
     merge: str = "devops"
+    subdivide: str = "subdivide"
 
 
 @dataclass(frozen=True)
@@ -808,7 +809,7 @@ def _parse_default_pipelines(value: Any) -> DefaultPipelines:
             _require_key(table, key, "default_pipelines"),
             _join("default_pipelines", key),
         )
-        for key in ("work", "research", "merge")
+        for key in ("work", "research", "merge", "subdivide")
     }
     return DefaultPipelines(**values)
 

@@ -1,0 +1,15 @@
+{
+  "schema": 1,
+  "id": "subdivide",
+  "name": "Subdivisión",
+  "kind": "subdivide",
+  "limits": {"build_rounds": 1, "conflict_rounds": 0},
+  "layout": {},
+  "nodes": [
+    {"id": "split-plan", "type": "agent", "agent": "splitter", "optional": false},
+    {"id": "split", "type": "split"}
+  ],
+  "edges": [
+    {"from": "split-plan", "on": "ok", "to": "split"}
+  ]
+}

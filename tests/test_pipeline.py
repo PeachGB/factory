@@ -11,7 +11,7 @@ import pytest
 from factory_graph import agents as agents_module
 from factory_graph import config as config_module
 from factory_graph import pipeline
-from factory_graph.api.schema import ChecksNode, PipelineDoc
+from factory_graph.api.schema import ChecksNode, PipelineDoc, ProjectDoc, ProjectDocInput
 
 
 @pytest.fixture(scope="module")
@@ -80,6 +80,7 @@ def test_builtin_pipelines_validate_with_expected_names(builtin_agents) -> None:
         "default": ("Estándar", "work"),
         "devops": ("DevOps", "merge"),
         "research": ("Investigación", "research"),
+        "subdivide": ("Subdivisión", "subdivide"),
     }
     for name, (title, kind) in expected.items():
         doc = _doc(_raw(name))
@@ -156,6 +157,15 @@ def test_default_devops_and_research_compile(builtin_agents) -> None:
     assert research.writers == set()
     assert research.groups == {}
     assert research.must_accept == set()
+
+    subdivide = pipeline.compile(_doc(_raw("subdivide")), builtin_agents)
+    assert subdivide.entry == "split-plan"
+    assert subdivide.terminal == "split"
+    assert subdivide.fixer is None
+    assert subdivide.writers == set()
+    assert subdivide.groups == {}
+    assert subdivide.must_accept == set()
+    assert subdivide.roles == {"split-plan": "splitter"}
 
 
 def test_bundle_is_canonical_and_ignores_layout(builtin_agents) -> None:
@@ -410,6 +420,164 @@ def test_v11_condition_fields_and_availability(builtin_agents) -> None:
         ]
     )
     _assert_only_rule(raw, builtin_agents, "V11")
+
+
+def _subdivide_with_node(node: dict, edges: list[dict]) -> dict:
+    raw = _raw("subdivide")
+    _edge(raw, "split-plan", "ok")["to"] = node["id"]
+    raw["nodes"].append(node)
+    raw["edges"].extend(edges)
+    return raw
+
+
+def test_v2_subdivide_entry_is_the_only_splitter_agent(builtin_agents) -> None:
+    raw = _raw("subdivide")
+    raw["nodes"].insert(
+        1,
+        {"id": "product", "type": "agent", "agent": "product", "optional": False},
+    )
+    _edge(raw, "split-plan", "ok")["to"] = "product"
+    raw["edges"].append({"from": "product", "on": "ok", "to": "split"})
+    _assert_only_rule(raw, builtin_agents, "V2")
+
+    wrong_entry = _raw("subdivide")
+    _node(wrong_entry, "split-plan")["agent"] = "product"
+    issues = pipeline.validate(_doc(wrong_entry), builtin_agents)
+    assert _error_codes(issues) == {"V2"}
+    assert any("splitter" in issue.message for issue in _errors(issues))
+
+
+def test_v2_subdivide_has_a_single_split_terminal(builtin_agents) -> None:
+    two_splits = _raw("subdivide")
+    two_splits["nodes"].append({"id": "split2", "type": "split"})
+    _assert_only_rule(two_splits, builtin_agents, "V2")
+
+    missing = _raw("subdivide")
+    missing["nodes"] = [
+        node for node in missing["nodes"] if node["id"] != "split"
+    ]
+    missing["edges"] = []
+    issues = pipeline.validate(_doc(missing), builtin_agents)
+    assert "V2" in _error_codes(issues)
+    assert any(
+        issue.code == "V2" and "split" in issue.message
+        for issue in _errors(issues)
+    )
+
+
+def test_v4_subdivide_has_no_writer_checks_or_fixer(builtin_agents) -> None:
+    writer = _raw("subdivide")
+    writer["nodes"].insert(
+        1,
+        {"id": "builder", "type": "agent", "agent": "build", "optional": False},
+    )
+    _edge(writer, "split-plan", "ok")["to"] = "builder"
+    writer["edges"].append({"from": "builder", "on": "ok", "to": "split"})
+    issues = pipeline.validate(_doc(writer), builtin_agents)
+    assert {"V4"} <= _error_codes(issues)
+    assert any(
+        issue.code == "V4" and "escriban" in issue.message
+        for issue in _errors(issues)
+    )
+
+    checks = _subdivide_with_node(
+        {"id": "checks", "type": "checks"},
+        [
+            {"from": "checks", "on": "pass", "to": "split"},
+            {"from": "checks", "on": "fail", "to": "split"},
+        ],
+    )
+    _assert_only_rule(checks, builtin_agents, "V4")
+
+    fixed = _raw("subdivide")
+    fixed["fixer"] = "split-plan"
+    _assert_only_rule(fixed, builtin_agents, "V4")
+
+
+def test_v2_subdivide_excludes_nodes_of_other_kinds(builtin_agents) -> None:
+    question = _subdivide_with_node(
+        {"id": "which", "type": "question", "text": "Which?"},
+        [{"from": "which", "on": "answered", "to": "split"}],
+    )
+    _assert_only_rule(question, builtin_agents, "V2")
+
+    condition = _subdivide_with_node(
+        {
+            "id": "cond",
+            "type": "condition",
+            "test": {"field": "template", "op": "in", "value": ["feature"]},
+        },
+        [
+            {"from": "cond", "on": "yes", "to": "split"},
+            {"from": "cond", "on": "no", "to": "split"},
+        ],
+    )
+    _assert_only_rule(condition, builtin_agents, "V2")
+
+    approval = _subdivide_with_node(
+        {"id": "approve", "type": "approval"},
+        [
+            {"from": "approve", "on": "approved", "to": "split"},
+            {"from": "approve", "on": "rejected", "to": "split"},
+        ],
+    )
+    _assert_only_rule(approval, builtin_agents, "V2")
+
+    group = _subdivide_with_node(
+        {"id": "team", "type": "group", "label": "Team"},
+        [
+            {"from": "team", "on": "accept", "to": "split"},
+            {"from": "team", "on": "reject", "to": "split"},
+        ],
+    )
+    _assert_only_rule(group, builtin_agents, "V2")
+
+    merge = _subdivide_with_node(
+        {"id": "merge", "type": "merge"},
+        [
+            {"from": "merge", "on": "clean", "to": "split"},
+            {"from": "merge", "on": "conflict", "to": "split"},
+        ],
+    )
+    _assert_only_rule(merge, builtin_agents, "V2")
+
+    integrate = _subdivide_with_node(
+        {"id": "integrate", "type": "integrate"},
+        [{"from": "integrate", "on": "conflict", "to": "split"}],
+    )
+    _assert_only_rule(integrate, builtin_agents, "V2")
+
+    report = _raw("subdivide")
+    _node(report, "split")["type"] = "report"
+    issues = pipeline.validate(_doc(report), builtin_agents)
+    assert _error_codes(issues) == {"V2"}
+    assert any(
+        issue.code == "V2" and "report" in issue.message
+        for issue in _errors(issues)
+    )
+
+
+def test_project_doc_defaults_subdivide_pipeline() -> None:
+    raw = {
+        "schema": 1,
+        "id": "proj",
+        "name": "Proj",
+        "repo": "/tmp/proj",
+        "mode": "manual",
+        "checks": [],
+        "extra_ro_paths": [],
+        "integration_branch": "factory/integration",
+        "pipeline": "default",
+        "research_pipeline": "research",
+        "devops_pipeline": "devops",
+        "try_network": False,
+    }
+    doc = ProjectDoc.model_validate(raw)
+    assert doc.subdivide_pipeline == "subdivide"
+    given = ProjectDoc.model_validate({**raw, "subdivide_pipeline": "custom"})
+    assert given.subdivide_pipeline == "custom"
+    without_id = {key: value for key, value in raw.items() if key != "id"}
+    assert ProjectDocInput.model_validate(without_id).subdivide_pipeline == "subdivide"
 
 
 # --- property test over random documents -----------------------------------

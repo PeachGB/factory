@@ -70,7 +70,7 @@ ProposalKind = Literal[
     "project.update", "project.pause", "project.remove",
     "chat.set_model", "open",
 ]
-PipelineKind = Literal["work", "research", "merge"]
+PipelineKind = Literal["work", "research", "merge", "subdivide"]
 BaseRole = Literal[
     "lead", "product", "architect", "design", "build", "qa", "security",
     "release", "review", "chat", "intake", "splitter",
@@ -137,6 +137,7 @@ class ProjectDocInput(_Strict):
     pipeline: Id
     research_pipeline: Id
     devops_pipeline: Id
+    subdivide_pipeline: Id = "subdivide"
     try_command: str | None = None
     try_network: bool
 
@@ -440,10 +441,15 @@ class ReportNode(_Strict):
     type: Literal["report"]
 
 
+class SplitNode(_Strict):
+    id: NodeId
+    type: Literal["split"]
+
+
 PipelineNode = Annotated[
     Union[
         AgentNode, GroupNode, ChecksNode, QuestionNode, ApprovalNode,
-        ConditionNode, MergeNode, IntegrateNode, ReportNode,
+        ConditionNode, MergeNode, IntegrateNode, ReportNode, SplitNode,
     ],
     Field(discriminator="type"),
 ]
@@ -999,6 +1005,7 @@ class PipelineDefaults(_Strict):
     work: Id
     research: Id
     merge: Id
+    subdivide: Id
 
 
 class PipelineListResult(_Strict):

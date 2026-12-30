@@ -85,6 +85,7 @@ notify = true
 work = "default"
 research = "research"
 merge = "devops"
+subdivide = "subdivide"
 
 [sandbox]
 mode = "required"

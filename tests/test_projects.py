@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import json
 import os
 import stat
 import subprocess
@@ -155,6 +156,7 @@ def test_probe_repository_and_suggested_defaults(env: Env) -> None:
     assert suggested.pipeline == env.cfg.default_pipelines.work
     assert suggested.research_pipeline == env.cfg.default_pipelines.research
     assert suggested.devops_pipeline == env.cfg.default_pipelines.merge
+    assert suggested.subdivide_pipeline == env.cfg.default_pipelines.subdivide == "subdivide"
 
     (env.repo / "new.txt").write_text("dirty\n", encoding="utf-8")
     assert env.projects.probe(env.repo).dirty is True
@@ -273,6 +275,12 @@ def test_add_rules_and_validation(env: Env) -> None:
     with pytest.raises(Invalid) as exc:
         env.projects.add(_add_doc(env, _fresh_repo(env, "missing-pipe"), pipeline="does-not-exist"))
     assert any(issue.path == "pipeline" for issue in exc.value.issues)
+    with pytest.raises(Invalid) as exc:
+        env.projects.add(_add_doc(env, _fresh_repo(env, "subdivide-bad"), subdivide_pipeline="default"))
+    assert any(issue.path == "subdivide_pipeline" for issue in exc.value.issues)
+    with pytest.raises(Invalid) as exc:
+        env.projects.add(_add_doc(env, _fresh_repo(env, "subdivide-missing"), subdivide_pipeline="does-not-exist"))
+    assert any(issue.path == "subdivide_pipeline" for issue in exc.value.issues)
 
     with pytest.raises(Invalid) as exc:
         env.projects.add(
@@ -331,6 +339,63 @@ def test_add_rules_and_validation(env: Env) -> None:
             **_add_doc(env, _fresh_repo(env, "extra-field")),
             "unexpected": 1,
         })
+
+
+def test_old_project_document_without_subdivide_pipeline_loads(env: Env) -> None:
+    added = _add(env)
+    path = env.config_dir / "projects" / f"{added.doc.id}.json"
+    raw = json.loads(path.read_text(encoding="utf-8"))
+    raw.pop("subdivide_pipeline")
+    path.write_text(json.dumps(raw), encoding="utf-8")
+    loaded = env.projects.get(added.doc.id)
+    assert loaded.issues == []
+    assert loaded.doc.subdivide_pipeline == "subdivide"
+    assert loaded.doc.pipeline == added.doc.pipeline
+    assert loaded.doc.research_pipeline == added.doc.research_pipeline
+    assert loaded.doc.devops_pipeline == added.doc.devops_pipeline
+
+
+def test_assignment_resolves_subdivide_pipeline_by_phase(env: Env) -> None:
+    from factory_graph.assignment import assign
+    from factory_graph.queue import TicketQueue
+
+    added = _add(env)
+    builtin = env.store.get_pipeline("subdivide")[0]
+    custom = builtin.model_copy(update={"id": "split-mine", "name": "Split mine"})
+    env.store.save_pipeline(custom)
+    current = env.projects.get(added.doc.id)
+    updated = env.projects.update(
+        current.doc.model_copy(update={"subdivide_pipeline": "split-mine"}),
+        current.hash,
+    )
+    queue = TicketQueue(env.state)
+    split_ticket = queue.add(
+        "split me", repo=str(env.repo), project_id=updated.doc.id, start="now",
+    )
+    with queue.transaction() as conn:
+        conn.execute(
+            "UPDATE tickets SET phase = 'subdivide' WHERE id = ?", (split_ticket.id,),
+        )
+    split_ticket = queue.get(split_ticket.id)
+    assert split_ticket is not None and split_ticket.phase == "subdivide"
+    assignment = assign(
+        split_ticket, updated.doc, config=env.cfg, queue=queue, docs=env.store,
+    )
+    assert assignment.pipeline.doc.id == "split-mine"
+    assert assignment.pipeline.doc.kind == "subdivide"
+    assert assignment.pipeline.entry == "split-plan"
+    assert assignment.pipeline.terminal == "split"
+    frozen = queue.get(split_ticket.id)
+    assert frozen is not None and frozen.pipeline_hash == assignment.pipeline_hash
+
+    work_ticket = queue.add(
+        "work", repo=str(env.repo), project_id=updated.doc.id, start="now",
+    )
+    work_assignment = assign(
+        work_ticket, updated.doc, config=env.cfg, queue=queue, docs=env.store,
+    )
+    assert work_assignment.pipeline.doc.id == updated.doc.pipeline
+    assert work_assignment.pipeline.doc.kind == "work"
 
 
 def test_update_rules_conflict_repo_and_worktrees(env: Env) -> None:

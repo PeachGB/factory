@@ -841,6 +841,7 @@ export interface PinnedErrorData {
 export interface PipelineDefaults {
   merge: string;
   research: string;
+  subdivide: string;
   work: string;
 }
 
@@ -855,11 +856,11 @@ export interface PipelineDoc {
   edges: Edge[];
   fixer?: string | null;
   id: string;
-  kind: "work" | "research" | "merge";
+  kind: "work" | "research" | "merge" | "subdivide";
   layout: Record<string, Point>;
   limits: PipelineLimits;
   name: string;
-  nodes: (AgentNode | GroupNode | ChecksNode | QuestionNode | ApprovalNode | ConditionNode | MergeNode | IntegrateNode | ReportNode)[];
+  nodes: (AgentNode | GroupNode | ChecksNode | QuestionNode | ApprovalNode | ConditionNode | MergeNode | IntegrateNode | ReportNode | SplitNode)[];
   schema: 1;
 }
 
@@ -894,7 +895,7 @@ export interface PipelineRow {
   hash: string;
   id: string;
   issues: Issue[];
-  kind: "work" | "research" | "merge";
+  kind: "work" | "research" | "merge" | "subdivide";
   modified: boolean;
   name: string;
 }
@@ -911,7 +912,7 @@ export interface PipelineSaveResult {
 
 export interface PipelineSetDefaultParams {
   id: string;
-  kind: "work" | "research" | "merge";
+  kind: "work" | "research" | "merge" | "subdivide";
 }
 
 export interface PipelineSetDefaultResult {
@@ -990,6 +991,7 @@ export interface ProjectDoc {
   repo: string;
   research_pipeline: string;
   schema: 1;
+  subdivide_pipeline?: string;
   target_branch?: string | null;
   try_command?: string | null;
   try_network: boolean;
@@ -1008,6 +1010,7 @@ export interface ProjectDocInput {
   repo: string;
   research_pipeline: string;
   schema: 1;
+  subdivide_pipeline?: string;
   target_branch?: string | null;
   try_command?: string | null;
   try_network: boolean;
@@ -1382,6 +1385,11 @@ export interface SkillRow {
 export interface SkillText {
   id: string;
   text: string;
+}
+
+export interface SplitNode {
+  id: string;
+  type: "split";
 }
 
 export interface StageEventData {

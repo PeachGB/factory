@@ -1289,7 +1289,8 @@ def test_project_remove_refuses_running_ticket_and_removes_worktree_through_api(
 def test_pipeline_agent_and_skill_handlers_through_api(api: Api) -> None:
     listing = api.call("pipeline.list")
     assert any(item["id"] == "classic" for item in listing["pipelines"])
-    assert set(listing["defaults"]) == {"work", "research", "merge"}
+    assert any(item["id"] == "subdivide" for item in listing["pipelines"])
+    assert set(listing["defaults"]) == {"work", "research", "merge", "subdivide"}
     classic = api.call("pipeline.get", id="classic")
     assert classic["builtin"] is True and classic["doc"]["id"] == "classic"
     assert "lead" in classic["agents"]
@@ -1325,6 +1326,22 @@ def test_pipeline_agent_and_skill_handlers_through_api(api: Api) -> None:
     assert caught.value.kind == "IN_USE"
     assert "default_pipelines.work" in caught.value.data["by"]
     assert api.call("pipeline.set_default", kind="work", id="default") == {}
+    subdivide = copy.deepcopy(api.call("pipeline.get", id="subdivide")["doc"])
+    subdivide["id"] = "mine-split"
+    subdivide["name"] = "Mine Split"
+    api.call("pipeline.save", doc=subdivide, base_hash=None)
+    assert api.call("pipeline.set_default", kind="subdivide", id="mine-split") == {}
+    assert api.call("settings.get")["values"]["default_pipelines"]["subdivide"] == "mine-split"
+    with pytest.raises(RpcError) as caught:
+        api.call("pipeline.set_default", kind="work", id="mine-split")
+    assert caught.value.kind == "INVALID_DOCUMENT"
+    assert caught.value.data["issues"][0]["code"] == "kind"
+    with pytest.raises(RpcError) as caught:
+        api.call("pipeline.delete", id="mine-split")
+    assert caught.value.kind == "IN_USE"
+    assert "default_pipelines.subdivide" in caught.value.data["by"]
+    assert api.call("pipeline.set_default", kind="subdivide", id="subdivide") == {}
+    assert api.call("pipeline.delete", id="mine-split") == {}
     other = _pipeline(api, "other")
     api.call("pipeline.save", doc=other, base_hash=None)
     assert api.call("pipeline.delete", id="other") == {}

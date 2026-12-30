@@ -4948,6 +4948,11 @@
           "title": "Research",
           "type": "string"
         },
+        "subdivide": {
+          "pattern": "^[a-z][a-z0-9-]{0,31}$",
+          "title": "Subdivide",
+          "type": "string"
+        },
         "work": {
           "pattern": "^[a-z][a-z0-9-]{0,31}$",
           "title": "Work",
@@ -4957,7 +4962,8 @@
       "required": [
         "work",
         "research",
-        "merge"
+        "merge",
+        "subdivide"
       ],
       "title": "PipelineDefaults",
       "type": "object"
@@ -5015,7 +5021,8 @@
           "enum": [
             "work",
             "research",
-            "merge"
+            "merge",
+            "subdivide"
           ],
           "title": "Kind",
           "type": "string"
@@ -5048,7 +5055,8 @@
                 "integrate": "#/$defs/IntegrateNode",
                 "merge": "#/$defs/MergeNode",
                 "question": "#/$defs/QuestionNode",
-                "report": "#/$defs/ReportNode"
+                "report": "#/$defs/ReportNode",
+                "split": "#/$defs/SplitNode"
               },
               "propertyName": "type"
             },
@@ -5079,6 +5087,9 @@
               },
               {
                 "$ref": "#/$defs/ReportNode"
+              },
+              {
+                "$ref": "#/$defs/SplitNode"
               }
             ]
           },
@@ -5256,7 +5267,8 @@
           "enum": [
             "work",
             "research",
-            "merge"
+            "merge",
+            "subdivide"
           ],
           "title": "Kind",
           "type": "string"
@@ -5343,7 +5355,8 @@
           "enum": [
             "work",
             "research",
-            "merge"
+            "merge",
+            "subdivide"
           ],
           "title": "Kind",
           "type": "string"
@@ -5750,6 +5763,12 @@
           "title": "Schema",
           "type": "integer"
         },
+        "subdivide_pipeline": {
+          "default": "subdivide",
+          "pattern": "^[a-z][a-z0-9-]{0,31}$",
+          "title": "Subdivide Pipeline",
+          "type": "string"
+        },
         "target_branch": {
           "anyOf": [
             {
@@ -5878,6 +5897,12 @@
           "const": 1,
           "title": "Schema",
           "type": "integer"
+        },
+        "subdivide_pipeline": {
+          "default": "subdivide",
+          "pattern": "^[a-z][a-z0-9-]{0,31}$",
+          "title": "Subdivide Pipeline",
+          "type": "string"
         },
         "target_branch": {
           "anyOf": [
@@ -8030,6 +8055,27 @@
         "text"
       ],
       "title": "SkillText",
+      "type": "object"
+    },
+    "SplitNode": {
+      "additionalProperties": false,
+      "properties": {
+        "id": {
+          "pattern": "^[a-z][a-z0-9-]{0,31}$",
+          "title": "Id",
+          "type": "string"
+        },
+        "type": {
+          "const": "split",
+          "title": "Type",
+          "type": "string"
+        }
+      },
+      "required": [
+        "id",
+        "type"
+      ],
+      "title": "SplitNode",
       "type": "object"
     },
     "StageEventData": {

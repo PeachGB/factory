@@ -22,7 +22,12 @@ def pipeline_list(ctx: RequestContext, _params: s.PipelineListParams) -> Any:
     defaults = ctx.context.config.default_pipelines
     return {
         "pipelines": ctx.context.docs.list_pipelines(),
-        "defaults": {"work": defaults.work, "research": defaults.research, "merge": defaults.merge},
+        "defaults": {
+            "work": defaults.work,
+            "research": defaults.research,
+            "merge": defaults.merge,
+            "subdivide": defaults.subdivide,
+        },
     }
 
 

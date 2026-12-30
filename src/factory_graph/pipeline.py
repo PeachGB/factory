@@ -26,6 +26,7 @@ from .api.schema import (
     PipelineNode,
     QuestionNode,
     ReportNode,
+    SplitNode,
 )
 
 RESERVED_NODE_IDS = frozenset(
@@ -148,6 +149,8 @@ def _entry_node(doc: PipelineDoc) -> PipelineNode | None:
 def _terminal_id(doc: PipelineDoc) -> str | None:
     if doc.kind == "research":
         matches = [node.id for node in doc.nodes if isinstance(node, ReportNode)]
+    elif doc.kind == "subdivide":
+        matches = [node.id for node in doc.nodes if isinstance(node, SplitNode)]
     else:
         matches = [node.id for node in doc.nodes if isinstance(node, IntegrateNode)]
     return matches[0] if len(matches) == 1 else None
@@ -200,6 +203,8 @@ def _expected_outcomes(
     if isinstance(node, IntegrateNode):
         return ("conflict",)
     if isinstance(node, ReportNode):
+        return ()
+    if isinstance(node, SplitNode):
         return ()
     return ()
 
@@ -282,6 +287,37 @@ def _v2(doc: PipelineDoc, agents: Mapping[str, AgentDoc]) -> list[Issue]:
                     "V2",
                     "La entrada de una pipeline de merge tiene que ser el nodo merge.",
                     node_id=entry.id,
+                )
+            )
+    elif doc.kind == "subdivide":
+        if entry is not None and not (
+            isinstance(entry, AgentNode) and _base_role(entry, agents) == "splitter"
+        ):
+            issues.append(
+                _issue(
+                    "nodes",
+                    "V2",
+                    "La entrada de una pipeline de subdivisión tiene que ser el splitter.",
+                    node_id=entry.id,
+                )
+            )
+        agent_nodes = [node for node in doc.nodes if isinstance(node, AgentNode)]
+        if len(agent_nodes) != 1:
+            culprit = (
+                agent_nodes[1].id
+                if len(agent_nodes) > 1
+                else (
+                    agent_nodes[0].id
+                    if agent_nodes
+                    else (entry.id if entry else None)
+                )
+            )
+            issues.append(
+                _issue(
+                    "nodes",
+                    "V2",
+                    "Tiene que haber un solo agente en una pipeline de subdivisión.",
+                    node_id=culprit,
                 )
             )
 
@@ -409,7 +445,7 @@ def _v2(doc: PipelineDoc, agents: Mapping[str, AgentDoc]) -> list[Issue]:
                     node_id=integrates[0].id,
                 )
             )
-    else:
+    elif doc.kind == "research":
         if merges:
             issues.append(
                 _issue(
@@ -440,6 +476,84 @@ def _v2(doc: PipelineDoc, agents: Mapping[str, AgentDoc]) -> list[Issue]:
                     node_id=culprit,
                 )
             )
+    else:
+        splits = [node for node in doc.nodes if isinstance(node, SplitNode)]
+        if len(splits) != 1:
+            culprit = splits[1].id if len(splits) > 1 else (
+                splits[0].id if splits else None
+            )
+            issues.append(
+                _issue(
+                    "nodes",
+                    "V2",
+                    "La subdivisión tiene que terminar en un solo nodo split.",
+                    node_id=culprit,
+                )
+            )
+        for node in doc.nodes:
+            if isinstance(node, ApprovalNode):
+                issues.append(
+                    _issue(
+                        "nodes",
+                        "V2",
+                        "La subdivisión no puede tener nodos de aprobación.",
+                        node_id=node.id,
+                    )
+                )
+            elif isinstance(node, QuestionNode):
+                issues.append(
+                    _issue(
+                        "nodes",
+                        "V2",
+                        "La subdivisión no puede hacer preguntas.",
+                        node_id=node.id,
+                    )
+                )
+            elif isinstance(node, MergeNode):
+                issues.append(
+                    _issue(
+                        "nodes",
+                        "V2",
+                        "El nodo merge es solo para pipelines de merge.",
+                        node_id=node.id,
+                    )
+                )
+            elif isinstance(node, IntegrateNode):
+                issues.append(
+                    _issue(
+                        "nodes",
+                        "V2",
+                        "La subdivisión no usa el nodo integrate.",
+                        node_id=node.id,
+                    )
+                )
+            elif isinstance(node, ReportNode):
+                issues.append(
+                    _issue(
+                        "nodes",
+                        "V2",
+                        "El nodo report es solo para pipelines de investigación.",
+                        node_id=node.id,
+                    )
+                )
+            elif isinstance(node, ConditionNode):
+                issues.append(
+                    _issue(
+                        "nodes",
+                        "V2",
+                        "La subdivisión no puede tener condiciones.",
+                        node_id=node.id,
+                    )
+                )
+            elif isinstance(node, GroupNode):
+                issues.append(
+                    _issue(
+                        "nodes",
+                        "V2",
+                        "La subdivisión no puede tener grupos.",
+                        node_id=node.id,
+                    )
+                )
     return issues
 
 
@@ -608,7 +722,7 @@ def _v4(doc: PipelineDoc, agents: Mapping[str, AgentDoc]) -> list[Issue]:
                         node_id=fixer_node.id,
                     )
                 )
-    else:
+    elif doc.kind == "research":
         for node in doc.nodes:
             if isinstance(node, AgentNode) and node.id in writers:
                 issues.append(
@@ -647,6 +761,35 @@ def _v4(doc: PipelineDoc, agents: Mapping[str, AgentDoc]) -> list[Issue]:
                     node_id=cycle_node,
                 )
             )
+    else:
+        for node in doc.nodes:
+            if isinstance(node, AgentNode) and node.id in writers:
+                issues.append(
+                    _issue(
+                        "nodes",
+                        "V4",
+                        "La subdivisión no puede tener agentes que escriban.",
+                        node_id=node.id,
+                    )
+                )
+        if checks:
+            issues.append(
+                _issue(
+                    "nodes",
+                    "V4",
+                    "La subdivisión no puede tener checks.",
+                    node_id=checks[0].id,
+                )
+            )
+        if doc.fixer is not None:
+            issues.append(
+                _issue(
+                    "fixer",
+                    "V4",
+                    "La subdivisión no tiene fixer.",
+                    node_id=doc.fixer,
+                )
+            )
 
     for node in doc.nodes:
         if not isinstance(node, AgentNode) or node.id not in writers:
@@ -673,8 +816,8 @@ def _v4(doc: PipelineDoc, agents: Mapping[str, AgentDoc]) -> list[Issue]:
 
 
 def _v5(doc: PipelineDoc, agents: Mapping[str, AgentDoc]) -> list[Issue]:
-    # Research has no writers and its acyclicity is checked by V4.
-    if doc.kind == "research":
+    # Research has no writers and its acyclicity is checked by V4; subdivide has no writers.
+    if doc.kind in ("research", "subdivide"):
         return []
     writers = _writers(doc, agents)
     cycle_node = _find_cycle(_adjacency(doc), without=writers)
@@ -732,7 +875,7 @@ def _v6(doc: PipelineDoc, agents: Mapping[str, AgentDoc]) -> list[Issue]:
 
 
 def _v7(doc: PipelineDoc, agents: Mapping[str, AgentDoc]) -> list[Issue]:
-    if doc.kind == "research":
+    if doc.kind in ("research", "subdivide"):
         return []
     checks = [node.id for node in doc.nodes if isinstance(node, ChecksNode)]
     terminal = _terminal_id(doc)
@@ -765,6 +908,8 @@ def _v7(doc: PipelineDoc, agents: Mapping[str, AgentDoc]) -> list[Issue]:
 
 
 def _v8(doc: PipelineDoc, agents: Mapping[str, AgentDoc]) -> list[Issue]:
+    if doc.kind == "subdivide":
+        return []
     terminal = _terminal_id(doc)
     if terminal is None:
         return []
@@ -790,6 +935,8 @@ def _v8(doc: PipelineDoc, agents: Mapping[str, AgentDoc]) -> list[Issue]:
 
 
 def _v9(doc: PipelineDoc, agents: Mapping[str, AgentDoc]) -> list[Issue]:
+    if doc.kind == "subdivide":
+        return []
     issues: list[Issue] = []
     groups: dict[str, list[tuple[int, AgentNode]]] = {
         node.id: [] for node in doc.nodes if isinstance(node, GroupNode)

@@ -462,6 +462,7 @@ build_rounds = 4
     assert payload["service"] == {"max_parallel": 2, "event_days": 30, "notify": True}
     assert payload["default_pipelines"] == {
         "work": "default", "research": "research", "merge": "devops",
+        "subdivide": "subdivide",
     }
     assert payload["sandbox"]["mode"] == "required"
     assert "super-secret-config-value" not in result.stdout
