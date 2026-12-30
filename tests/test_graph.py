@@ -1563,7 +1563,10 @@ def test_runs_journal_records_actual_models_usage_and_handovers(tmp_path: Path) 
     assert runs == values["runs"]
     assert [run["role"] for run in runs] == ["lead", "build", "review"]
     for run in runs:
-        assert set(run) == {"role", "session_id", "status", "model", "handovers", "usage"}
+        assert set(run) == {
+            "role", "session_id", "status", "model", "handovers", "usage", "continuations",
+        }
+        assert run["continuations"] == 0
         assert run["status"] == "ok"
         assert isinstance(run["usage"], dict)
         assert isinstance(run["handovers"], list)
@@ -1618,6 +1621,7 @@ def test_failed_ticket_result_has_runs_and_failure_question_context_has_run(tmp_
         "model": "actual-failed-model",
         "handovers": ["a -> b: limit"],
         "usage": {"input_tokens": 3, "output_tokens": 1, "cache_read_tokens": 0},
+        "continuations": 0,
     }
     session.resume("abandon")
     assert session.result() == ("failed", "abandoned by user")

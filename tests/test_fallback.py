@@ -101,6 +101,25 @@ def limit(
     )
 
 
+def test_turns_does_not_hand_over_to_another_model(tmp_path: Path) -> None:
+    p1 = ModelRef("anthropic", "claude-x")
+    p2 = ModelRef("opencode-go", "glm-y")
+    turns = RoleResult(
+        status=Status.TURNS,
+        text="partial answer",
+        error="max turns exceeded (20)",
+        session_id="s1",
+    )
+    h1 = StubHarness([turns])
+    h2 = StubHarness([ok("never used", "glm-y")])
+    fallback = FallbackHarness([(p1, h1), (p2, h2)], 2, 600)
+    result = fallback.run(make_request(tmp_path))
+    assert result.status is Status.TURNS
+    assert len(h1.requests) == 1
+    assert len(h2.requests) == 0
+    assert result.handovers == ()
+
+
 def test_limit_hands_over_with_new_session_and_takeover_note(tmp_path: Path) -> None:
     p1 = ModelRef("anthropic", "claude-x")
     p2 = ModelRef("opencode-go", "glm-y")

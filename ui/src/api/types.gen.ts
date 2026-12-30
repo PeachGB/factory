@@ -383,7 +383,7 @@ export interface EmptyErrorData {
 export interface Event {
   at: string;
   data: Record<string, unknown>;
-  kind: "created" | "claimed" | "needs_you" | "answered" | "released" | "done" | "failed" | "cancelled" | "cancel_requested" | "new_generation" | "secured" | "secure_error" | "cleanup_error" | "stage" | "run_started" | "run_finished" | "tool" | "text" | "usage" | "checks" | "change" | "project" | "document" | "settings" | "job" | "chat" | "merge" | "try" | "notice" | "retried" | "priority" | "started" | "interrupted" | "warning" | "run_model";
+  kind: "created" | "claimed" | "needs_you" | "answered" | "released" | "done" | "failed" | "cancelled" | "cancel_requested" | "new_generation" | "secured" | "secure_error" | "cleanup_error" | "stage" | "run_started" | "run_finished" | "tool" | "text" | "usage" | "checks" | "change" | "project" | "document" | "settings" | "job" | "chat" | "merge" | "try" | "notice" | "retried" | "priority" | "started" | "interrupted" | "warning" | "run_model" | "turn_continued";
   project_id?: string | null;
   run_id?: number | null;
   seq: number;
@@ -1913,6 +1913,12 @@ export interface TryEventData {
   state: string;
 }
 
+export interface TurnContinuedEventData {
+  continuation: number;
+  role: string;
+  session_id: string;
+}
+
 export interface UnregisteredRepo {
   repo: string;
   tickets: number;
@@ -2066,6 +2072,7 @@ export type EventKind =
   | "text"
   | "tool"
   | "try"
+  | "turn_continued"
   | "usage"
   | "warning";
 

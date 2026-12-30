@@ -2236,7 +2236,8 @@
             "started",
             "interrupted",
             "warning",
-            "run_model"
+            "run_model",
+            "turn_continued"
           ],
           "title": "Kind",
           "type": "string"
@@ -11736,6 +11737,31 @@
       "title": "TryEventData",
       "type": "object"
     },
+    "TurnContinuedEventData": {
+      "additionalProperties": false,
+      "properties": {
+        "continuation": {
+          "minimum": 1,
+          "title": "Continuation",
+          "type": "integer"
+        },
+        "role": {
+          "title": "Role",
+          "type": "string"
+        },
+        "session_id": {
+          "title": "Session Id",
+          "type": "string"
+        }
+      },
+      "required": [
+        "role",
+        "session_id",
+        "continuation"
+      ],
+      "title": "TurnContinuedEventData",
+      "type": "object"
+    },
     "UnregisteredRepo": {
       "additionalProperties": false,
       "properties": {
@@ -12048,6 +12074,9 @@
     },
     "try": {
       "$ref": "#/$defs/TryEventData"
+    },
+    "turn_continued": {
+      "$ref": "#/$defs/TurnContinuedEventData"
     },
     "usage": {
       "$ref": "#/$defs/UsageEventData"

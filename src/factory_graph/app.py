@@ -594,6 +594,7 @@ class App:
             approval_required=approval_required,
             escalated_harness_for=self.escalated_harnesses.get,
             rescue=self.rescue,
+            max_turn_continuations=self.config.harness.max_turn_continuations,
         )
 
     def sandbox_self_test(self) -> CommandResult:

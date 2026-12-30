@@ -109,7 +109,7 @@ EventKind = Literal[
     "cleanup_error", "stage", "run_started", "run_finished", "tool", "text",
     "usage", "checks", "change", "project", "document", "settings", "job",
     "chat", "merge", "try", "notice", "retried", "priority", "started",
-    "interrupted", "warning", "run_model",
+    "interrupted", "warning", "run_model", "turn_continued",
 ]
 
 
@@ -1898,6 +1898,12 @@ class NoticeEventData(_Strict):
     language: Literal["es", "en"] = "es"
 
 
+class TurnContinuedEventData(_Strict):
+    role: str
+    session_id: str
+    continuation: int = Field(ge=1)
+
+
 EVENT_DATA: dict[str, type[BaseModel]] = {
     "created": TicketEventData,
     "claimed": TicketEventData,
@@ -1934,6 +1940,7 @@ EVENT_DATA: dict[str, type[BaseModel]] = {
     "merge": MergeEventData,
     "try": TryEventData,
     "notice": NoticeEventData,
+    "turn_continued": TurnContinuedEventData,
 }
 
 

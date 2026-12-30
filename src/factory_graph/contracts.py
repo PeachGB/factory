@@ -39,6 +39,7 @@ class Status(StrEnum):
     FAILED = "failed"    # ran and could not produce a valid result; retrying on another model is not implied
     LIMIT = "limit"      # this model/provider is unavailable now (usage limit, billing, outage, no key)
     TIMEOUT = "timeout"
+    TURNS = "turns"      # reached max_turns with no valid finishing output; not wall clock, not the provider, not a bad result
 
 
 @dataclass(frozen=True)

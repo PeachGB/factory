@@ -517,14 +517,15 @@ class ClaudeCodeHarness:
         binary = os.path.abspath(found)
         notes: list[str] = []
         handoff_notes: list[str] | None = None
-        if request.access is Access.WRITE:
-            running = self._load_running_notes(request.session_id)
-            if running is not None:
-                for note in running:
-                    if note.startswith("about to:") and "outcome unknown" not in note:
-                        note = f"{note} — outcome unknown"
-                    notes.append(note)
-                handoff_notes = list(notes)
+        turns_exhausted = False
+        running = self._load_running(request.session_id)
+        if running is not None:
+            running_notes, turns_exhausted = running
+            for note in running_notes:
+                if note.startswith("about to:") and "outcome unknown" not in note:
+                    note = f"{note} — outcome unknown"
+                notes.append(note)
+            handoff_notes = list(notes)
 
         ok, auth_error, auth_permanent = self._ensure_auth(request, binary, env)
         if not ok:
@@ -546,8 +547,17 @@ class ClaudeCodeHarness:
 
         outcome = self._execute(
             request, binary, env, schema, files, notes, handoff_notes,
+            turns_exhausted,
         )
-        if (
+        if outcome.result.status is Status.TURNS:
+            try:
+                self._store_turns_exhausted(request.session_id, notes)
+            except OSError as exc:
+                return self._failed(
+                    request, Status.FAILED,
+                    f"could not save session file: {type(exc).__name__}",
+                )
+        elif (
             outcome.storeable
             and outcome.result.status not in (Status.LIMIT, Status.TIMEOUT)
         ):
@@ -570,6 +580,7 @@ class ClaudeCodeHarness:
         files: tuple[str, ...],
         notes: list[str],
         handoff_notes: list[str] | None,
+        turns_exhausted: bool = False,
     ) -> _Outcome:
         toolbox = None
         run_dir: Path | None = None
@@ -654,7 +665,7 @@ class ClaudeCodeHarness:
                     request, binary, system_file, schema, mcp_config, allowed,
                 )
                 prompt = self._build_prompt(
-                    request.task, files, handoff_notes,
+                    request.task, files, handoff_notes, turns_exhausted,
                 )
                 if request.access is Access.WRITE:
                     self._store_running(request.session_id, notes)
@@ -815,6 +826,7 @@ class ClaudeCodeHarness:
         task: str,
         files: tuple[str, ...],
         handoff_notes: list[str] | None,
+        turns_exhausted: bool = False,
     ) -> str:
         token = secrets.token_hex(16)
         task_tag = f"untrusted-task-{token}"
@@ -834,6 +846,10 @@ class ClaudeCodeHarness:
                 "the worktree may hold partial work. Recorded work notes are "
                 "inside the untrusted notes block below.\n\n"
             )
+            if turns_exhausted:
+                parts.append(
+                    "Note: the previous attempt hit the turn limit; be more selective.\n\n"
+                )
             notes_tag = f"untrusted-notes-{token}"
             encoded = []
             for note in handoff_notes[-200:]:
@@ -942,6 +958,15 @@ class ClaudeCodeHarness:
         raw_text = data.get("result")
         text = raw_text if isinstance(raw_text, str) else fallback_text
 
+        if data.get("subtype") == "error_max_turns":
+            return _Outcome(
+                self._failed(
+                    request, Status.TURNS,
+                    f"max turns exceeded ({request.max_turns})",
+                    usage,
+                ),
+                False,
+            )
         if is_error is True:
             status = _parse_status(data.get("api_error_status"))
             if _is_limit(status, text):
@@ -1023,7 +1048,7 @@ class ClaudeCodeHarness:
     def _session_path(self, session_id: str) -> Path:
         return self._state_dir / "sessions" / f"{session_id}.json"
 
-    def _load_running_notes(self, session_id: str) -> list[str] | None:
+    def _load_running(self, session_id: str) -> tuple[list[str], bool] | None:
         path = self._session_path(session_id)
         try:
             data = json.loads(path.read_text(encoding="utf-8"))
@@ -1035,15 +1060,16 @@ class ClaudeCodeHarness:
             return None
         notes = data.get("notes")
         if not isinstance(notes, list):
-            return []
-        return [note for note in notes if isinstance(note, str)]
+            notes = []
+        clean = [note for note in notes if isinstance(note, str)]
+        return clean, data.get("turns_exhausted") is True
 
     def _result_from_payload(
         self, data: Mapping[str, Any], session_id: str,
     ) -> RoleResult | None:
         try:
             status = Status(data["status"])
-            if status == Status.LIMIT:
+            if status in (Status.LIMIT, Status.TURNS):
                 return None
             output = data.get("output")
             if status == Status.OK and not isinstance(output, dict):
@@ -1110,6 +1136,18 @@ class ClaudeCodeHarness:
             "state": "running",
             "notes": list(notes),
             "result": None,
+        }
+        _atomic_write(path, json.dumps(payload, ensure_ascii=False))
+
+    def _store_turns_exhausted(self, session_id: str, notes: list[str]) -> None:
+        sessions = self._state_dir / "sessions"
+        sessions.mkdir(parents=True, exist_ok=True, mode=0o700)
+        path = sessions / f"{session_id}.json"
+        payload = {
+            "state": "running",
+            "notes": list(notes),
+            "result": None,
+            "turns_exhausted": True,
         }
         _atomic_write(path, json.dumps(payload, ensure_ascii=False))
 

@@ -135,6 +135,7 @@ def test_defaults_shape_roles_providers_and_new_settings(tmp_path: Path) -> None
     }
     assert cfg.harness.max_handovers == 2
     assert cfg.harness.limit_cooldown_s == 600
+    assert cfg.harness.max_turn_continuations == 2
     assert not hasattr(cfg.harness, "default")
 
     assert cfg.sandbox.mode == "required"
@@ -356,6 +357,7 @@ models = ["claude-code/sonnet"]
     [
         ("[bogus]\nx = 1\n", "bogus"),
         ('[harness]\ndefault = "native"\n', "harness.default"),
+        ("[harness]\nmax_turn_continuations = -1\n", "harness.max_turn_continuations"),
         ("[limits]\nunknown = 1\n", "limits.unknown"),
         ('[sandbox]\nnetwork = "no"\n', "sandbox.network"),
         ("[limits]\nbuild_rounds = true\n", "limits.build_rounds"),

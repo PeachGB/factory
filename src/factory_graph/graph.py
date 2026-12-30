@@ -121,6 +121,7 @@ class GraphDeps:
     escalated_harness_for: Callable[[str], Harness | None] = lambda key: None
     # Tells why the checks cannot run and what would fix it (rescue.py). None: every stop is a plain question.
     rescue: Rescue | None = None
+    max_turn_continuations: int = 2
 
 
 class Flow:
@@ -213,6 +214,7 @@ class GraphState(TypedDict, total=False):
     builder_report: dict[str, Any] | None   # the report of the last finished build round
     verdicts: dict[str, dict[str, Any]]
     attempts: dict[str, int]
+    continuations: dict[str, int]
     invalid: dict[str, int]
     checks_mode: str | None
     checks_result: dict[str, Any] | None
@@ -291,6 +293,7 @@ def initial_state(
         "builder_report": None,
         "verdicts": {},
         "attempts": {},
+        "continuations": {},
         "invalid": {},
         "checks_mode": None,
         "checks_result": None,
@@ -892,18 +895,61 @@ def _harness(deps: GraphDeps, state: Mapping[str, Any], key: str) -> Harness:
     return deps.harness_for(key)
 
 
-_RUN_STATE = {Status.OK: "ok", Status.LIMIT: "limit", Status.TIMEOUT: "timeout"}
+_RUN_STATE = {
+    Status.OK: "ok",
+    Status.LIMIT: "limit",
+    Status.TIMEOUT: "timeout",
+    Status.TURNS: "failed",
+}
 
 
-def _execute(deps: GraphDeps, flow: Flow, state: Mapping[str, Any], request: RoleRequest) -> RoleResult:
-    """One role run with its record. Safe in a thread of a group."""
-    deps.recorder.run_started(
-        key=request.session_id, ticket_id=request.ticket_id, generation=int(state["generation"]),
-        node=flow.node(request.role), agent=flow.agent(request.role), role=flow.role(request.role),
-        round=int(state.get("round") or 0), tree=state.get("tree"),
+def _continuations_update(
+    state: Mapping[str, Any], session_id: str, count: int,
+) -> dict[str, Any]:
+    continuations = {
+        str(key): int(value)
+        for key, value in (state.get("continuations") or {}).items()
+    }
+    continuations[str(session_id)] = int(count)
+    return {"continuations": continuations}
+
+
+def _turn_limit_text(role: str, turns: int, continuations: int) -> str:
+    return (
+        f"{role} hit the turn limit: max turns exceeded "
+        f"({int(turns)} turns, {int(continuations)} continuations)."
     )
+
+
+def _execute(
+    deps: GraphDeps, flow: Flow, state: Mapping[str, Any], request: RoleRequest,
+) -> tuple[RoleResult, int]:
+    """One role run with its record and turn-limit continuations. Safe in a thread of a group."""
+    def start() -> None:
+        deps.recorder.run_started(
+            key=request.session_id, ticket_id=request.ticket_id, generation=int(state["generation"]),
+            node=flow.node(request.role), agent=flow.agent(request.role), role=flow.role(request.role),
+            round=int(state.get("round") or 0), tree=state.get("tree"),
+        )
+
+    start()
     result = _redact_result(deps, _harness(deps, state, request.role).run(request))
     output = _parse_output(result, request.output)
+    count = int((state.get("continuations") or {}).get(request.session_id, 0))
+    while (
+        result.status is Status.TURNS
+        and output is None
+        and count < int(deps.max_turn_continuations)
+    ):
+        count += 1
+        deps.recorder.event(
+            "turn_continued",
+            {"role": request.role, "session_id": request.session_id, "continuation": count},
+            ticket_id=request.ticket_id,
+        )
+        start()
+        result = _redact_result(deps, _harness(deps, state, request.role).run(request))
+        output = _parse_output(result, request.output)
     run_state = _RUN_STATE.get(result.status, "failed")
     error = result.error
     if run_state == "ok" and output is None:
@@ -912,7 +958,7 @@ def _execute(deps: GraphDeps, flow: Flow, state: Mapping[str, Any], request: Rol
         request.session_id, state=run_state, model=result.model, handovers=result.handovers,
         output=output, error=error, usage=result.usage,
     )
-    return result
+    return result, count
 
 
 def _run_role(
@@ -922,13 +968,13 @@ def _run_role(
     role: str,
     key: str,
     task: str,
-) -> tuple[RoleRequest, RoleResult, str | None, str | None, str]:
+) -> tuple[RoleRequest, RoleResult, str | None, str | None, str, int]:
     request = _request(deps, state, role, key, task)
     ws = _ws(state)
     before: str | None = None
     if request.access is not Access.WRITE:
         before = deps.workspace.snapshot(ws)
-    result = _execute(deps, flow, state, request)
+    result, count = _execute(deps, flow, state, request)
     after: str | None = None
     if before is not None:
         after = deps.workspace.snapshot(ws)
@@ -936,10 +982,12 @@ def _run_role(
         raise ProvidersUnavailable(
             _limit_reason(deps, role, result), permanent=bool(getattr(result, "permanent", False)),
         )
-    return request, result, before, after, request.session_id
+    return request, result, before, after, request.session_id, count
 
 
-def _run_entry(request: RoleRequest, result: RoleResult) -> dict[str, Any]:
+def _run_entry(
+    request: RoleRequest, result: RoleResult, continuations: int = 0,
+) -> dict[str, Any]:
     usage = result.usage
     return {
         "role": request.role,
@@ -952,14 +1000,17 @@ def _run_entry(request: RoleRequest, result: RoleResult) -> dict[str, Any]:
             "output_tokens": int(getattr(usage, "output_tokens", 0) or 0),
             "cache_read_tokens": int(getattr(usage, "cache_read_tokens", 0) or 0),
         },
+        "continuations": int(continuations),
     }
 
 
 def _append_run(state: Mapping[str, Any], run: dict[str, Any]) -> list[dict[str, Any]]:
     runs = [dict(r) for r in (state.get("runs") or [])]
     session_id = run.get("session_id")
-    if any(r.get("session_id") == session_id for r in runs):
-        return runs
+    for index, existing in enumerate(runs):
+        if existing.get("session_id") == session_id:
+            runs[index] = dict(run)
+            return runs
     runs.append(dict(run))
     return runs
 
@@ -973,14 +1024,24 @@ def _role_failed_updates(
     *,
     run: dict[str, Any] | None = None,
     runs: list[dict[str, Any]] | None = None,
+    continuations: int = 0,
+    turns: int | None = None,
 ) -> dict[str, Any]:
     attempts = _bumped_attempts(state, role)
-    status = "TIMEOUT" if result.status is Status.TIMEOUT else "FAILED"
-    error = message or result.error or result.text or "no result"
-    question = (
-        f"{role} {status}: {error[:1000]}. Suggested answer: retry "
-        "(runs again in a fresh session) or abandon."
-    )
+    if result.status is Status.TURNS:
+        status = "TURNS"
+        error = message or result.error or result.text or "max turns exceeded"
+        question = (
+            f"{_turn_limit_text(role, int(turns or 0), continuations)} "
+            "Suggested answer: retry or abandon."
+        )
+    else:
+        status = "TIMEOUT" if result.status is Status.TIMEOUT else "FAILED"
+        error = message or result.error or result.text or "no result"
+        question = (
+            f"{role} {status}: {error[:1000]}. Suggested answer: retry "
+            "(runs again in a fresh session) or abandon."
+        )
     context: dict[str, Any] = {"role": role, "status": status, "error": error[:2000]}
     if run is not None:
         context["run"] = run
@@ -1065,26 +1126,37 @@ def _plan_node(deps: GraphDeps, flow: Flow, state: GraphState) -> dict[str, Any]
         + _join_notes(state, "lead", "Notes")
         + "Produce a plan. Ask a question only when a human decision is required first."
     )
-    request, result, before, after, session_id = _run_role(
+    request, result, before, after, session_id, continuations = _run_role(
         deps, flow, state, "lead", str(state.get("round") or 0), task
     )
-    run = _run_entry(request, result)
+    run = _run_entry(request, result, continuations)
     runs = _append_run(state, run)
+    counter = _continuations_update(state, session_id, continuations)
     if _tree_changed(before, after):
         return _tree_changed_updates(
             flow,
             "lead",
-            {"attempts": _bumped_attempts(state, "lead"), "runs": runs},
+            {"attempts": _bumped_attempts(state, "lead"), "runs": runs, **counter},
             before,
             after,
         )
     if result.status is not Status.OK:
-        return _role_failed_updates(flow, state, "lead", result, run=run, runs=runs)
+        return {
+            **_role_failed_updates(
+                flow, state, "lead", result, run=run, runs=runs,
+                continuations=continuations, turns=request.max_turns,
+            ),
+            **counter,
+        }
     plan = _parse_output(result, Output.PLAN)
     if plan is None:
-        return _role_failed_updates(
-            flow, state, "lead", result, "lead returned an invalid or missing plan", run=run, runs=runs
-        )
+        return {
+            **_role_failed_updates(
+                flow, state, "lead", result, "lead returned an invalid or missing plan",
+                run=run, runs=runs, continuations=continuations, turns=request.max_turns,
+            ),
+            **counter,
+        }
     follow_ups = _add_followups(deps, state, session_id, plan)
     attempts = _bumped_attempts(state, "lead")
     question = plan.get("question")
@@ -1102,6 +1174,7 @@ def _plan_node(deps: GraphDeps, flow: Flow, state: GraphState) -> dict[str, Any]
             follow_ups=follow_ups,
             runs=runs,
             last={"role": "lead", "kind": "question"},
+            **counter,
         )
     return {
         "plan": plan,
@@ -1112,6 +1185,7 @@ def _plan_node(deps: GraphDeps, flow: Flow, state: GraphState) -> dict[str, Any]
         "resume_to": None,
         "outcome": "ok",
         "last": {"role": "lead", "kind": "ok"},
+        **counter,
     }
 
 
@@ -1158,17 +1232,25 @@ def _run_report(
     deps: GraphDeps, flow: Flow, state: GraphState, role: str, key: str, task: str,
     *, expected_tree: str | None = None,
 ) -> dict[str, Any]:
-    request, result, before, after, session_id = _run_role(deps, flow, state, role, key, task)
-    run = _run_entry(request, result)
+    request, result, before, after, session_id, continuations = _run_role(deps, flow, state, role, key, task)
+    run = _run_entry(request, result, continuations)
     runs = _append_run(state, run)
+    counter = _continuations_update(state, session_id, continuations)
     if _tree_changed(before, after) or (expected_tree is not None and before != expected_tree):
         return _tree_changed_updates(
-            flow, role, {"attempts": _bumped_attempts(state, role), "runs": runs}, before, after,
+            flow, role, {"attempts": _bumped_attempts(state, role), "runs": runs, **counter},
+            before, after,
         )
     report = _parse_output(result, deps.roles[role].output)
     if result.status is not Status.OK or report is None:
         message = None if result.status is not Status.OK else f"{role} returned an invalid or missing report"
-        return _role_failed_updates(flow, state, role, result, message, run=run, runs=runs)
+        return {
+            **_role_failed_updates(
+                flow, state, role, result, message, run=run, runs=runs,
+                continuations=continuations, turns=request.max_turns,
+            ),
+            **counter,
+        }
     reports = {k: dict(v) for k, v in (state.get("reports") or {}).items()}
     reports[role] = {"tree": before, "report": report}
     return {
@@ -1180,6 +1262,7 @@ def _run_report(
         "resume_to": None,
         "outcome": "ok",
         "last": {"role": role, "kind": "ok"},
+        **counter,
     }
 
 
@@ -1230,15 +1313,23 @@ def _build_node(
         **_back_to_checks(),
     }
     task = _build_task(deps, flow, state, key)
-    request, result, _before, _after, session_id = _run_role(
+    request, result, _before, _after, session_id, continuations = _run_role(
         deps, flow, state, key, str(new_round), task
     )
-    run = _run_entry(request, result)
+    run = _run_entry(request, result, continuations)
     runs = _append_run(state, run)
+    counter = _continuations_update(state, session_id, continuations)
     report = _parse_output(result, Output.REPORT)
     if result.status is not Status.OK or report is None:
         message = None if result.status is not Status.OK else f"{key} returned an invalid or missing report"
-        return {**_role_failed_updates(flow, state, key, result, message, run=run, runs=runs), **base_updates}
+        return {
+            **_role_failed_updates(
+                flow, state, key, result, message, run=run, runs=runs,
+                continuations=continuations, turns=request.max_turns,
+            ),
+            **base_updates,
+            **counter,
+        }
     if _stepwise(deps):
         # Whoever judges the merge has to know what was dropped, and why.
         base_updates["reports"] = {**base_updates["reports"], key: {"tree": None, "report": report}}
@@ -1252,6 +1343,7 @@ def _build_node(
         "resume_to": None,
         "outcome": "ok",
         "last": {"role": key, "kind": "ok"},
+        **counter,
     }
 
 
@@ -1662,20 +1754,31 @@ def _verdict_node(deps: GraphDeps, flow: Flow, state: GraphState, role: str) -> 
         )
         return _ask_update(role, payload, last={"role": role, "kind": "invalid"})
     task = _verifier_task(deps, flow, state, role)
-    request, result, before, after, session_id = _run_role(
+    request, result, before, after, session_id, continuations = _run_role(
         deps, flow, state, role, expected_tree[:12], task
     )
-    run = _run_entry(request, result)
+    run = _run_entry(request, result, continuations)
     runs = _append_run(state, run)
+    counter = _continuations_update(state, session_id, continuations)
     if before != expected_tree or _tree_changed(before, after):
         return _tree_changed_updates(
-            flow, role, {"attempts": _bumped_attempts(state, role), "runs": runs}, before, after,
+            flow, role, {"attempts": _bumped_attempts(state, role), "runs": runs, **counter},
+            before, after,
         )
     if result.status is not Status.OK:
-        return _role_failed_updates(flow, state, role, result, run=run, runs=runs)
+        return {
+            **_role_failed_updates(
+                flow, state, role, result, run=run, runs=runs,
+                continuations=continuations, turns=request.max_turns,
+            ),
+            **counter,
+        }
     verdict, problem = _read_verdict(result)
     if verdict is None:
-        return _invalid_verdict_updates(deps, state, role, problem, run=run, runs=runs)
+        return {
+            **_invalid_verdict_updates(deps, state, role, problem, run=run, runs=runs),
+            **counter,
+        }
     verdicts = {k: dict(v) for k, v in (state.get("verdicts") or {}).items()}
     verdicts[role] = {"tree": expected_tree, "verdict": verdict}
     accepted = _is_accept(verdict)
@@ -1689,6 +1792,7 @@ def _verdict_node(deps: GraphDeps, flow: Flow, state: GraphState, role: str) -> 
         "resume_to": None,
         "outcome": "accept" if accepted else "reject",
         "last": {"role": role, "kind": "accept" if accepted else "reject"},
+        **counter,
     }
     if not accepted:
         updates["feedback"] = [*(state.get("feedback") or []), _format_findings(role, verdict)]
@@ -1717,7 +1821,7 @@ def _group_node(deps: GraphDeps, flow: Flow, state: GraphState, group: str) -> d
         task = _verifier_task(deps, flow, state, m) if verdict_role else _result_report_task(deps, flow, state, m)
         requests[m] = _request(deps, state, m, tree[:12], task)
 
-    done: queue.Queue[tuple[str, RoleResult | BaseException]] = queue.Queue()
+    done: queue.Queue[tuple[str, tuple[RoleResult, int] | BaseException]] = queue.Queue()
 
     def run(member: str) -> None:
         try:
@@ -1729,19 +1833,29 @@ def _group_node(deps: GraphDeps, flow: Flow, state: GraphState, group: str) -> d
     for m in members:
         threading.Thread(target=run, args=(m,), name=f"member-{m}", daemon=True).start()
     ended = dict(done.get() for _ in members)
-    for value in ended.values():
+    results: dict[str, RoleResult] = {}
+    counts: dict[str, int] = {}
+    for m in members:
+        value = ended[m]
         if isinstance(value, BaseException):
             raise value
-    results: dict[str, RoleResult] = {m: ended[m] for m in members}  # type: ignore[misc]
+        results[m], counts[m] = value
 
     after = deps.workspace.snapshot(ws)
     runs = [dict(r) for r in state.get("runs") or []]
+    continuation_updates: dict[str, Any] = {}
     for m in members:
-        runs = _append_run({"runs": runs}, _run_entry(requests[m], results[m]))
+        runs = _append_run(
+            {"runs": runs}, _run_entry(requests[m], results[m], counts[m]),
+        )
+        continuation_updates = _continuations_update(
+            {**state, **continuation_updates}, requests[m].session_id, counts[m],
+        )
     if after != before:
         return _tree_changed_updates(
-            flow, group, {"attempts": _bumped_attempts(state, *members), "runs": runs}, before, after,
-            roles=members,
+            flow, group,
+            {"attempts": _bumped_attempts(state, *members), "runs": runs, **continuation_updates},
+            before, after, roles=members,
         )
 
     verdicts = {k: dict(v) for k, v in (state.get("verdicts") or {}).items()}
@@ -1756,7 +1870,10 @@ def _group_node(deps: GraphDeps, flow: Flow, state: GraphState, group: str) -> d
         if result.status is Status.LIMIT:
             continue
         if result.status is not Status.OK:
-            failed[m] = str(result.error or result.text or "no result")
+            if result.status is Status.TURNS:
+                failed[m] = _turn_limit_text(m, requests[m].max_turns, counts[m])
+            else:
+                failed[m] = str(result.error or result.text or "no result")
             continue
         if flow.output(m) is Output.VERDICT:
             output, problem = _read_verdict(result)
@@ -1789,6 +1906,7 @@ def _group_node(deps: GraphDeps, flow: Flow, state: GraphState, group: str) -> d
         "attempts": _bumped_attempts(state, *members),
         "runs": runs,
         **follow_ups,
+        **continuation_updates,
     }
     if rejected:
         # One reject is enough. What the others could not say, they say about the next tree.
@@ -1802,7 +1920,11 @@ def _group_node(deps: GraphDeps, flow: Flow, state: GraphState, group: str) -> d
             "last": {"role": group, "kind": "reject"},
         }
     if failed:
-        lines = "; ".join(f"{m} {results[m].status.value.upper()}: {text[:500]}" for m, text in failed.items())
+        lines = "; ".join(
+            text[:500] if results[m].status is Status.TURNS
+            else f"{m} {results[m].status.value.upper()}: {text[:500]}"
+            for m, text in failed.items()
+        )
         payload = _ask_payload(
             "retry",
             f"{lines}. Suggested answer: retry (only these run again) or abandon.",

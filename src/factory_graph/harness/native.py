@@ -182,6 +182,7 @@ class NativeHarness:
                 if isinstance(stored, dict):
                     state["result"] = None
 
+            self._continue_turns_if_needed(path, state, request)
             active = state["segments"][-1]
             if (active["provider"] != request.model.provider
                     or active["model"] != request.model.model):
@@ -221,6 +222,7 @@ class NativeHarness:
                 )
                 if result is not None:
                     return result
+                self._continue_turns_if_needed(path, state, request)
 
             while True:
                 if self.clock() >= deadline:
@@ -230,7 +232,7 @@ class NativeHarness:
                     )
                 if state["turns"] >= request.max_turns:
                     return self._finish(
-                        path, state, request, Status.FAILED,
+                        path, state, request, Status.TURNS,
                         error=f"max turns exceeded ({request.max_turns})",
                     )
                 active = state["segments"][-1]
@@ -402,6 +404,18 @@ class NativeHarness:
                 model=request.model.model,
                 error=self.redact(f"session file error: {type(exc).__name__}: {exc}"),
             )
+
+    def _continue_turns_if_needed(
+        self, path: Path, state: dict[str, Any], request: RoleRequest,
+    ) -> None:
+        if (
+            state.get("pending") is None
+            and state.get("result") is None
+            and int(state.get("turns") or 0) >= request.max_turns
+        ):
+            self._start_segment(state, request, "turn limit continuation")
+            state["turns"] = 0
+            self._persist(path, state)
 
     def _progress(
         self, request: RoleRequest, kind: str, data: Mapping[str, Any],
@@ -624,7 +638,7 @@ class NativeHarness:
                 if error is not None else None
             ),
         )
-        if status != Status.LIMIT:
+        if status not in (Status.LIMIT, Status.TURNS):
             state["result"] = {
                 "status": result.status.value,
                 "text": result.text,

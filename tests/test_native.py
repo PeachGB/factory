@@ -636,7 +636,7 @@ def test_refusal_fails_and_is_stored(tmp_path: Path) -> None:
     assert len(clients.calls) == 1
 
 
-def test_max_turns_fails(tmp_path: Path) -> None:
+def test_max_turns_returns_turns_without_storing_and_rerun_continues(tmp_path: Path) -> None:
     clients = ScriptedClients({
         "m1": [
             tool_reply(ToolCall("c1", "read_file", {"path": "a"})),
@@ -645,13 +645,74 @@ def test_max_turns_fails(tmp_path: Path) -> None:
         ],
     })
     box = FakeBox()
-    result = make_harness(tmp_path, clients, box).run(
-        make_request(tmp_path, max_turns=2),
-    )
-    assert result.status == Status.FAILED
-    assert "max turns" in (result.error or "")
+    harness = make_harness(tmp_path, clients, box)
+    request = make_request(tmp_path, max_turns=2)
+    result = harness.run(request)
+    assert result.status == Status.TURNS
+    assert result.error == "max turns exceeded (2)"
     assert len(clients.calls) == 2
     assert [name for name, _ in box.call_log] == ["read_file", "read_file"]
+    data = _session_data(tmp_path)
+    assert data["result"] is None
+    assert data["turns"] == 2
+    assert len(data["segments"]) == 1
+
+    again = harness.run(request)
+    assert again.status == Status.OK
+    assert again.output == REPORT_OUTPUT
+    assert len(clients.calls) == 3
+    data = _session_data(tmp_path)
+    assert len(data["segments"]) == 2
+    assert data["turns"] == 1
+    handoff = data["segments"][1]["messages"][0]["text"]
+    assert "turn limit continuation" in handoff
+    assert "ORIGINAL TASK" in handoff
+    assert "check git_diff first; do not redo finished work" in handoff
+
+
+def test_max_turns_twice_then_finish_has_three_segments(tmp_path: Path) -> None:
+    clients = ScriptedClients({
+        "m1": [
+            tool_reply(ToolCall("c1", "read_file", {"path": "a"})),
+            tool_reply(ToolCall("c2", "read_file", {"path": "b"})),
+            tool_reply(ToolCall("c3", "read_file", {"path": "c"})),
+            tool_reply(ToolCall("c4", "read_file", {"path": "d"})),
+            tool_reply(ToolCall("c5", "read_file", {"path": "e"})),
+            tool_reply(ToolCall("c6", "submit_report", {"summary": "done"})),
+        ],
+    })
+    box = FakeBox()
+    harness = make_harness(tmp_path, clients, box)
+    request = make_request(tmp_path, max_turns=2)
+
+    first = harness.run(request)
+    assert first.status == Status.TURNS
+    data = _session_data(tmp_path)
+    assert len(data["segments"]) == 1
+    assert data["turns"] == 2
+    assert data["result"] is None
+
+    second = harness.run(request)
+    assert second.status == Status.TURNS
+    data = _session_data(tmp_path)
+    assert len(data["segments"]) == 2
+    assert data["turns"] == 2
+    assert data["result"] is None
+    assert "turn limit continuation" in data["segments"][1]["messages"][0]["text"]
+
+    third = harness.run(request)
+    assert third.status == Status.OK
+    assert third.output == REPORT_OUTPUT
+    data = _session_data(tmp_path)
+    assert len(data["segments"]) == 3
+    assert data["turns"] == 2
+    assert data["result"]["status"] == "ok"
+    for segment in data["segments"][1:]:
+        assert "turn limit continuation" in segment["messages"][0]["text"]
+    assert len(clients.calls) == 6
+    assert [name for name, _ in box.call_log] == [
+        "read_file", "read_file", "read_file", "read_file", "read_file", "submit_report",
+    ]
 
 
 def test_wall_clock_timeout(tmp_path: Path) -> None:

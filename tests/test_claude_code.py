@@ -1828,11 +1828,54 @@ def test_non_success_result_subtype_is_failed(tmp_path):
     fake = FakeClaude(tmp_path)
     deps, _, _ = make_deps(tmp_path)
     harness = make_harness(tmp_path, fake, deps)
-    fake.set_run(success_spec(subtype="error_max_turns"))
+    fake.set_run(success_spec(subtype="error_during_execution"))
     result = harness.run(make_request(tmp_path, session_id="subtype-fail"))
     assert result.status is Status.FAILED
     assert result.output is None
-    assert result.error and "error_max_turns" in result.error
+    assert result.error and "error_during_execution" in result.error
+
+
+@pytest.mark.parametrize("access", [Access.READ, Access.VERIFY, Access.WRITE])
+def test_max_turns_marks_session_and_resume_prompt_has_handoff(tmp_path, access):
+    fake = FakeClaude(tmp_path)
+    deps, state, _ = make_deps(tmp_path)
+    harness = make_harness(tmp_path, fake, deps)
+    session_id = f"max-turns-{access.value}"
+    request = make_request(
+        tmp_path,
+        access=access,
+        role="build" if access is Access.WRITE else "lead",
+        session_id=session_id,
+    )
+    fake.set_run(error_spec(
+        text="Reached max turns (7)", subtype="error_max_turns", num_turns=7,
+    ))
+    first = harness.run(request)
+    assert first.status is Status.TURNS
+    assert first.output is None
+    assert "max turns" in (first.error or "")
+    session_file = state / "sessions" / f"{session_id}.json"
+    stored = json.loads(session_file.read_text(encoding="utf-8"))
+    assert stored["state"] == "running"
+    assert stored["result"] is None
+    assert stored["turns_exhausted"] is True
+
+    fake.set_run(success_spec())
+    second = harness.run(make_request(
+        tmp_path, access=access, role=request.role, session_id=session_id,
+    ))
+    assert second.status is Status.OK
+    events = fake.run_events()
+    assert len(events) == 2
+    prompt = events[1]["stdin"]
+    assert "a previous run of this same session was interrupted" in prompt
+    assert "the previous attempt hit the turn limit; be more selective" in prompt
+    assert "check git_diff first" in prompt
+    assert "do not redo finished work" in prompt
+    final = json.loads(session_file.read_text(encoding="utf-8"))
+    assert final["state"] == "finished"
+    assert final["result"]["status"] == "ok"
+    assert "turns_exhausted" not in final
 
 
 def test_old_finished_session_without_state_is_loaded(tmp_path):

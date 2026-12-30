@@ -64,7 +64,7 @@ _LIMIT_KEYS = {
     "build_rounds", "conflict_rounds", "followups_per_ticket", "followup_depth",
     "max_diff_chars", "crash_claims", "limit_waits",
 }
-_HARNESS_KEYS = {"max_handovers", "limit_cooldown_s"}
+_HARNESS_KEYS = {"max_handovers", "limit_cooldown_s", "max_turn_continuations"}
 _SERVICE_KEYS = {"max_parallel", "event_days", "notify"}
 _PIPELINE_KEYS = {"work", "research", "merge"}
 
@@ -112,6 +112,7 @@ class ProviderConfig(Mapping[str, Any]):
 class HarnessConfig:
     max_handovers: int = 2
     limit_cooldown_s: int = 600
+    max_turn_continuations: int = 2
 
 
 @dataclass(frozen=True)
@@ -563,15 +564,22 @@ def _parse_native_provider(
 
 def _parse_harness(value: Any) -> HarnessConfig:
     table = _require_table(value, "harness")
-    allowed = {"max_handovers", "limit_cooldown_s"}
-    _reject_unknown(table, allowed, "harness")
+    _reject_unknown(table, set(_HARNESS_KEYS), "harness")
     max_handovers = _expect_int(
         _require_key(table, "max_handovers", "harness"), "harness.max_handovers", minimum=0,
     )
     cooldown = _expect_int(
         _require_key(table, "limit_cooldown_s", "harness"), "harness.limit_cooldown_s", minimum=0,
     )
-    return HarnessConfig(max_handovers=max_handovers, limit_cooldown_s=cooldown)
+    max_turn_continuations = _expect_int(
+        _require_key(table, "max_turn_continuations", "harness"),
+        "harness.max_turn_continuations", minimum=0,
+    )
+    return HarnessConfig(
+        max_handovers=max_handovers,
+        limit_cooldown_s=cooldown,
+        max_turn_continuations=max_turn_continuations,
+    )
 
 
 def _parse_model_ref(value: Any, path: str, providers: Mapping[str, ProviderConfig]) -> ModelRef:
