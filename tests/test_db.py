@@ -386,3 +386,59 @@ def test_old_named_column_inserts_still_work(tmp_path: Path) -> None:
         assert event["seq"] >= 1
     finally:
         conn.close()
+
+
+def test_old_requests_table_keeps_rows_and_widens_kind_for_checks(tmp_path: Path) -> None:
+    path = tmp_path / "state" / "queue.db"
+    conn = db.open(path)
+    conn.execute("DROP TABLE requests")
+    conn.execute("""CREATE TABLE requests (
+        id TEXT PRIMARY KEY,
+        kind TEXT NOT NULL CHECK (kind IN ('ticket', 'change')),
+        project_id TEXT NOT NULL,
+        ticket_id TEXT,
+        change_id INTEGER,
+        title TEXT NOT NULL,
+        body_json TEXT NOT NULL,
+        client TEXT NOT NULL,
+        digest TEXT NOT NULL,
+        state TEXT NOT NULL DEFAULT 'pending' CHECK (state IN ('pending', 'confirmed', 'discarded')),
+        created_at TEXT NOT NULL,
+        decided_at TEXT
+    ) STRICT""")
+    conn.execute("CREATE INDEX idx_requests_project ON requests(project_id, state)")
+    conn.execute(
+        "INSERT INTO requests(id, kind, project_id, title, body_json, client, digest, "
+        "state, created_at) VALUES (?, 'ticket', 'p1', 'Old', ?, 'c', 'd', 'pending', ?)",
+        ("r-00000001", '{"template": "feature", "fields": {"description": "x"}}',
+         "2026-01-01T00:00:00.000000+00:00"),
+    )
+    conn.commit()
+    conn.close()
+
+    reopened = db.open(path)
+    try:
+        assert reopened.execute("PRAGMA user_version").fetchone()[0] == 1
+        rows = reopened.execute("SELECT id, kind, title FROM requests").fetchall()
+        assert [tuple(row) for row in rows] == [("r-00000001", "ticket", "Old")]
+        reopened.execute(
+            "INSERT INTO requests(id, kind, project_id, title, body_json, client, digest, "
+            "state, created_at) VALUES (?, 'checks', 'p1', '', ?, 'c', 'd2', 'pending', ?)",
+            ("r-00000002", '{"checks": ["echo ok"], "base_checks": []}',
+             "2026-01-01T00:00:00.000000+00:00"),
+        )
+        reopened.commit()
+        kinds = [row[0] for row in reopened.execute("SELECT kind FROM requests ORDER BY id")]
+        assert kinds == ["ticket", "checks"]
+        indexes = {
+            str(row[1]) for row in reopened.execute("PRAGMA index_list(requests)")
+        }
+        assert "idx_requests_project" in indexes
+    finally:
+        reopened.close()
+    # Opening again is idempotent.
+    again = db.open(path)
+    try:
+        assert again.execute("SELECT COUNT(*) FROM requests").fetchone()[0] == 2
+    finally:
+        again.close()

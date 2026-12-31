@@ -653,6 +653,8 @@ def test_prompts_cover_roles_tools_followups_and_constraints() -> None:
     assert "fresh session" in build
     assert "`git_diff` first" in build
     assert "`git` does not work inside commands" in build
+    assert "without changing any file" in build
+    assert "explain why" in build
     qa = load_prompt("qa")
     assert "`git` does not work inside commands" in qa
     assert "Writes do not persist between commands" in qa
@@ -685,7 +687,7 @@ def test_owned_files_have_no_forbidden_references() -> None:
     }
     extra_agents = {"researcher", "resolver", "merge-tester", "merge-reviewer"}
     assert prompt_names == {
-        "contract.md", *[f"{role}.md" for role in ROLE_OUTPUTS], *[f"{name}.md" for name in extra_agents],
+        "contract.md", "diagnose.md", *[f"{role}.md" for role in ROLE_OUTPUTS], *[f"{name}.md" for name in extra_agents],
     }
 
 

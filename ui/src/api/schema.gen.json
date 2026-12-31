@@ -2578,6 +2578,30 @@
       "title": "ExternalChangeParams",
       "type": "object"
     },
+    "ExternalChecksParams": {
+      "additionalProperties": false,
+      "properties": {
+        "checks": {
+          "items": {
+            "type": "string"
+          },
+          "maxItems": 30,
+          "title": "Checks",
+          "type": "array"
+        },
+        "project_id": {
+          "pattern": "^[a-z][a-z0-9-]{0,31}$",
+          "title": "Project Id",
+          "type": "string"
+        }
+      },
+      "required": [
+        "project_id",
+        "checks"
+      ],
+      "title": "ExternalChecksParams",
+      "type": "object"
+    },
     "ExternalCreateParams": {
       "additionalProperties": false,
       "properties": {
@@ -2666,7 +2690,8 @@
             {
               "enum": [
                 "ticket",
-                "change"
+                "change",
+                "checks"
               ],
               "type": "string"
             },
@@ -5661,6 +5686,20 @@
     "ProjectDoc": {
       "additionalProperties": false,
       "properties": {
+        "check_timeout_s": {
+          "anyOf": [
+            {
+              "maximum": 7200,
+              "minimum": 10,
+              "type": "integer"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Check Timeout S"
+        },
         "checks": {
           "items": {
             "type": "string"
@@ -5781,6 +5820,20 @@
     "ProjectDocInput": {
       "additionalProperties": false,
       "properties": {
+        "check_timeout_s": {
+          "anyOf": [
+            {
+              "maximum": 7200,
+              "minimum": 10,
+              "type": "integer"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Check Timeout S"
+        },
         "checks": {
           "items": {
             "type": "string"
@@ -7079,6 +7132,33 @@
     "Request": {
       "additionalProperties": false,
       "properties": {
+        "checks": {
+          "anyOf": [
+            {
+              "items": {
+                "type": "string"
+              },
+              "type": "array"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Checks"
+        },
+        "checks_changed": {
+          "anyOf": [
+            {
+              "type": "boolean"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Checks Changed"
+        },
         "client": {
           "title": "Client",
           "type": "string"
@@ -7109,7 +7189,8 @@
         "kind": {
           "enum": [
             "ticket",
-            "change"
+            "change",
+            "checks"
           ],
           "title": "Kind",
           "type": "string"
@@ -7219,14 +7300,19 @@
       "additionalProperties": false,
       "properties": {
         "ticket_id": {
-          "pattern": "^[a-z][a-z0-9-]{0,31}$",
-          "title": "Ticket Id",
-          "type": "string"
+          "anyOf": [
+            {
+              "pattern": "^[a-z][a-z0-9-]{0,31}$",
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Ticket Id"
         }
       },
-      "required": [
-        "ticket_id"
-      ],
       "title": "RequestConfirmResult",
       "type": "object"
     },
@@ -9542,6 +9628,188 @@
       "title": "TicketCreateResult",
       "type": "object"
     },
+    "TicketDiagnoseParams": {
+      "additionalProperties": false,
+      "properties": {
+        "id": {
+          "pattern": "^[a-z][a-z0-9-]{0,31}$",
+          "title": "Id",
+          "type": "string"
+        },
+        "interrupt_id": {
+          "title": "Interrupt Id",
+          "type": "string"
+        }
+      },
+      "required": [
+        "id",
+        "interrupt_id"
+      ],
+      "title": "TicketDiagnoseParams",
+      "type": "object"
+    },
+    "TicketDiagnoseResult": {
+      "additionalProperties": false,
+      "properties": {
+        "created_at": {
+          "pattern": "^\\d{4}-\\d{2}-\\d{2}T\\d{2}:\\d{2}:\\d{2}(?:\\.\\d{6})?(?:\\+00:00|Z)$",
+          "title": "Created At",
+          "type": "string"
+        },
+        "error": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Error"
+        },
+        "id": {
+          "pattern": "^[a-z][a-z0-9-]{0,31}$",
+          "title": "Id",
+          "type": "string"
+        },
+        "kind": {
+          "enum": [
+            "work",
+            "research",
+            "merge"
+          ],
+          "title": "Kind",
+          "type": "string"
+        },
+        "not_before": {
+          "anyOf": [
+            {
+              "pattern": "^\\d{4}-\\d{2}-\\d{2}T\\d{2}:\\d{2}:\\d{2}(?:\\.\\d{6})?(?:\\+00:00|Z)$",
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Not Before"
+        },
+        "parent_id": {
+          "anyOf": [
+            {
+              "pattern": "^[a-z][a-z0-9-]{0,31}$",
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Parent Id"
+        },
+        "priority": {
+          "enum": [
+            "high",
+            "normal",
+            "low"
+          ],
+          "title": "Priority",
+          "type": "string"
+        },
+        "project_id": {
+          "anyOf": [
+            {
+              "pattern": "^[a-z][a-z0-9-]{0,31}$",
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Project Id"
+        },
+        "question_kind": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Question Kind"
+        },
+        "stage": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Stage"
+        },
+        "start": {
+          "enum": [
+            "auto",
+            "now",
+            "hold"
+          ],
+          "title": "Start",
+          "type": "string"
+        },
+        "state": {
+          "enum": [
+            "queued",
+            "running",
+            "needs_you",
+            "failed",
+            "done",
+            "cancelled"
+          ],
+          "title": "State",
+          "type": "string"
+        },
+        "template": {
+          "enum": [
+            "free",
+            "feature",
+            "bug",
+            "refactor",
+            "research"
+          ],
+          "title": "Template",
+          "type": "string"
+        },
+        "title": {
+          "title": "Title",
+          "type": "string"
+        },
+        "updated_at": {
+          "pattern": "^\\d{4}-\\d{2}-\\d{2}T\\d{2}:\\d{2}:\\d{2}(?:\\.\\d{6})?(?:\\+00:00|Z)$",
+          "title": "Updated At",
+          "type": "string"
+        }
+      },
+      "required": [
+        "id",
+        "title",
+        "kind",
+        "template",
+        "priority",
+        "state",
+        "start",
+        "created_at",
+        "updated_at"
+      ],
+      "title": "TicketDiagnoseResult",
+      "type": "object"
+    },
     "TicketDiffParams": {
       "additionalProperties": false,
       "properties": {
@@ -9624,6 +9892,189 @@
       "description": "Existing ticket events keep their unchanged, free-form data.",
       "properties": {},
       "title": "TicketEventData",
+      "type": "object"
+    },
+    "TicketFixParams": {
+      "additionalProperties": false,
+      "description": "Apply the changes that the question of the ticket shows. There is nothing to choose here.",
+      "properties": {
+        "id": {
+          "pattern": "^[a-z][a-z0-9-]{0,31}$",
+          "title": "Id",
+          "type": "string"
+        },
+        "interrupt_id": {
+          "title": "Interrupt Id",
+          "type": "string"
+        }
+      },
+      "required": [
+        "id",
+        "interrupt_id"
+      ],
+      "title": "TicketFixParams",
+      "type": "object"
+    },
+    "TicketFixResult": {
+      "additionalProperties": false,
+      "properties": {
+        "created_at": {
+          "pattern": "^\\d{4}-\\d{2}-\\d{2}T\\d{2}:\\d{2}:\\d{2}(?:\\.\\d{6})?(?:\\+00:00|Z)$",
+          "title": "Created At",
+          "type": "string"
+        },
+        "error": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Error"
+        },
+        "id": {
+          "pattern": "^[a-z][a-z0-9-]{0,31}$",
+          "title": "Id",
+          "type": "string"
+        },
+        "kind": {
+          "enum": [
+            "work",
+            "research",
+            "merge"
+          ],
+          "title": "Kind",
+          "type": "string"
+        },
+        "not_before": {
+          "anyOf": [
+            {
+              "pattern": "^\\d{4}-\\d{2}-\\d{2}T\\d{2}:\\d{2}:\\d{2}(?:\\.\\d{6})?(?:\\+00:00|Z)$",
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Not Before"
+        },
+        "parent_id": {
+          "anyOf": [
+            {
+              "pattern": "^[a-z][a-z0-9-]{0,31}$",
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Parent Id"
+        },
+        "priority": {
+          "enum": [
+            "high",
+            "normal",
+            "low"
+          ],
+          "title": "Priority",
+          "type": "string"
+        },
+        "project_id": {
+          "anyOf": [
+            {
+              "pattern": "^[a-z][a-z0-9-]{0,31}$",
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Project Id"
+        },
+        "question_kind": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Question Kind"
+        },
+        "stage": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Stage"
+        },
+        "start": {
+          "enum": [
+            "auto",
+            "now",
+            "hold"
+          ],
+          "title": "Start",
+          "type": "string"
+        },
+        "state": {
+          "enum": [
+            "queued",
+            "running",
+            "needs_you",
+            "failed",
+            "done",
+            "cancelled"
+          ],
+          "title": "State",
+          "type": "string"
+        },
+        "template": {
+          "enum": [
+            "free",
+            "feature",
+            "bug",
+            "refactor",
+            "research"
+          ],
+          "title": "Template",
+          "type": "string"
+        },
+        "title": {
+          "title": "Title",
+          "type": "string"
+        },
+        "updated_at": {
+          "pattern": "^\\d{4}-\\d{2}-\\d{2}T\\d{2}:\\d{2}:\\d{2}(?:\\.\\d{6})?(?:\\+00:00|Z)$",
+          "title": "Updated At",
+          "type": "string"
+        }
+      },
+      "required": [
+        "id",
+        "title",
+        "kind",
+        "template",
+        "priority",
+        "state",
+        "start",
+        "created_at",
+        "updated_at"
+      ],
+      "title": "TicketFixResult",
       "type": "object"
     },
     "TicketGetParams": {
@@ -11931,6 +12382,21 @@
         "$ref": "#/$defs/ExternalStatus"
       }
     },
+    "external.checks": {
+      "errors": [
+        "INVALID_PARAMS",
+        "NOT_FOUND",
+        "LIMIT",
+        "INVALID_DOCUMENT"
+      ],
+      "mutates": true,
+      "params": {
+        "$ref": "#/$defs/ExternalChecksParams"
+      },
+      "result": {
+        "$ref": "#/$defs/ExternalStatus"
+      }
+    },
     "external.create": {
       "errors": [
         "INVALID_PARAMS",
@@ -12337,7 +12803,9 @@
       "errors": [
         "NOT_FOUND",
         "BAD_STATE",
-        "INVALID_PARAMS"
+        "INVALID_PARAMS",
+        "CONFLICT",
+        "INVALID_DOCUMENT"
       ],
       "mutates": true,
       "params": {
@@ -12542,6 +13010,19 @@
         "$ref": "#/$defs/TicketCreateResult"
       }
     },
+    "ticket.diagnose": {
+      "errors": [
+        "BAD_STATE",
+        "CONFLICT"
+      ],
+      "mutates": true,
+      "params": {
+        "$ref": "#/$defs/TicketDiagnoseParams"
+      },
+      "result": {
+        "$ref": "#/$defs/TicketDiagnoseResult"
+      }
+    },
     "ticket.diff": {
       "errors": [
         "NOT_FOUND"
@@ -12552,6 +13033,20 @@
       },
       "result": {
         "$ref": "#/$defs/TicketDiffResult"
+      }
+    },
+    "ticket.fix": {
+      "errors": [
+        "BAD_STATE",
+        "CONFLICT",
+        "INVALID_DOCUMENT"
+      ],
+      "mutates": true,
+      "params": {
+        "$ref": "#/$defs/TicketFixParams"
+      },
+      "result": {
+        "$ref": "#/$defs/TicketFixResult"
       }
     },
     "ticket.get": {

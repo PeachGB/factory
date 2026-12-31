@@ -22,7 +22,7 @@ EXPECTED_METHODS = {
     "ticket.list", "ticket.get", "ticket.preflight", "ticket.create",
     "ticket.update", "ticket.start", "ticket.interrupt", "ticket.change",
     "ticket.answer", "ticket.approve", "ticket.reject", "ticket.cancel",
-    "ticket.retry", "ticket.priority", "ticket.diff", "ticket.try",
+    "ticket.retry", "ticket.priority", "ticket.diagnose", "ticket.diff", "ticket.fix", "ticket.try",
     "ticket.try_stop",
     "run.get", "event.list", "event.subscribe", "event.unsubscribe",
     "pipeline.list", "pipeline.get", "pipeline.validate", "pipeline.save",
@@ -37,7 +37,7 @@ EXPECTED_METHODS = {
     "branch.list", "branch_merge.list", "branch_merge.get",
     "branch_merge.create", "branch_merge.renew", "branch_merge.apply",
     "branch_merge.discard",
-    "external.projects", "external.create", "external.change", "external.status",
+    "external.projects", "external.create", "external.change", "external.checks", "external.status",
     "request.list", "request.confirm", "request.discard",
 }
 

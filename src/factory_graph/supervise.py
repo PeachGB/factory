@@ -17,10 +17,12 @@ from .docstore import DocStore, Invalid, NotFound
 from .gitflow import GitWorkspace
 from .integration import Integration
 from .keys import default_stores
+from .language import read_language
 from .mergeflow import MergeDesk, MergeWorkspace, merge_plan
 from .pipeline import InvalidPipeline
 from .projects import ProjectStore
 from .queue import Claim, StateError, TicketQueue
+from .rescue import Rescue
 from .worker import Terminated, Worker, signal_guard
 
 RECORDED, NOT_CLAIMED, NOTHING_TO_CLAIM = 0, 1, 3
@@ -168,6 +170,12 @@ def _run(
         app = App(
             assignment.config, state_dir, harness=harness, workspace=workspace, queue=queue, env=env,
             key_stores=default_stores(config_dir), prompts=assignment.prompts,
+            rescue=lambda app: Rescue(
+                project, state_dir, lambda: app._sandbox_settings(project.repo), env=env,
+                checks=None if ticket.checks else project.checks,
+                language=read_language(config_dir, env), redact=app.redact,
+                valid_path=lambda path: _allowed_folder(projects, project, path),
+            ),
         )
         app.preflight()
     except (InvalidPipeline, Invalid) as exc:
@@ -199,6 +207,11 @@ def _run(
         BranchDesk(queue, integration).finished(ended)
     else:
         integration.refresh_after(project)
+
+
+def _allowed_folder(projects: ProjectStore, project: ProjectDoc, path: str) -> bool:
+    wanted = project.model_copy(update={"extra_ro_paths": [*project.extra_ro_paths, path]})
+    return not any(i.path.startswith("extra_ro_paths") for i in projects.validate(wanted))
 
 
 def _gate(projects: ProjectStore, project: ProjectDoc, kind: str):

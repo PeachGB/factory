@@ -4,10 +4,16 @@ from __future__ import annotations
 import json
 import os
 import signal
+import socket
+import sqlite3
 import subprocess
 import sys
+import threading
 import time
+import zipfile
 from collections.abc import Callable, Iterator
+from functools import partial
+from http.server import SimpleHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from typing import Any
 
@@ -206,6 +212,136 @@ def test_auto_project_works_through_its_queue_and_a_restart(flow: Flow) -> None:
     events = flow("event.list", ticket_id=second, kinds=["tool", "text"], limit=200)["events"]
     assert {e["kind"] for e in events} == {"tool", "text"} and all(e["run_id"] for e in events)
     assert done["result"]["sha"] == git(flow.repo, "rev-parse", "factory/integration")
+
+
+def _stops(flow: Flow, tickets: list[str]) -> list[dict[str, Any]]:
+    return [flow.reach(t, "needs_you")["question"] for t in tickets]
+
+
+def _diagnoses(flow: Flow, tickets: list[str]) -> int:
+    return sum(1 for t in tickets for r in flow("ticket.get", id=t)["runs"] if r["node"] == "diagnose")
+
+
+def test_one_press_fixes_every_ticket_stopped_for_the_same_thing(flow: Flow) -> None:
+    project = flow.project(mode="auto", checks=["sleep 30 # [faster]"], check_timeout_s=10)
+    tickets = [flow.ticket(project, name) for name in ("Uno", "Dos", "Tres", "Cuatro")]
+    cards = _stops(flow, tickets)
+    assert all(q["kind"] == "checks_blocked" and [c["kind"] for c in q["context"]["changes"]] == ["checks"] for q in cards)
+    assert _diagnoses(flow, tickets) == 1
+    assert not [r for t in tickets for r in flow("ticket.get", id=t)["runs"] if r["role"] == "build"]
+    assert flow.error("ticket.fix", id=tickets[2], interrupt_id="another")[0] == "CONFLICT"
+    flow("ticket.fix", id=tickets[2], interrupt_id=cards[2]["interrupt_id"])
+    for ticket in tickets:                      # the others go on by themselves
+        flow.reach(ticket, "done")
+    assert flow("project.list")["projects"][0]["doc"]["checks"] == ["test -f README.md"]
+    assert _diagnoses(flow, tickets) == 1
+    assert flow.error("ticket.fix", id=tickets[2], interrupt_id=cards[2]["interrupt_id"])[0] == "BAD_STATE"
+
+
+def test_stops_stored_by_the_version_before_recover_when_the_service_starts(flow: Flow) -> None:
+    project = flow.project(mode="auto", checks=["sleep 30 # [faster]"], check_timeout_s=10)
+    tickets = [flow.ticket(project, name) for name in ("Uno", "Dos", "Tres")]
+    _stops(flow, tickets)
+    flow.stop()
+    # As that version left them: each ticket with a proposal of its own, and the project fixed from another one.
+    with sqlite3.connect(flow.state / "queue.db") as db:
+        for n, ticket in enumerate(tickets):
+            question = json.loads(db.execute("SELECT question_json FROM tickets WHERE id = ?", (ticket,)).fetchone()[0])
+            question["context"].pop("settings")
+            question["context"]["changes"] = [
+                {"kind": "checks", "from": ["sleep 30 # [faster]"], "to": [f"echo {n}"]}, {"kind": "timeout", "from": 10, "to": 60 + n},
+            ]
+            db.execute("UPDATE tickets SET question_json = ? WHERE id = ?", (json.dumps(question), ticket))
+    path = next((Path(flow.env["XDG_CONFIG_HOME"]) / "factory-graph").rglob("projects/*.json"))
+    path.write_text(json.dumps({**json.loads(path.read_text()), "checks": ["true"], "check_timeout_s": 1800}))
+    flow.start()
+    for ticket in tickets:
+        flow.reach(ticket, "done")
+    assert flow("project.list")["projects"][0]["doc"]["checks"] == ["true"] and _diagnoses(flow, tickets) == 1
+
+
+def test_a_card_shows_and_applies_only_what_is_left_to_do(flow: Flow) -> None:
+    project = flow.project(mode="auto", checks=["sleep 30 # [faster]"], check_timeout_s=10)
+    ticket = flow.ticket(project, "Uno")
+    asked = _stops(flow, [ticket])[0]
+    flow.stop()
+    # A folder that nobody allowed yet: the ticket waits for the press although the checks changed.
+    folder = Path(flow.env["HOME"]) / ".local/bin"
+    folder.mkdir(parents=True)
+    with sqlite3.connect(flow.state / "queue.db") as db:
+        asked["context"]["changes"].insert(0, {"kind": "path", "tool": "mytool", "to": str(folder)})
+        db.execute("UPDATE tickets SET question_json = ? WHERE id = ?", (json.dumps(asked), ticket))
+    flow.start()
+    now = flow("project.list")["projects"][0]
+    flow("project.update", doc={**now["doc"], "checks": ["true"]}, base_hash=now["hash"])
+    time.sleep(3)
+    shown = flow("ticket.get", id=ticket)["ticket"]
+    context = shown["question"]["context"]
+    assert shown["state"] == "needs_you" and [c["kind"] for c in context["changes"]] == ["path"]
+    assert context["outdated"] is True and context["now"] == {"checks": ["true"], "limit": 10}
+    flow("ticket.fix", id=ticket, interrupt_id=asked["interrupt_id"])
+    assert flow("project.list")["projects"][0]["doc"]["extra_ro_paths"] == [str(folder)]
+    assert flow("project.list")["projects"][0]["doc"]["checks"] == ["true"]
+
+
+def test_after_a_failed_download_the_next_press_still_fixes_every_ticket(flow: Flow, tmp_path: Path) -> None:
+    folder = tmp_path / "packages"
+    folder.mkdir()
+    wheel, info = folder / "tiny-1.0-py3-none-any.whl", "tiny-1.0.dist-info"
+    with zipfile.ZipFile(wheel, "w") as made:
+        made.writestr("tiny.py", "")
+        made.writestr(f"{info}/METADATA", "Metadata-Version: 2.1\nName: tiny\nVersion: 1.0\n")
+        made.writestr(f"{info}/WHEEL", "Wheel-Version: 1.0\nGenerator: x\nRoot-Is-Purelib: true\nTag: py3-none-any\n")
+        made.writestr(f"{info}/RECORD", "".join(f"{name},,\n" for name in ("tiny.py", f"{info}/METADATA", f"{info}/WHEEL", f"{info}/RECORD")))
+    with socket.socket() as probe:
+        probe.bind(("127.0.0.1", 0))
+        port = probe.getsockname()[1]
+
+    def serve() -> ThreadingHTTPServer:
+        server = ThreadingHTTPServer(("127.0.0.1", port), partial(SimpleHTTPRequestHandler, directory=str(folder)))
+        threading.Thread(target=server.serve_forever, daemon=True).start()
+        return server
+
+    needs = f'dependencies = ["tiny @ http://127.0.0.1:{port}/{wheel.name}"]'
+    commit(flow.repo, "pyproject.toml", f'[project]\nname = "web"\nversion = "0"\nrequires-python = ">=3.10"\n{needs}\n')
+    server = serve()
+    try:
+        subprocess.run(["uv", "lock"], cwd=flow.repo, check=True, capture_output=True, env={**flow.env, "UV_CACHE_DIR": str(tmp_path / "uv")})
+    finally:
+        server.shutdown()
+        server.server_close()
+    commit(flow.repo, "uv.lock", (flow.repo / "uv.lock").read_text())
+    missing = "test -d $HOME/.cache/uv || { echo 'getaddrinfo ENOTFOUND pypi.org'; exit 1; }"
+    project = flow.project(mode="auto", checks=[missing], check_timeout_s=60)
+    tickets = [flow.ticket(project, name) for name in ("Uno", "Dos", "Tres")]
+    cards = _stops(flow, tickets)
+    flow("ticket.fix", id=tickets[0], interrupt_id=cards[0]["interrupt_id"])
+
+    def again() -> bool:                        # no server: each one stopped once more, or was not sent on
+        now = [flow("ticket.get", id=t)["ticket"] for t in tickets]
+        return all(t["state"] == "needs_you" for t in now) and any(t["question"]["context"]["cause"] == "prepare" for t in now)
+
+    flow.until(again, "the download to fail", 90)
+    time.sleep(3)
+    flow.until(again, "every ticket to wait", 90)
+    server = serve()
+    try:
+        asked = flow("ticket.get", id=tickets[1])["ticket"]["question"]
+        flow("ticket.fix", id=tickets[1], interrupt_id=asked["interrupt_id"])
+        for ticket in tickets:
+            flow.until(lambda t=ticket: flow("ticket.get", id=t)["ticket"]["state"] == "done", f"{ticket} to end", 90)
+    finally:
+        server.shutdown()
+        server.server_close()
+
+
+def test_a_ticket_opens_after_its_project_is_removed(flow: Flow) -> None:
+    project = flow.project(mode="auto")
+    ticket = flow.ticket(project, "Uno")
+    flow.reach(ticket, "done")
+    flow.idle()
+    flow("project.remove", id=project["doc"]["id"])
+    assert flow("ticket.get", id=ticket)["ticket"]["state"] == "done"
 
 
 def test_running_ticket_is_stopped_and_started_again(flow: Flow) -> None:

@@ -25,7 +25,7 @@ const ticketViews = new Map<string, TicketView>();
 const PANEL_ID = "ticket-agent-panel";
 
 export function Ticket({ project, id }: { project: Project; id: string }) {
-  const query = useQuery("ticket.get", { id }, (e) => e.ticket_id === id);
+  const query = useQuery("ticket.get", { id }, (e) => e.ticket_id === id || e.kind === "project");
   return <div className="ticket-page"><Loaded query={query} lines={8}>{({ ticket, runs, cursor }) => <Live project={project} ticket={ticket} runs={runs} cursor={cursor} reload={query.reload} />}</Loaded></div>;
 }
 
@@ -167,6 +167,7 @@ function Live({ project, ticket, runs, cursor, reload }: { project: Project; tic
       <TicketRequests project={project} ticket={ticket} />
       {ticket.state === "needs_you" && ticket.question && <NeedsYou ticket={ticket} project={project} runs={current} slot={slots.find((s) => s.id === ticket.question!.context.node)} onDiff={() => setTab("diff")} />}
       {branchMerge && <BranchMergeCard project={project} merge={branchMerge} ticketState={ticket.state} reload={refresh} />}
+      {ticket.state === "running" && (ticket.stage === "precheck" || ticket.stage === "diagnose") && <div className="notice" role="status"><Icon name="clock" /><span className="grow">{ticket.stage === "precheck" ? t("runningPrecheck") : t("runningDiagnose")}</span></div>}
       {pipelineError && <ErrorNote error={pipelineError} retry={reloadPipeline} />}
       {pipeline && <Stages stages={pipeline.stages} states={states} selected={node} onSelect={pickNode} label={t("homeStageOf")} runs={current} expanded={open} panelId={PANEL_ID} />}
       <span className="sr-only" role="status" aria-live="polite">{panelOpen && slot ? t("panelAria", { name: slot.label }) : ""}</span>
@@ -239,6 +240,7 @@ function Done({ ticket, project }: { ticket: TicketDoc; project: Project }) {
   const sha = typeof ticket.result?.sha === "string" ? ticket.result.sha : null;
   if (ticket.kind === "research") return <div className="notice notice-ok"><Icon name="check" /><span className="grow">{t("ticketResearchDone")}</span></div>;
   if (ticket.kind === "merge") return <div className="notice notice-ok"><Icon name="check" /><span className="grow">{t("ticketMergeDonePrefix")}{sha && <> (<code className="selectable">{sha.slice(0, 10)}</code>)</>}{t("ticketMergeDoneSuffix")}</span><Button small onClick={() => go({ at: "merge", project: project.doc.id })}>{t("ticketSeeMerge")}</Button></div>;
+  if (!sha) return <div className="notice notice-ok"><Icon name="check" /><span className="grow">{t("ticketAlreadyDone")}</span></div>;
   return <div className="notice notice-ok"><Icon name="check" /><span className="grow">{t("ticketDonePrefix")} <code>{project.doc.integration_branch}</code>{sha && <> (<code className="selectable">{sha.slice(0, 10)}</code>)</>}.</span><Button small onClick={() => go({ at: "merge", project: project.doc.id })}>{t("ticketSeeMerge")}</Button></div>;
 }
 

@@ -31,6 +31,7 @@ class Output(StrEnum):
     VERDICT = "verdict"
     REPLY = "reply"
     PREFLIGHT = "preflight"
+    DIAGNOSIS = "diagnosis"
 
 
 class Status(StrEnum):
@@ -210,12 +211,26 @@ class Reply(_Strict):
     proposals: list[ReplyProposal] = Field(default_factory=list, max_length=5)
 
 
+class Diagnosis(_Strict):
+    """Why a ticket stopped and what would let it go on. rescue.py decides what of it can be offered."""
+    what: str = Field(min_length=1, max_length=600)
+    why: str = Field(min_length=1, max_length=2000)
+    dependencies: bool = False                                     # they have to be downloaded first
+    tool: str | None = Field(default=None, max_length=64)          # a program the checks need and do not find
+    checks: list[str] | None = Field(default=None, max_length=10)  # other checks, instead of all the current ones
+    checks_note: str | None = Field(default=None, max_length=600)  # what the other checks no longer test
+    timeout_s: int | None = Field(default=None, ge=10, le=7200)
+    guidance: str | None = Field(default=None, max_length=4000)    # for the agent that writes the code
+    already_done: bool = False                                     # nothing to change: the project has it
+
+
 OUTPUT_MODELS: dict[Output, type[_Strict]] = {
     Output.PLAN: Plan,
     Output.VERDICT: Verdict,
     Output.REPORT: Report,
     Output.REPLY: Reply,
     Output.PREFLIGHT: Preflight,
+    Output.DIAGNOSIS: Diagnosis,
 }
 
 

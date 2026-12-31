@@ -255,6 +255,35 @@ git for-each-ref --format='delete %(refname)' refs/factory-graph/merge | git upd
 git for-each-ref --format='delete %(refname)' refs/factory-graph/pins | git update-ref --stdin
 ```
 
+## When a ticket stops
+
+Before the first agent works on a ticket, the project's checks run once on the untouched code. No model is used, and the result is kept
+until the checks, the project's settings or its lock files change. If they cannot run in the sandbox (missing dependencies, a missing
+program, the time limit, tests that open their own sandbox), the ticket stops there instead of paying for builds that cannot help.
+
+Whatever the reason, an agent that only reads looks into it once, and the ticket shows what happened, why, and exactly what would change.
+**Arreglar y seguir** / **Fix it and go on** applies that and the ticket goes on by itself. It can only be one or more of these:
+
+- Download the dependencies with a fixed command for the lock file it finds: `uv sync --frozen`, `pnpm install --frozen-lockfile`,
+  `npm ci`, `cargo fetch --locked` or `go mod download`. Only this step has network. The code that packages run while they install can read
+  the project's code and the extra folders the project allows, and use that network, including services on your computer. It cannot see your
+  keys or other files. It runs on the code the ticket started from: a ticket can change which packages are installed, and the card says so,
+  but no command it wrote is run. If it changed how the project is built or the settings of the package manager, this is not offered. Checks and
+  agents then use the downloads without network and cannot change them. One press covers every ticket of the project with the same lock
+  files; new lock files need a new press.
+- Let the sandbox read the folder of a program that you have installed.
+- Raise the time limit of the checks, up to 2 hours, for this project. It is also the limit of each command of the agents.
+- Replace the checks. The card says what is no longer tested.
+- Give an instruction to the agent that goes on, or close the ticket when the project already does what it asks.
+
+One press is enough for all the tickets of the project that stopped at the checks: the others go on by themselves with the project's new
+settings, also when you change those settings by hand (if the new checks already fail before the ticket, it asks you first). A ticket keeps waiting only if it needs a download or a folder that you have not allowed
+yet. A stop before the first build is about the project, so its tickets share one diagnosis for a day.
+
+The same happens at the round limit and when a build changes nothing. You can always answer something else: at the first stop, any text makes
+the ticket go on anyway, which is what you want when the ticket is there to repair the checks. If the agent cannot find the reason, the card
+says so and lets you try again.
+
 ## Merge your own branches
 
 On the project page, **Merge branches** opens a dialog. Choose a destination branch and 1 to 10 local
@@ -317,11 +346,17 @@ The tools are:
 - `create_ticket`: file a request for a new ticket from a template (`feature`, `bug`, `refactor` or
   `research`), with a title and its fields.
 - `request_change`: file a change for an existing ticket id (`t-...`).
+- `set_project_checks`: file a request that replaces the project's checks with a list of commands (at
+  most 30 commands and 20,000 characters in total).
 - `ticket_status`: read the state of a request (`r-...`) or a ticket (`t-...`) by id.
 
 The tools only file a request. **Nothing is created and nothing runs until you confirm it in the
 factory-graph app.** The app shows each request as a card with its whole text; confirm creates the
-ticket or change (in manual mode you can also confirm and start), and discard throws it away. A change
+ticket or change (in manual mode you can also confirm and start), and discard throws it away. A checks
+request shows every command in full next to the project's current checks and says they will run on the
+project's tickets; confirming replaces the project's checks, and discarding changes nothing. If the
+project's checks changed after the request was filed, the card warns you before you click and confirm
+cannot be used: ask the chat to send the request again. A change
 filed against a ticket follows the same rules as a change written in the app: it shows whether it will
 be applied now, after a question or approval, on retry, or as a new ticket, and a cancelled ticket
 cannot take a change. Confirmed text reaches the agents as your own request; the sandbox, reviews and
@@ -330,7 +365,8 @@ approval still apply.
 Sending the same content again returns the same request, including from another chat, and is not
 counted twice. A discarded request cannot be filed again for 24 hours. Limits: 20 waiting requests per
 project, 30 new requests per hour across all projects, and 20,000 characters for the title plus the
-rendered ticket text, or for a change text. Invisible and control characters and long runs of blank
+rendered ticket text, for a change text, or for the commands of a checks request, which also takes at
+most 30 commands. Invisible and control characters and long runs of blank
 lines or spaces are refused. The client name is whatever the chat says it is, is stored as plain text,
 shown as not verified, and is dropped from the request identity.
 

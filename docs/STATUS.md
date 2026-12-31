@@ -25,6 +25,7 @@ Every part below ended with an independent ACCEPT. Most were rejected at least o
 | Create agents and pipelines from zero, and set the default from the editor | `creators/rev-1.md` | General review with the demo service in Chromium; `ui/e2e/creators.mjs`; the blank work and research pipelines ran to the end with the demo harness |
 | More actions in the project's chat: cards with facts and warnings, and buttons that open a screen | `chat-all/sec-1.md`, `chat-all/sec-2.md`, `chat-all/rev-1.md` | General and security reviews; `ui/e2e/chat.mjs`; every kind went from a real proposal to its effect in Chromium with the demo service |
 | Remaining usage of the account in the Usage tab (OpenCode Go and Claude) | `quota/sec-1.md`, `quota/rev-1.md` | General and security reviews with a fake server and a fake `claude`; `ui/e2e/quota.mjs`; one real read of each report by the service |
+| Stops that explain themselves, with one button that applies the fix | `auto-fix/sec-2.md`, `auto-fix/rev-2.md` | General and security reviews; `tests/test_rescue.py` with the real sandbox and git; `ui/e2e/stops.mjs`; this repository with `make test` in an isolated service, diagnosed by glm-5.3 |
 
 QA clicked these for real in the native window: add project, "Probar", merge apply, import apply, save an agent, and more than 20
 desktop notifications (dunst). Its report is `~/.cache/factory-graph-qa/report.md`. Screens changed after c21b9ec (chat proposals,
@@ -134,6 +135,27 @@ App and service:
 - A blank merge pipeline was run only without a conflict that needs solving: the demo agent does not solve one.
 - Account usage: after a failed read, the earlier numbers stay with their reading time, however old. A personal Claude skill named "usage"
   might replace the built-in report and spend some of the account; not tried.
+- Stops with a fix: only uv, pnpm, npm, cargo and go projects have a command to download dependencies; others get an explanation. It needs
+  bubblewrap with overlays (0.11). The downloads have no size limit. "Probar" does not use them yet. A ticket that changes how the project is built
+  or the settings of its package manager gets no such button. Any edit of `package.json` or `pyproject.toml` needs a new press if the checks
+  then miss the packages.
+- The card of a stop: the agent's explanation does not mark hidden characters (the list of changes does), a very long check scrolls inside
+  its box, and only the first 20 files are listed.
+- A check that starts failing for a reason of the machine after it ran here once (a program was uninstalled, the disk is full) is treated as
+  a failure of the code until the round limit.
+- Downloads made for a ticket that adds an install script do not run it (that is on purpose), and are used again after the ticket lands, until
+  a package file changes or 14 days without use.
+- The check for archives among the lock files misses unusual ways to write a tar checksum. No pnpm tried (9, 10 and 12) installs an archive
+  written only in text, so nothing gets through today; `auto-fix/rev-2.md` has a stricter version.
+- A ticket with checks of its own (only from the command line) forgets the ones a press replaced if it fails and is started again.
+- Text typed at the stop "commit refused" reaches no agent; the button's instruction does. Several queued tickets of a project that stop for
+  the same reason each repeat the early run of the checks (the diagnosis is shared while the integration branch does not move).
+- Checks changed by hand to some that already fail before the ticket: the tickets that were stopped stop once more, as if an agent had
+  proposed them. Any text makes them go on. A new ticket does not stop.
+- `config.toml` edited by hand while the service runs: the workers read the new sandbox folders and time limit, the service the old ones
+  until it restarts. If a folder was added, a download asked meanwhile is asked again after each press. Restart the service after the edit.
+- A ticket that starts again and whose only leftovers are files that git ignores still shares its diagnosis with the others.
+- The early run of the checks adds their time to the first ticket after each change of the checks, the settings or the lock files.
 - In the pipeline editor the red return lines are drawn over their own labels.
 - Claude Code reports `opus` and not a version, so an agent set to `opus` shows "Opus" without a number.
 - A model list request has no upper limit in time if the provider sends its answer very slowly, or endless "100 Continue" answers: then

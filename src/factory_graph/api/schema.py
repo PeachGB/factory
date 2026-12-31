@@ -131,6 +131,7 @@ class ProjectDocInput(_Strict):
     checks: list[str]
     network: bool | None = None
     extra_ro_paths: list[str]
+    check_timeout_s: int | None = Field(default=None, ge=10, le=7200)
     integration_branch: str
     target_branch: str | None = None
     pipeline: Id
@@ -838,6 +839,25 @@ class TicketAnswerParams(_Strict):
 
 
 class TicketAnswerResult(TicketRow):
+    pass
+
+
+class TicketFixParams(_Strict):
+    """Apply the changes that the question of the ticket shows. There is nothing to choose here."""
+    id: Id
+    interrupt_id: str
+
+
+class TicketFixResult(TicketRow):
+    pass
+
+
+class TicketDiagnoseParams(_Strict):
+    id: Id
+    interrupt_id: str
+
+
+class TicketDiagnoseResult(TicketRow):
     pass
 
 
@@ -1612,7 +1632,7 @@ class ExternalProject(_Strict):
 class ExternalStatus(_Strict):
     request_id: Id | None = None
     request_state: RequestState | None = None
-    kind: Literal["ticket", "change"] | None = None
+    kind: Literal["ticket", "change", "checks"] | None = None
     project_id: Id
     title: str
     ticket_id: Id | None = None
@@ -1624,7 +1644,7 @@ class ExternalStatus(_Strict):
 
 class Request(_Strict):
     id: Id
-    kind: Literal["ticket", "change"]
+    kind: Literal["ticket", "change", "checks"]
     state: RequestState
     project_id: Id
     ticket_id: Id | None = None
@@ -1637,6 +1657,8 @@ class Request(_Strict):
     outcome: Literal[
         "applied", "on_retry", "after_answer", "after_approval", "new_ticket", "cancelled"
     ] | None = None
+    checks: list[str] | None = None             # kind "checks": the proposed commands, in full
+    checks_changed: bool | None = None          # kind "checks": the project's checks moved since filing
 
 
 class ExternalProjectsParams(_Strict):
@@ -1659,6 +1681,11 @@ class ExternalChangeParams(_Strict):
     text: str
 
 
+class ExternalChecksParams(_Strict):
+    project_id: Id
+    checks: list[str] = Field(max_length=30)
+
+
 class ExternalStatusParams(_Strict):
     id: Id
 
@@ -1679,7 +1706,7 @@ class RequestConfirmParams(_Strict):
 
 
 class RequestConfirmResult(_Strict):
-    ticket_id: Id
+    ticket_id: Id | None = None     # null when confirming a checks request
 
 
 class RequestDiscardParams(_Strict):
@@ -2023,6 +2050,12 @@ METHODS: dict[str, Method] = {
     "ticket.answer": Method(
         TicketAnswerParams, TicketAnswerResult, ("BAD_STATE", "CONFLICT"), True,
     ),
+    "ticket.fix": Method(
+        TicketFixParams, TicketFixResult, ("BAD_STATE", "CONFLICT", "INVALID_DOCUMENT"), True,
+    ),
+    "ticket.diagnose": Method(
+        TicketDiagnoseParams, TicketDiagnoseResult, ("BAD_STATE", "CONFLICT"), True,
+    ),
     "ticket.approve": Method(
         TicketApproveParams, TicketApproveResult, ("BAD_STATE", "CONFLICT"), True,
     ),
@@ -2149,13 +2182,17 @@ METHODS: dict[str, Method] = {
         ExternalChangeParams, ExternalStatus,
         ("INVALID_PARAMS", "NOT_FOUND", "BAD_STATE", "LIMIT"), True,
     ),
+    "external.checks": Method(
+        ExternalChecksParams, ExternalStatus,
+        ("INVALID_PARAMS", "NOT_FOUND", "LIMIT", "INVALID_DOCUMENT"), True,
+    ),
     "external.status": Method(
         ExternalStatusParams, ExternalStatus, ("NOT_FOUND",), False,
     ),
     "request.list": Method(RequestListParams, RequestListResult, ("NOT_FOUND",), False),
     "request.confirm": Method(
         RequestConfirmParams, RequestConfirmResult,
-        ("NOT_FOUND", "BAD_STATE", "INVALID_PARAMS"), True,
+        ("NOT_FOUND", "BAD_STATE", "INVALID_PARAMS", "CONFLICT", "INVALID_DOCUMENT"), True,
     ),
     "request.discard": Method(
         RequestDiscardParams, RequestDiscardResult, ("NOT_FOUND", "BAD_STATE"), True,

@@ -54,8 +54,12 @@ def project_config(config: Config, project: ProjectDoc) -> Config:
     repo = RepoConfig(
         checks=tuple(project.checks), network=project.network, extra_ro_paths=tuple(project.extra_ro_paths),
     )
+    sandbox = config.sandbox
+    if project.check_timeout_s is not None:
+        sandbox = replace(sandbox, command_timeout_s=project.check_timeout_s)
     return replace(
         config,
+        sandbox=sandbox,
         git=replace(config.git, integration_branch=project.integration_branch),
         repos={os.path.realpath(project.repo): repo},
     )

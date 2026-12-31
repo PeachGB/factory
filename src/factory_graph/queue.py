@@ -863,9 +863,11 @@ class TicketQueue:
         *,
         interrupt_id: str | None = None,
         decision: str | None = None,
+        skip: Iterable[str] | None = None,
     ) -> Ticket:
+        """`skip`, only with "fix": the changes of the card that the project's settings of now replace."""
         ticket_id = _ticket_id(ticket_id)
-        if decision is not None and decision not in ("approve", "reject"):
+        if decision is not None and decision not in ("approve", "reject", "fix", "diagnose"):
             raise ValueError(f"unknown decision: {decision}")
         with self._connect(immediate=True) as conn:
             ticket = self._get_on(conn, ticket_id)
@@ -886,6 +888,8 @@ class TicketQueue:
             answer: dict[str, Any] = {"interrupt_id": current, "text": text}
             if decision is not None:
                 answer["decision"] = decision
+            if skip is not None:
+                answer["skip"] = list(skip)
             self._transition(
                 ticket_id, ("needs_you",), "queued", conn=conn,
                 answer=answer, error=None, cancel_requested=False,

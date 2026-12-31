@@ -2,6 +2,7 @@ import { useEffect, useState } from "react";
 import { call, useAction, useQuery } from "../api/client";
 import type { Project, Request, Ticket } from "../api/types.gen";
 import { useText, visible, type MessageKey } from "../text";
+import { Icon } from "../ui/Icon";
 import { Button } from "../ui/kit";
 import { ErrorNote } from "../ui/kit-extra";
 
@@ -41,6 +42,17 @@ export function outcomeForCard(
   if (target.state === "loading") return { key: null, confirmDisabled: true };
   if (target.state === "failed") return { key: outcomeKey(request, mode, "now"), confirmDisabled: false };
   return { key: outcomeKey(request, mode, target.state === "none" ? target.start ?? null : target.start), confirmDisabled: false };
+}
+
+/** A checks request cannot be confirmed over checks that moved since it was filed, unless they already are its own. */
+export function checksCard(
+  request: Pick<Request, "checks" | "checks_changed">,
+  currentChecks: string[],
+): { stale: boolean; empty: boolean } {
+  const proposed = request.checks ?? [];
+  const applied = proposed.length === currentChecks.length
+    && proposed.every((command, index) => command === currentChecks[index]);
+  return { stale: Boolean(request.checks_changed) && !applied, empty: proposed.length === 0 };
 }
 
 type Action = ReturnType<typeof useAction>;
@@ -134,9 +146,12 @@ function RequestCard({ request, project, act, settled, reload, targetStart }: {
         : target.error ? { state: "failed" }
           : { state: "loading" };
   const { key: outcome, confirmDisabled } = outcomeForCard(request, project.doc.mode, lookup);
+  const checks = request.kind === "checks" ? checksCard(request, project.doc.checks) : { stale: false, empty: false };
   const heading = request.kind === "ticket"
     ? t("requestTicket")
-    : t("requestChange", { title: visible(request.title) });
+    : request.kind === "checks"
+      ? t("requestChecks")
+      : t("requestChange", { title: visible(request.title) });
   const perform = (work: () => Promise<unknown>) => void act.run(work).then(() => reload());
   const two = project.doc.mode === "manual" && request.kind === "ticket";
   const cancelled = request.outcome === "cancelled";
@@ -147,10 +162,26 @@ function RequestCard({ request, project, act, settled, reload, targetStart }: {
         <p className="small muted wrap-anywhere">{t("requestFrom", { ago: ago(request.created_at), client: visible(request.client) })}</p>
         {request.kind === "ticket" && <strong className="wrap-anywhere">{visible(request.title)}</strong>}
         {request.template && <span className="small muted wrap-anywhere">{templateName(request.template)}</span>}
-        <pre className="well wrap-anywhere" style={{ whiteSpace: "pre-wrap" }}>{visible(request.text)}</pre>
+        {request.kind === "checks" ? (
+          <>
+            <p className="small wrap-anywhere">{t("requestChecksHelp")}</p>
+            {checks.empty
+              ? <p className="small wrap-anywhere">{t("requestChecksEmpty")}</p>
+              : <pre className="well wrap-anywhere" style={{ whiteSpace: "pre-wrap" }}>{visible((request.checks ?? []).join("\n"))}</pre>}
+            <div className="stack">
+              <span className="small muted">{t("requestChecksCurrent")}</span>
+              {project.doc.checks.length
+                ? <pre className="well wrap-anywhere" style={{ whiteSpace: "pre-wrap" }}>{visible(project.doc.checks.join("\n"))}</pre>
+                : <p className="small muted wrap-anywhere">{t("requestChecksNone")}</p>}
+            </div>
+            {checks.stale && <div className="notice notice-call" role="alert"><Icon name="warn" /><span className="grow wrap-anywhere">{t("requestChecksChanged")}</span></div>}
+          </>
+        ) : (
+          <pre className="well wrap-anywhere" style={{ whiteSpace: "pre-wrap" }}>{visible(request.text)}</pre>
+        )}
         {outcome && <p className="small wrap-anywhere">{t(outcome)}</p>}
         <div className="row" style={{ flexWrap: "wrap" }}>
-          {!cancelled && <Button kind={two ? "plain" : "primary"} busy={act.busy} disabled={confirmDisabled || !settled}
+          {!cancelled && <Button kind={two ? "plain" : "primary"} busy={act.busy} disabled={confirmDisabled || checks.stale || !settled}
             onClick={() => perform(() => call("request.confirm", { id: request.id, start: false }))}>{t("requestConfirm")}</Button>}
           {!cancelled && two && <Button kind="primary" icon="play" busy={act.busy} disabled={confirmDisabled || !settled}
             onClick={() => perform(() => call("request.confirm", { id: request.id, start: true }))}>{t("requestConfirmStart")}</Button>}

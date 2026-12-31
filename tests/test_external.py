@@ -712,3 +712,204 @@ def test_old_database_gains_requests_table_and_schema_version(tmp_path: Path) ->
         "fields": {"description": "x"}}, client="c",
     )
     assert row["id"].startswith("r-") and repeated is False
+
+
+def _checks(client: RpcClient, pid: str, commands: list[str]):
+    return client.call("external.checks", {"project_id": pid, "checks": commands})
+
+
+def _project_view(api: Api, pid: str) -> dict[str, Any]:
+    return next(p for p in api.call("project.list")["projects"] if p["doc"]["id"] == pid)
+
+
+def _set_project_checks(api: Api, pid: str, commands: list[str]) -> dict[str, Any]:
+    current = _project_view(api, pid)
+    doc = {**current["doc"], "checks": commands}
+    return api.call("project.update", doc=doc, base_hash=current["hash"])
+
+
+def test_checks_request_files_confirms_and_discards(api: Api, tmp_path: Path) -> None:
+    repo, pid = _project(api, tmp_path, checks=["old check"])
+    before = _project_view(api, pid)
+    tickets_before = api.queue.list(project_id=pid)
+    cursor = api.queue.last_seq()
+
+    with _external(api, "chat") as ext:
+        filed = _checks(ext, pid, ["  echo one  ", "echo two"])
+        assert filed["request_id"].startswith("r-")
+        assert filed["request_state"] == "pending"
+        assert filed["kind"] == "checks"
+        assert filed["project_id"] == pid
+        assert filed["title"] == ""
+        assert filed["ticket_id"] is None
+        assert filed["new_ticket_id"] is None
+        assert filed["ticket_state"] is None
+        assert filed["waiting_for"] is None
+        assert filed["repeated"] is False
+        rid = filed["request_id"]
+
+        assert ext.call("external.status", {"id": rid}) == filed
+
+        # Filing only inserts a pending request: the project and its tickets are untouched.
+        after_filing = _project_view(api, pid)
+        assert after_filing["doc"] == before["doc"]
+        assert after_filing["hash"] == before["hash"]
+        assert api.queue.list(project_id=pid) == tickets_before
+        counts = after_filing["counts"]
+        assert counts["requests"] == 1
+
+        card = next(
+            r for r in api.call("request.list", project_id=pid)["requests"]
+            if r["id"] == rid
+        )
+        assert card["kind"] == "checks"
+        assert card["title"] == ""
+        assert card["template"] is None
+        assert card["outcome"] is None
+        assert card["text"] == "echo one\necho two"
+        assert card["checks"] == ["echo one", "echo two"]
+        assert card["checks_changed"] is False
+        assert card["client"] == "chat"
+
+    confirmed = api.call("request.confirm", id=rid, start=False)
+    assert confirmed == {"ticket_id": None}
+    after_confirm = _project_view(api, pid)
+    assert after_confirm["doc"]["checks"] == ["echo one", "echo two"]
+    expected_doc = {**before["doc"], "checks": ["echo one", "echo two"]}
+    assert after_confirm["doc"] == expected_doc
+    assert after_confirm["hash"] != before["hash"]
+    assert api.queue.list(project_id=pid) == tickets_before
+    assert ExternalStore(api.queue).get(rid)["state"] == "confirmed"
+    events = api.queue.read_events(after=cursor, project_id=pid, kinds=["project"])
+    assert [(e.data["id"], e.data["action"]) for e in events] == [
+        (pid, "request"), (pid, "updated"), (pid, "request_decided"),
+    ]
+
+    # A second request can be discarded: the project stays as it was.
+    with _external(api, "chat") as ext:
+        second = _checks(ext, pid, ["pytest -q"])
+        assert second["request_state"] == "pending"
+    assert api.call("request.discard", id=second["request_id"]) == {}
+    after_discard = _project_view(api, pid)
+    assert after_discard["doc"] == expected_doc
+    assert after_discard["hash"] == after_confirm["hash"]
+    assert ExternalStore(api.queue).get(second["request_id"])["state"] == "discarded"
+
+    # An empty list is accepted and clears the project's checks when confirmed.
+    with _external(api, "chat") as ext:
+        cleared = _checks(ext, pid, [])
+        assert cleared["request_state"] == "pending"
+    assert api.call("request.confirm", id=cleared["request_id"], start=False) == {"ticket_id": None}
+    assert _project_view(api, pid)["doc"]["checks"] == []
+
+
+def test_checks_requests_validate_commands_and_limits(api: Api, tmp_path: Path) -> None:
+    repo, pid = _project(api, tmp_path, checks=["echo base"])
+    before = _project_view(api, pid)
+    with _external(api, "chat") as ext:
+        def error(params: dict[str, Any]) -> RpcError:
+            with pytest.raises(RpcError) as caught:
+                ext.call("external.checks", params)
+            return caught.value
+
+        cases = [
+            ("blank command", {"project_id": pid, "checks": ["   "]}, "checks[0]", "P6"),
+            ("nul command", {"project_id": pid, "checks": ["echo hi\0"]}, "checks.0", "invisible"),
+            ("nul project rule", {"project_id": pid, "checks": ["echo hi\0"]}, "checks[0]", "P6"),
+            ("invisible", {"project_id": pid, "checks": ["echo\u200bhi"]}, "checks.0", "invisible"),
+            ("blank run", {"project_id": pid, "checks": ["echo" + " " * 80 + "hi"]}, "checks.0", "blank"),
+            ("too many commands", {"project_id": pid, "checks": ["echo ok"] * 31}, "checks", "too_long"),
+            ("too long", {"project_id": pid, "checks": ["x" * 10000, "y" * 10001]}, "checks", "too_long"),
+            ("not a list", {"project_id": pid, "checks": "echo ok"}, "checks", "list_type"),
+            ("not strings", {"project_id": pid, "checks": [1]}, "checks.0", "string_type"),
+            ("other setting", {"project_id": pid, "checks": ["echo ok"], "mode": "auto"}, "mode", "extra_forbidden"),
+        ]
+        for label, params, path, code in cases:
+            exc = error(params)
+            assert exc.kind == "INVALID_PARAMS", (label, exc.kind, exc.data)
+            assert any(i["path"] == path and i["code"] == code for i in _issues(exc)), (
+                label, _issues(exc),
+            )
+
+        with pytest.raises(RpcError) as caught:
+            ext.call("external.checks", {"project_id": "missing", "checks": ["echo ok"]})
+        assert caught.value.kind == "NOT_FOUND"
+
+        # Nothing was filed and the project is untouched.
+        assert _project_view(api, pid)["doc"] == before["doc"]
+        assert api.call("request.list", project_id=pid)["requests"] == []
+
+    # The params expose no other project setting.
+    assert set(api_schema.ExternalChecksParams.model_fields) == {"project_id", "checks"}
+
+
+def test_checks_repeat_digest_follows_the_project_checks(api: Api, tmp_path: Path) -> None:
+    repo, pid = _project(api, tmp_path, checks=["echo base"])
+    with _external(api, "chat") as ext, _external(api, "other") as other:
+        first = _checks(ext, pid, ["echo new"])
+        again = _checks(other, pid, ["  echo new  "])
+        assert first["request_id"] == again["request_id"]
+        assert first["repeated"] is False and again["repeated"] is True
+        assert len(api.call("request.list", project_id=pid)["requests"]) == 1
+
+    # Same commands after the project's checks moved file a new request.
+    _set_project_checks(api, pid, ["echo other"])
+    with _external(api, "chat") as ext:
+        moved = _checks(ext, pid, ["echo new"])
+        assert moved["request_id"] != first["request_id"]
+        assert moved["request_state"] == "pending"
+        assert moved["repeated"] is False
+        listed = {r["id"]: r for r in api.call("request.list", project_id=pid)["requests"]}
+        assert listed[first["request_id"]]["checks_changed"] is True
+        assert listed[moved["request_id"]]["checks_changed"] is False
+
+
+def test_checks_changed_in_the_meantime_conflicts_and_discard_works(
+    api: Api, tmp_path: Path,
+) -> None:
+    repo, pid = _project(api, tmp_path, checks=["echo base"])
+    with _external(api, "chat") as ext:
+        filed = _checks(ext, pid, ["echo new"])
+        rid = filed["request_id"]
+        assert next(
+            r for r in api.call("request.list", project_id=pid)["requests"]
+            if r["id"] == rid
+        )["checks_changed"] is False
+
+    _set_project_checks(api, pid, ["echo other"])
+    changed = _project_view(api, pid)
+    listed = next(
+        r for r in api.call("request.list", project_id=pid)["requests"]
+        if r["id"] == rid
+    )
+    assert listed["checks_changed"] is True
+    assert listed["checks"] == ["echo new"]
+
+    with pytest.raises(RpcError) as caught:
+        api.call("request.confirm", id=rid, start=False)
+    assert caught.value.kind == "CONFLICT"
+    assert _project_view(api, pid)["doc"] == changed["doc"]
+    assert _project_view(api, pid)["hash"] == changed["hash"]
+    assert ExternalStore(api.queue).get(rid)["state"] == "pending"
+
+    assert api.call("request.discard", id=rid) == {}
+    assert _project_view(api, pid)["doc"] == changed["doc"]
+    assert ExternalStore(api.queue).get(rid)["state"] == "discarded"
+
+
+def test_checks_already_equal_settle_without_writing(api: Api, tmp_path: Path) -> None:
+    repo, pid = _project(api, tmp_path, checks=["echo base"])
+    with _external(api, "chat") as ext:
+        filed = _checks(ext, pid, ["echo new"])
+        rid = filed["request_id"]
+
+    # Simulate a request whose commands are already the project's checks.
+    applied = _set_project_checks(api, pid, ["echo new"])
+    cursor = api.queue.last_seq()
+    assert api.call("request.confirm", id=rid, start=False) == {"ticket_id": None}
+    after = _project_view(api, pid)
+    assert after["doc"]["checks"] == ["echo new"]
+    assert after["hash"] == applied["hash"]
+    assert ExternalStore(api.queue).get(rid)["state"] == "confirmed"
+    events = api.queue.read_events(after=cursor, project_id=pid, kinds=["project"])
+    assert [e.data["action"] for e in events] == ["request_decided"]

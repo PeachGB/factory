@@ -5,7 +5,7 @@ import json
 from collections.abc import Callable, Mapping, Sequence
 from typing import Any
 
-from .. import templates
+from .. import rescue, templates
 from ..queue import Ticket, TicketQueue
 from . import schema as s
 from .server import RequestContext, RpcError, handler
@@ -129,7 +129,8 @@ def ticket_get(ctx: RequestContext, params: s.TicketGetParams) -> Any:
     cursor = queue.last_seq()
     ticket = _ticket(ctx, params.id)
     ticket_runs = runs(queue, ticket_id=ticket.id)
-    return {"ticket": view(queue, ticket, ticket_runs), "runs": ticket_runs, "cursor": cursor}
+    shown = ctx.context.stops.shown(ticket, view(queue, ticket, ticket_runs))
+    return {"ticket": shown, "runs": ticket_runs, "cursor": cursor}
 
 
 @handler("run.get")
@@ -310,6 +311,33 @@ def ticket_answer(ctx: RequestContext, params: s.TicketAnswerParams) -> Any:
         # Only ticket.approve and ticket.reject say which tree the user looked at.
         _check([templates.issue("text", "approval", "Este ticket espera que apruebes o rechaces el resultado.")])
     return _changed(ctx, ctx.context.queue.answer(ticket.id, params.text, interrupt_id=params.interrupt_id))
+
+
+def _stopped(ctx: RequestContext, params: Any) -> tuple[Ticket, dict[str, Any]]:
+    ticket = _ticket(ctx, params.id, "needs_you")
+    question = ticket.question or {}
+    if question.get("interrupt_id") != params.interrupt_id:
+        raise RpcError("CONFLICT", "the ticket is waiting for something else now")
+    return ticket, question
+
+
+@handler("ticket.diagnose")
+def ticket_diagnose(ctx: RequestContext, params: s.TicketDiagnoseParams) -> Any:
+    """An agent that only reads looks for the reason, and the ticket stops again with what it found."""
+    ticket, question = _stopped(ctx, params)
+    if question.get("kind") not in rescue.ON_REQUEST:
+        raise RpcError("BAD_STATE", "there is nothing to look into", state="needs_you", allowed=sorted(rescue.ON_REQUEST))
+    return _changed(ctx, ctx.context.queue.answer(ticket.id, "", interrupt_id=params.interrupt_id, decision="diagnose"))
+
+
+@handler("ticket.fix")
+def ticket_fix(ctx: RequestContext, params: s.TicketFixParams) -> Any:
+    """Applies what the worker stored with the question, less what the project has solved since."""
+    ticket, _question = _stopped(ctx, params)
+    fixed = ctx.context.stops.fix(ticket, params.interrupt_id)
+    if fixed is None:
+        raise RpcError("BAD_STATE", "there is no fix to apply", state="needs_you", allowed=[])
+    return _changed(ctx, fixed)
 
 
 def _decide(ctx: RequestContext, params: Any, decision: str, text: str) -> Any:
