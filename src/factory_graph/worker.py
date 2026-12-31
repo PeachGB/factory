@@ -712,14 +712,14 @@ class Worker:
             )
 
     def _initial_state(self, ticket: Ticket, generation: int) -> dict[str, Any]:
-        split_fields: dict[str, Any] = {}
+        # Depth belongs to every ticket, not only to a subdivide run: children and
+        # grandchildren are work-phase tickets whose lead must know how deep they
+        # are, or the split-depth guard never fires for them (rev-final F1).
+        split_fields: dict[str, Any] = {"depth": ticket.depth}
         if ticket.phase == "subdivide":
             stored = ticket.result if isinstance(ticket.result, dict) else {}
-            split_fields = {
-                "depth": ticket.depth,
-                "phase": ticket.phase,
-                "split_reason": stored.get("reason"),
-            }
+            split_fields["phase"] = ticket.phase
+            split_fields["split_reason"] = stored.get("reason")
         state = initial_state(
             ticket.id,
             generation,

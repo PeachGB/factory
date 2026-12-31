@@ -26,6 +26,7 @@ Every part below ended with an independent ACCEPT. Most were rejected at least o
 | More actions in the project's chat: cards with facts and warnings, and buttons that open a screen | `chat-all/sec-1.md`, `chat-all/sec-2.md`, `chat-all/rev-1.md` | General and security reviews; `ui/e2e/chat.mjs`; every kind went from a real proposal to its effect in Chromium with the demo service |
 | Remaining usage of the account in the Usage tab (OpenCode Go and Claude) | `quota/sec-1.md`, `quota/rev-1.md` | General and security reviews with a fake server and a fake `claude`; `ui/e2e/quota.mjs`; one real read of each report by the service |
 | Stops that explain themselves, with one button that applies the fix | `auto-fix/sec-2.md`, `auto-fix/rev-2.md` | General and security reviews; `tests/test_rescue.py` with the real sandbox and git; `ui/e2e/stops.mjs`; this repository with `make test` in an isolated service, diagnosed by glm-5.3 |
+| Subdivision of complex tickets, turn-limit continuations, and the intake complexity estimate | Landed S1–S7 on `dev`; QA and security pending | Demo-harness e2e (`tests/test_graph_split.py`), the full suite, `ui/e2e/split.mjs` in Chromium, and the milestone runs incl. system Python 3.14 |
 
 QA clicked these for real in the native window: add project, "Probar", merge apply, import apply, save an agent, and more than 20
 desktop notifications (dunst). Its report is `~/.cache/factory-graph-qa/report.md`. Screens changed after c21b9ec (chat proposals,
@@ -43,6 +44,11 @@ reviewed how good its resolution was.
 
 - A work ticket with real models on the current engine, service and app: they all ran with the demo harness. Start with a small ticket
   in a throwaway repository.
+- A work ticket with real models through a real split end to end: pending the smoke; the split flow has run with
+  the demo harness, the suite and Chromium, not with real models.
+- The exact `error_max_turns` subtype observed live from Claude Code: the string was verified against the
+  installed 2.1.358 binary and pinned in the test, but no real turn-limit transcript was observed (the probe hit
+  the account's weekly limit).
 - The release build of the app beyond the welcome screen, connecting and the start button.
 - `pacman` install, upgrade, removal and rollback.
 - The unit under a live systemd user manager: enable, start with the session, the restart limit, a masked unit.
@@ -180,6 +186,9 @@ App and service:
 - The chat reads every change that a ticket has waiting, with no limit on how many.
 - Some texts from the service are still in English ("abandoned by user").
 - Every command of the installed package takes about 4.5 s to start.
+- The test-suite speedup is parallel runs, not shorter waits: the 40 s waits in `tests/test_flow.py` are genuinely
+  tight and stay unscaled. `FACTORY_TEST_WAIT_SCALE` is an opt-in (default 1.0) covering only five short waits and
+  stays off for acceptance runs.
 
 ## Next
 
@@ -189,10 +198,11 @@ App and service:
 
 ## Notes
 
-- Suite: `uv run --frozen pytest -q`. The package runs on the system Python 3.14, so run it there too:
+- Suite: `uv run --frozen pytest -q`; parallel: add `-n 7` (about 16.5 min against about 59 min serial). The
+  package runs on the system Python 3.14, so run it there too:
   `uv run --frozen --no-managed-python --python /usr/bin/python3.14 pytest -q`, with its own `UV_PROJECT_ENVIRONMENT`.
-- `tests/test_flow.py` waits 40 s for each step, which is tight when several suites run at once: one of its tests timed out that way and passed
-  in three runs after it.
+- `tests/test_flow.py` waits 40 s for each step, which is genuinely tight and stays unscaled; `FACTORY_TEST_WAIT_SCALE`
+  (default 1.0) is an opt-in for five short waits only, off for acceptance runs.
 - UI checks: `tsc`, `vitest`, `vite build`, and the scripts in `ui/e2e` (see ARCHITECTURE). `chat.mjs` is the only check that notices
   if a decided chat proposal gets its buttons back, and nothing runs it automatically.
 - After a schema change: `python -m factory_graph.api.schema --gen ui`.

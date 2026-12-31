@@ -2539,3 +2539,29 @@ def test_worker_initial_state_carries_the_subdivide_handoff(tmp_path: Path) -> N
     assert state["depth"] == 1
     assert state["split_reason"] == "too big"
     assert state["generation"] == 2
+
+
+def test_worker_initial_state_carries_the_real_depth_of_work_children(
+    tmp_path: Path,
+) -> None:
+    """rev-final F1: the split-depth guard must see the queue's depth, not the default.
+
+    A grandchild is a work-phase ticket; its lead needs depth 2 or a split plan
+    skips the split_depth ask and burns a doomed splitter round instead.
+    """
+    config = _config(tmp_path)
+    state_dir = tmp_path / "state"
+    workspace = FakeWorkspace()
+    queue = _queue(config, state_dir)
+    worker = Worker(
+        config, state_dir, harness=FakeHarness(), workspace=workspace, queue=queue,
+    )
+    root = queue.add("root", repo=str(tmp_path / "repo"))
+    child = queue.add_subticket(root.id, "split:s0", "child", "first part")
+    grandchild = queue.add_subticket(child, "split:s1", "grandchild", "second part")
+    ticket = queue.get(grandchild)
+    assert ticket is not None and ticket.depth == 2 and ticket.phase == "work"
+    state = worker._initial_state(ticket, ticket.generation)
+    assert state["depth"] == 2
+    assert state["phase"] == "work"
+    assert state.get("split_requested") is None
