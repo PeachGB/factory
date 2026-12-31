@@ -17,7 +17,7 @@ import sys
 import tempfile
 import threading
 import time
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from pathlib import Path
 from typing import Any, Mapping
 
@@ -146,6 +146,39 @@ def _is_limit(status: int | None, message: str) -> bool:
     if _is_limit_status(status):
         return True
     return status is None and _has_limit_message(message)
+
+
+def _usage_dict(usage: Usage) -> dict[str, int]:
+    return {
+        "input_tokens": usage.input_tokens,
+        "output_tokens": usage.output_tokens,
+        "cache_read_tokens": usage.cache_read_tokens,
+    }
+
+
+def _usage_from_dict(value: Any) -> Usage:
+    if not isinstance(value, Mapping):
+        return Usage()
+
+    def count(key: str) -> int:
+        raw = value.get(key)
+        if isinstance(raw, int) and not isinstance(raw, bool) and raw >= 0:
+            return raw
+        return 0
+
+    return Usage(
+        input_tokens=count("input_tokens"),
+        output_tokens=count("output_tokens"),
+        cache_read_tokens=count("cache_read_tokens"),
+    )
+
+
+def _sum_usage(first: Usage, second: Usage) -> Usage:
+    return Usage(
+        input_tokens=first.input_tokens + second.input_tokens,
+        output_tokens=first.output_tokens + second.output_tokens,
+        cache_read_tokens=first.cache_read_tokens + second.cache_read_tokens,
+    )
 
 
 def _extract_usage(data: Mapping[str, Any]) -> Usage:
@@ -518,9 +551,10 @@ class ClaudeCodeHarness:
         notes: list[str] = []
         handoff_notes: list[str] | None = None
         turns_exhausted = False
+        prior_usage = Usage()
         running = self._load_running(request.session_id)
         if running is not None:
-            running_notes, turns_exhausted = running
+            running_notes, turns_exhausted, prior_usage = running
             for note in running_notes:
                 if note.startswith("about to:") and "outcome unknown" not in note:
                     note = f"{note} — outcome unknown"
@@ -547,11 +581,13 @@ class ClaudeCodeHarness:
 
         outcome = self._execute(
             request, binary, env, schema, files, notes, handoff_notes,
-            turns_exhausted,
+            turns_exhausted, prior_usage,
         )
         if outcome.result.status is Status.TURNS:
             try:
-                self._store_turns_exhausted(request.session_id, notes)
+                self._store_turns_exhausted(
+                    request.session_id, notes, outcome.result.usage,
+                )
             except OSError as exc:
                 return self._failed(
                     request, Status.FAILED,
@@ -581,6 +617,7 @@ class ClaudeCodeHarness:
         notes: list[str],
         handoff_notes: list[str] | None,
         turns_exhausted: bool = False,
+        prior_usage: Usage = Usage(),
     ) -> _Outcome:
         toolbox = None
         run_dir: Path | None = None
@@ -609,7 +646,9 @@ class ClaudeCodeHarness:
                 if request.access is Access.WRITE:
                     def persist_running() -> None:
                         if notes_open:
-                            self._store_running(request.session_id, notes)
+                            self._store_running(
+                                request.session_id, notes, prior_usage,
+                            )
 
                     def before_effect(name: str, arguments: Any) -> int:
                         token = len(notes)
@@ -668,7 +707,7 @@ class ClaudeCodeHarness:
                     request.task, files, handoff_notes, turns_exhausted,
                 )
                 if request.access is Access.WRITE:
-                    self._store_running(request.session_id, notes)
+                    self._store_running(request.session_id, notes, prior_usage)
                 try:
                     proc_result = proc.run(
                         argv,
@@ -711,7 +750,16 @@ class ClaudeCodeHarness:
                 shutil.rmtree(run_dir, ignore_errors=True)
             if toolbox is not None:
                 toolbox.close()
-        return self._interpret(request, proc_result, parser, server)
+        outcome = self._interpret(request, proc_result, parser, server)
+        if prior_usage != Usage():
+            outcome = _Outcome(
+                replace(
+                    outcome.result,
+                    usage=_sum_usage(prior_usage, outcome.result.usage),
+                ),
+                outcome.storeable,
+            )
+        return outcome
 
     def _failed(
         self,
@@ -1048,7 +1096,9 @@ class ClaudeCodeHarness:
     def _session_path(self, session_id: str) -> Path:
         return self._state_dir / "sessions" / f"{session_id}.json"
 
-    def _load_running(self, session_id: str) -> tuple[list[str], bool] | None:
+    def _load_running(
+        self, session_id: str,
+    ) -> tuple[list[str], bool, Usage] | None:
         path = self._session_path(session_id)
         try:
             data = json.loads(path.read_text(encoding="utf-8"))
@@ -1062,7 +1112,9 @@ class ClaudeCodeHarness:
         if not isinstance(notes, list):
             notes = []
         clean = [note for note in notes if isinstance(note, str)]
-        return clean, data.get("turns_exhausted") is True
+        return clean, data.get("turns_exhausted") is True, _usage_from_dict(
+            data.get("usage")
+        )
 
     def _result_from_payload(
         self, data: Mapping[str, Any], session_id: str,
@@ -1119,7 +1171,10 @@ class ClaudeCodeHarness:
             return self._result_from_payload(payload, session_id)
         return self._result_from_payload(data, session_id)
 
-    def _store_running(self, session_id: str, notes: list[str]) -> None:
+    def _store_running(
+        self, session_id: str, notes: list[str],
+        usage: Usage = Usage(),
+    ) -> None:
         sessions = self._state_dir / "sessions"
         sessions.mkdir(parents=True, exist_ok=True, mode=0o700)
         path = sessions / f"{session_id}.json"
@@ -1136,10 +1191,14 @@ class ClaudeCodeHarness:
             "state": "running",
             "notes": list(notes),
             "result": None,
+            "usage": _usage_dict(usage),
         }
         _atomic_write(path, json.dumps(payload, ensure_ascii=False))
 
-    def _store_turns_exhausted(self, session_id: str, notes: list[str]) -> None:
+    def _store_turns_exhausted(
+        self, session_id: str, notes: list[str],
+        usage: Usage = Usage(),
+    ) -> None:
         sessions = self._state_dir / "sessions"
         sessions.mkdir(parents=True, exist_ok=True, mode=0o700)
         path = sessions / f"{session_id}.json"
@@ -1147,6 +1206,7 @@ class ClaudeCodeHarness:
             "state": "running",
             "notes": list(notes),
             "result": None,
+            "usage": _usage_dict(usage),
             "turns_exhausted": True,
         }
         _atomic_write(path, json.dumps(payload, ensure_ascii=False))

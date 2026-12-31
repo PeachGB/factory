@@ -1878,6 +1878,56 @@ def test_max_turns_marks_session_and_resume_prompt_has_handoff(tmp_path, access)
     assert "turns_exhausted" not in final
 
 
+def test_max_turns_continuation_accumulates_process_usage(tmp_path):
+    fake = FakeClaude(tmp_path)
+    deps, state, _ = make_deps(tmp_path)
+    harness = make_harness(tmp_path, fake, deps)
+    session_id = "usage-turns"
+    request = make_request(tmp_path, session_id=session_id)
+    fake.set_run(error_spec(
+        text="Reached max turns (7)",
+        subtype="error_max_turns",
+        num_turns=7,
+        usage={
+            "input_tokens": 100,
+            "cache_creation_input_tokens": 20,
+            "cache_read_input_tokens": 30,
+            "output_tokens": 40,
+        },
+    ))
+    first = harness.run(request)
+    assert first.status is Status.TURNS
+    assert first.usage == Usage(
+        input_tokens=120, output_tokens=40, cache_read_tokens=30,
+    )
+    session_file = state / "sessions" / f"{session_id}.json"
+    stalled = json.loads(session_file.read_text(encoding="utf-8"))
+    assert stalled["usage"] == {
+        "input_tokens": 120,
+        "output_tokens": 40,
+        "cache_read_tokens": 30,
+    }
+
+    fake.set_run(success_spec(usage={
+        "input_tokens": 5,
+        "cache_creation_input_tokens": 7,
+        "cache_read_input_tokens": 11,
+        "output_tokens": 13,
+    }))
+    second = harness.run(request)
+    assert second.status is Status.OK
+    assert second.usage == Usage(
+        input_tokens=132, output_tokens=53, cache_read_tokens=41,
+    )
+    stored = json.loads(session_file.read_text(encoding="utf-8"))
+    assert stored["state"] == "finished"
+    assert stored["result"]["usage"] == {
+        "input_tokens": 132,
+        "output_tokens": 53,
+        "cache_read_tokens": 41,
+    }
+
+
 def test_old_finished_session_without_state_is_loaded(tmp_path):
     fake = FakeClaude(tmp_path)
     deps, state, _ = make_deps(tmp_path)
