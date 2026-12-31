@@ -551,10 +551,14 @@ def test_a_project_that_repairs_itself_only_calls_when_nothing_else_is_left(flow
     steps = [r["step"] for r in ticket["repairs"]]
     assert ticket["asks"] == "tries" and steps == ["fix", "stronger", "split"]
     assert all(r["what"] and r["why"] and r["did"] is not None for r in ticket["repairs"])
-    with sqlite3.connect(flow.state / "queue.db") as db:
-        codes = [json.loads(row[0])["code"] for row in db.execute(
-            "SELECT data FROM events WHERE kind = 'notice' AND ticket_id = ? ORDER BY seq", (stuck,))]
-    assert codes == ["ticket_fixing"] * len(steps) + ["ticket_needs_you"]
+
+    def codes() -> list[str]:
+        with sqlite3.connect(flow.state / "queue.db") as db:
+            return [json.loads(row[0])["code"] for row in db.execute(
+                "SELECT data FROM events WHERE kind = 'notice' AND ticket_id = ? ORDER BY seq", (stuck,))]
+
+    flow.until(lambda: "ticket_needs_you" in codes(), "the notice")         # written just after the stop
+    assert codes() == ["ticket_fixing"] * len(steps) + ["ticket_needs_you"]
 
 
 def test_checks_are_never_replaced_without_the_user(flow: Flow) -> None:
