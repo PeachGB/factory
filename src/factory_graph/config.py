@@ -87,6 +87,7 @@ class ProviderConfig(Mapping[str, Any]):
     binary: str | None = None
     max_output_tokens: int | None = None
     supports_reasoning_effort: bool | None = None
+    request_timeout_s: int | None = None
     extra: dict[str, Any] = field(default_factory=dict)
 
     def settings(self) -> dict[str, Any]:
@@ -94,6 +95,7 @@ class ProviderConfig(Mapping[str, Any]):
         for key in (
             "harness", "kind", "base_url", "api_key_env", "credentials",
             "session_header", "binary", "max_output_tokens", "supports_reasoning_effort",
+            "request_timeout_s",
         ):
             value = getattr(self, key)
             if value is not None:
@@ -137,6 +139,7 @@ class SandboxConfig:
     extra_ro_paths: tuple[str, ...]
     command_timeout_s: int
     max_output_chars: int
+    agent_command_timeout_s: int = 900
 
 
 @dataclass(frozen=True)
@@ -509,7 +512,7 @@ def _parse_claude_code_provider(
     allowed = {"harness", "binary"}
     forbidden = {
         "kind", "base_url", "api_key_env", "credentials", "session_header",
-        "max_output_tokens", "supports_reasoning_effort",
+        "max_output_tokens", "supports_reasoning_effort", "request_timeout_s",
     }
     for key in entry:
         if key in allowed:
@@ -528,7 +531,7 @@ def _parse_native_provider(
 ) -> ProviderConfig:
     allowed = {
         "harness", "kind", "base_url", "api_key_env", "credentials",
-        "session_header", "max_output_tokens", "supports_reasoning_effort",
+        "session_header", "max_output_tokens", "supports_reasoning_effort", "request_timeout_s",
     }
     for key in entry:
         if key in allowed:
@@ -556,6 +559,11 @@ def _parse_native_provider(
         max_output_tokens = _expect_int(
             entry["max_output_tokens"], _join(path, "max_output_tokens"), minimum=1,
         )
+    request_timeout_s = None
+    if "request_timeout_s" in entry:
+        request_timeout_s = _expect_int(
+            entry["request_timeout_s"], _join(path, "request_timeout_s"), minimum=1,
+        )
     supports_reasoning_effort = None
     if "supports_reasoning_effort" in entry:
         key_path = _join(path, "supports_reasoning_effort")
@@ -564,7 +572,8 @@ def _parse_native_provider(
         supports_reasoning_effort = _expect_bool(entry["supports_reasoning_effort"], key_path)
     return ProviderConfig(
         harness=harness, kind=kind, max_output_tokens=max_output_tokens,
-        supports_reasoning_effort=supports_reasoning_effort, **fields,
+        supports_reasoning_effort=supports_reasoning_effort,
+        request_timeout_s=request_timeout_s, **fields,
     )
 
 
@@ -699,7 +708,9 @@ def _parse_roles(
 
 def _parse_sandbox(value: Any, env: Mapping[str, str] | None) -> SandboxConfig:
     table = _require_table(value, "sandbox")
-    allowed = {"mode", "network", "extra_ro_paths", "command_timeout_s", "max_output_chars"}
+    allowed = {
+        "mode", "network", "extra_ro_paths", "command_timeout_s", "max_output_chars", "agent_command_timeout_s",
+    }
     _reject_unknown(table, allowed, "sandbox")
     mode = _expect_str(_require_key(table, "mode", "sandbox"), "sandbox.mode")
     if mode not in ("required", "off"):
@@ -717,12 +728,17 @@ def _parse_sandbox(value: Any, env: Mapping[str, str] | None) -> SandboxConfig:
         _require_key(table, "max_output_chars", "sandbox"),
         "sandbox.max_output_chars", minimum=1,
     )
+    agent_timeout = _expect_int(
+        _require_key(table, "agent_command_timeout_s", "sandbox"),
+        "sandbox.agent_command_timeout_s", minimum=1,
+    )
     return SandboxConfig(
         mode=mode,
         network=network,
         extra_ro_paths=extra_ro_paths,
         command_timeout_s=timeout,
         max_output_chars=max_output,
+        agent_command_timeout_s=agent_timeout,
     )
 
 

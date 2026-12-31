@@ -1,4 +1,4 @@
-import { useMemo, useState } from "react";
+import { useEffect, useMemo, useState } from "react";
 import { useQuery } from "../../api/client";
 import type { Ticket } from "../../api/types.gen";
 import { useText, visible } from "../../text";
@@ -6,11 +6,20 @@ import { Empty } from "../../ui/kit";
 import { Loaded } from "../../ui/kit-extra";
 
 const PAGE = 200_000;
+const REFRESH_MS = 10_000;
 
 export function DiffView({ ticket }: { ticket: Ticket }) {
   const { t } = useText();
   const [path, setPath] = useState<string | null>(null);
   const query = useQuery("ticket.diff", { id: ticket.id, path, offset: 0, limit: PAGE }, (e) => e.ticket_id === ticket.id && (e.kind === "run_finished" || e.kind === "checks"));
+  // An agent at work gives no event for each file it changes.
+  const { reload } = query;
+  const running = ticket.state === "running";
+  useEffect(() => {
+    if (!running) return;
+    const timer = setInterval(reload, REFRESH_MS);
+    return () => clearInterval(timer);
+  }, [running, reload]);
   const [files, setFiles] = useState<string[]>([]);
   // The list of files stays while one of them is being read.
   if (query.data && !path && query.data.files !== files && query.data.files.join() !== files.join()) setFiles(query.data.files);

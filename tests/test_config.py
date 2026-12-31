@@ -151,6 +151,7 @@ def test_defaults_shape_roles_providers_and_new_settings(tmp_path: Path) -> None
     assert cfg.sandbox.network is False
     assert cfg.sandbox.extra_ro_paths == ()
     assert cfg.sandbox.command_timeout_s == 600
+    assert cfg.sandbox.agent_command_timeout_s == 900
     assert cfg.sandbox.max_output_chars == 30000
     assert cfg.limits == Limits(
         build_rounds=3,
@@ -865,3 +866,16 @@ def test_reasoning_effort_support_is_opt_in_and_only_for_openai(tmp_path: Path) 
     for provider, value in (("opencode-go", '"yes"'), ("anthropic", "true"), ("claude-code", "true")):
         with pytest.raises(config_module.ConfigError, match="supports_reasoning_effort"):
             _load_text(tmp_path, f"[providers.{provider}]\nsupports_reasoning_effort = {value}\n")
+
+
+def test_request_timeout_is_a_setting_of_native_providers(tmp_path: Path) -> None:
+    path = tmp_path / "config.toml"
+    entry = '[providers.mine]\nkind = "openai"\nbase_url = "https://x.invalid/v1"\napi_key_env = "K"\n'
+    path.write_text(entry + "request_timeout_s = 90\n", encoding="utf-8")
+    assert dict(load(path, {"HOME": str(tmp_path)}).providers["mine"])["request_timeout_s"] == 90
+    path.write_text(entry + "request_timeout_s = 0\n", encoding="utf-8")
+    with pytest.raises(ConfigError, match="request_timeout_s"):
+        load(path, {"HOME": str(tmp_path)})
+    path.write_text("[providers.claude-code]\nharness = \"claude-code\"\nrequest_timeout_s = 90\n", encoding="utf-8")
+    with pytest.raises(ConfigError, match="request_timeout_s"):
+        load(path, {"HOME": str(tmp_path)})

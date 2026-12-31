@@ -92,6 +92,7 @@ mode = "required"
 network = false
 extra_ro_paths = []
 command_timeout_s = 600
+agent_command_timeout_s = 900
 max_output_chars = 30000
 
 [limits]

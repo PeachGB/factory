@@ -405,6 +405,8 @@ The main limits and turn settings:
 | `limits.subtickets_per_split` | 4 | subtickets one split may queue |
 | `limits.split_depth` | 2 | nested splits below the root (root 0 → children 1 → grandchildren 2) |
 | `harness.max_turn_continuations` | 2 | handoff continuations for a run that hits its turn limit; `0` asks at once |
+| `sandbox.agent_command_timeout_s` | 900 | seconds one command of an agent may take; the project's checks keep their own limit. Only in `config.toml` |
+| `providers.NAME.request_timeout_s` | 600 | seconds one request to a native provider may take, retries included, before the next model takes over. Only in `config.toml` |
 
 ## How it works
 

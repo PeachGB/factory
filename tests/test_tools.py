@@ -641,3 +641,55 @@ def test_app_read_rejects_bad_arguments_and_scrubs_errors(tmp_path):
     assert "SECRET-ERR-TOKEN" not in outcome.text
     assert str(tmp_path) not in outcome.text
     assert calls == [{"what": "ticket", "id": "t-00000001"}]
+
+
+def test_the_tree_is_recorded_between_the_calls_that_can_write(tmp_path, monkeypatch):
+    from dataclasses import replace
+    from factory_graph.harness import tools
+
+    now = [100.0]
+    monkeypatch.setattr(tools.time, "monotonic", lambda: now[0])
+    worktree = tmp_path / "wt"
+    worktree.mkdir()
+    seen, running = [], []
+
+    class Checks(FakeChecks):
+        def run(self, *args):
+            running.append(len(trees))
+            return super().run(*args)
+
+    trees = []
+
+    def tree(cwd):
+        trees.append(Path(cwd))
+        return f"tree-{len(trees)}"
+
+    deps = replace(
+        _deps(tmp_path, checks=Checks()), tree=tree,
+        progress=lambda e: seen.append(e.data["tree"]) if e.kind == "tree" else None,
+    )
+    box = create_toolbox(_request(worktree, access=Access.WRITE), deps)
+    box.call("list_dir", {})
+    assert seen == []
+    box.call("write_file", {"path": "a", "content": "a"})
+    assert seen == ["tree-1"]
+    box.call("write_file", {"path": "b", "content": "b"})       # too soon after the last one
+    assert seen == ["tree-1"]
+    now[0] += 6
+    box.call("run_command", {"command": "make test"})
+    assert running == [2]                                       # before the command, not while it runs
+    assert seen == ["tree-1", "tree-2"]
+
+    trees.clear()
+    reader = create_toolbox(_request(worktree, access=Access.VERIFY), deps)
+    reader.call("run_command", {"command": "make test"})
+    assert trees == []
+
+
+def test_a_command_stopped_at_its_limit_says_what_to_do_next(tmp_path):
+    worktree = tmp_path / "wt"
+    worktree.mkdir()
+    checks = FakeChecks(CommandResult(exit_code=None, output="half", timed_out=True))
+    box = create_toolbox(_request(worktree, access=Access.WRITE), _deps(tmp_path, checks=checks))
+    outcome = box.call("run_command", {"command": "make test"})
+    assert outcome.is_error and "run a smaller part" in outcome.text and "half" in outcome.text

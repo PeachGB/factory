@@ -241,6 +241,13 @@ class _MemorySubtickets:
         return ticket_id
 
 
+def _has_nested_git(root: Path) -> bool:
+    for folder, dirs, files in os.walk(root):
+        if folder != str(root) and (".git" in dirs or ".git" in files):
+            return True
+    return False
+
+
 class _NoChecks:
     def run(self, command: str, cwd: Path, access: Access, timeout_s: int) -> CommandResult:
         return CommandResult(
@@ -249,15 +256,16 @@ class _NoChecks:
 
 
 class _RoutingChecks:
+    """The commands of the agents. The project's own checks do not pass here and keep their longer limit."""
+
     def __init__(self, app: App) -> None:
         self.app = app
 
     def run(
         self, command: str, cwd: Path, access: Access, timeout_s: int,
     ) -> CommandResult:
-        return self.app._checks_for_workspace(Path(cwd)).run(
-            command, cwd, access, timeout_s,
-        )
+        limit = min(timeout_s, self.app.config.sandbox.agent_command_timeout_s)
+        return self.app._checks_for_workspace(Path(cwd)).run(command, cwd, access, limit)
 
 
 def _primary_ref(config: Config, role: str) -> ModelRef:
@@ -333,6 +341,7 @@ class App:
             checks=_RoutingChecks(self),
             progress=self._progress,
             app_read=app_read,
+            tree=self._harness_tree,
         )
         self._filter_harness, filter_providers = self._filter_for_harness(harness)
         self._providers = filter_providers
@@ -596,6 +605,17 @@ class App:
         return self.workspace.diff(
             info, path=path, max_chars=self.config.limits.max_diff_chars,
         )
+
+    def _harness_tree(self, cwd: Path) -> str | None:
+        """The worktree between two calls of its agent. A repository an agent made inside it (a test fixture) is
+        left alone: a snapshot would move it away while the agent still works with it."""
+        found = None if Path(cwd) in self.plain_dirs else self.workspace.lookup(cwd)
+        if found is None or _has_nested_git(Path(found[0].path)):
+            return None
+        try:
+            return self.workspace.snapshot(found[0])
+        except WorkspaceError:
+            return None
 
     def prepare_workspace(
         self, ticket_id: str, title: str, repo: str | Path | None,

@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import json
+import threading
 import time
 from typing import Any
 
@@ -1107,3 +1108,23 @@ def test_retry_after_too_long_fails_at_once_with_delay_in_reason(
     assert "Retry-After" in message
     assert delay in message
     assert excinfo.value.permanent is False
+
+
+@pytest.mark.parametrize("client_kind", ["anthropic", "openai"])
+def test_a_provider_that_never_answers_is_unavailable_and_not_permanent(client_kind: str) -> None:
+    release = threading.Event()
+
+    def handler(request: httpx2.Request) -> httpx2.Response:
+        release.wait(10)
+        raise httpx2.ReadTimeout("slow", request=request)
+
+    client = _anthropic_client(handler) if client_kind == "anthropic" else _openai_client(handler)
+    started = time.monotonic()
+    try:
+        with pytest.raises(ModelUnavailable) as caught:
+            client.complete("S", [{"kind": "user", "text": "x"}], [], ModelRef("p", "m"), 100, "s", 0.1)
+    finally:
+        release.set()
+    assert time.monotonic() - started < 2
+    assert caught.value.permanent is False
+    assert "timed out" in str(caught.value)

@@ -1229,3 +1229,188 @@ def test_create_passes_reasoning_effort_support_setting(
 
     with pytest.raises(ValueError):
         create("opencode-go", {**settings, "supports_reasoning_effort": "yes"}, deps)
+
+
+# --- what a new segment knows, and runs that only read -------------------------
+
+def _reads(count: int, tokens: int = 101, name: str = "read_file") -> list[Reply]:
+    return [
+        tool_reply(
+            ToolCall(f"r{i}", name, {"path": f"src/f{i}.py", "offset": i}),
+            usage=Usage(input_tokens=tokens),
+        )
+        for i in range(count)
+    ]
+
+
+def _read_box(text: str = "def f(): ...", note: str | None = None) -> FakeBox:
+    def call_fn(name: str, arguments: dict[str, Any]) -> ToolOutcome:
+        if name == "submit_report":
+            return ToolOutcome("ok", False, REPORT_OUTPUT, None)
+        return ToolOutcome(text, False, None, note)
+    return FakeBox(call_fn)
+
+
+def _done() -> Reply:
+    return tool_reply(ToolCall("end", "submit_report", {"summary": "done"}))
+
+
+def _handoff(clients: ScriptedClients, call: int) -> str:
+    return clients.calls[call].messages[0]["text"]
+
+
+def test_handoff_lists_reads_once_and_apart_from_the_notes(tmp_path: Path) -> None:
+    same = ToolCall("a", "read_file", {"path": "src/a.py", "offset": 28000})
+    clients = ScriptedClients({"m1": [
+        tool_reply(same),
+        tool_reply(ToolCall("b", "search", {"pattern": "def run"})),
+        tool_reply(ToolCall("c", "read_file", {"path": "src/a.py", "offset": 28000}),
+                   usage=Usage(input_tokens=101)),
+        _done(),
+    ]})
+    harness = make_harness(tmp_path, clients, _read_box("RESULT TEXT"), compact_after_tokens=100)
+    assert harness.run(make_request(tmp_path)).status == Status.OK
+    text = _handoff(clients, 3)
+    listed = text[text.index("Already read or searched"):text.index("Latest results")]
+    assert listed.count('"offset": 28000') == 1
+    assert '- search {"pattern": "def run"}' in listed
+    assert "RESULT TEXT" in text[text.index("Latest results"):]
+    assert "Do not explore the project again" in text
+    data = _session_data(tmp_path)
+    assert data["notes"] == []
+    assert len(data["reads"]) == 2
+
+
+def test_handoff_of_reads_has_a_limit(tmp_path: Path) -> None:
+    import factory_graph.harness.native as native
+
+    clients = ScriptedClients({"m1": [*_reads(299, tokens=1), *_reads(1), _done()]})
+    harness = make_harness(tmp_path, clients, _read_box("x" * 30_000), compact_after_tokens=100)
+    result = harness.run(make_request(tmp_path, max_turns=400, task="T"))
+    assert result.status == Status.OK
+    data = _session_data(tmp_path)
+    assert len(data["reads"]) <= native.MAX_READS
+    assert len(data["excerpts"]) == native.MAX_EXCERPTS
+    most = native.MAX_READS_CHARS + native.MAX_EXCERPTS * (native.MAX_EXCERPT_CHARS + native.MAX_READ_CHARS + 20)
+    text = _handoff(clients, 300)
+    assert len(text) < most + 3_000
+    assert "src/f298.py" in text and "src/f1.py" not in text         # the newest stay
+
+
+def test_reads_and_excerpts_are_redacted(tmp_path: Path) -> None:
+    secret = 'sk-"quoted"-SECRET'
+    clients = ScriptedClients({"m1": [
+        tool_reply(ToolCall("a", "search", {"pattern": secret}), usage=Usage(input_tokens=101)), _done(),
+    ]})
+    harness = make_harness(
+        tmp_path, clients, _read_box(f"key = {secret}"), compact_after_tokens=100,
+        redact=lambda text: text.replace(secret, "[REDACTED]"),
+    )
+    assert harness.run(make_request(tmp_path)).status == Status.OK
+    assert "[REDACTED]" in _handoff(clients, 1)
+    data = _session_data(tmp_path)
+    assert "SECRET" not in _handoff(clients, 1)
+    assert "SECRET" not in json.dumps([data["reads"], data["excerpts"]])
+
+
+def test_session_saved_before_reads_were_kept_still_loads(tmp_path: Path) -> None:
+    clients = ScriptedClients({"m1": [*_reads(1), ModelUnavailable("down")]})
+    trees: list[Path] = []
+
+    def tree(cwd: Path) -> str:
+        trees.append(cwd)
+        return "same"
+
+    harness = make_harness(tmp_path, clients, _read_box(), compact_after_tokens=1000)
+    harness.tree = tree
+    assert harness.run(make_request(tmp_path)).status == Status.LIMIT
+    path = tmp_path / "sessions" / "s1.json"
+    old = json.loads(path.read_text(encoding="utf-8"))
+    for key in ("reads", "excerpts", "start_tree"):
+        del old[key]
+    path.write_text(json.dumps(old), encoding="utf-8")
+    trees.clear()
+    clients.push("m1", *_reads(5), _done())
+    harness.compact_after_tokens = 100
+    result = harness.run(make_request(tmp_path))
+    assert result.status == Status.OK          # five times full, and nobody knows where it started
+    assert trees == []
+
+
+@pytest.mark.parametrize("failure", ["tokens", "too_long"])
+def test_a_writer_that_only_reads_is_told_twice_and_then_stopped(tmp_path: Path, failure: str) -> None:
+    if failure == "tokens":
+        script = _reads(6)
+    else:
+        script = [item for reply in _reads(6, tokens=1) for item in (ContextTooLong("full"), reply)]
+    clients = ScriptedClients({"m1": script})
+    harness = make_harness(tmp_path, clients, _read_box(), compact_after_tokens=100)
+    harness.tree = lambda cwd: "same"
+    result = harness.run(make_request(tmp_path))
+    assert result.status == Status.FAILED
+    assert "no progress" in (result.error or "") and "3 times" in (result.error or "")
+    texts = [call.messages[0]["text"] for call in clients.calls if len(call.messages) == 1]
+    first, second = texts[-2:]
+    assert "Start implementing now" in first and "the run is stopped" not in first
+    assert "Start implementing now" in second and "the run is stopped" in second
+    assert _session_data(tmp_path)["result"]["status"] == "failed"
+
+
+def test_a_writer_that_changed_the_worktree_may_fill_its_context_again(tmp_path: Path) -> None:
+    # The change comes from a command: no file tool was used, only the worktree tells.
+    clients = ScriptedClients({"m1": [*_reads(6), _done()]})
+    harness = make_harness(tmp_path, clients, _read_box(note="ran command"), compact_after_tokens=100)
+    trees = iter(["start", "start", "start", "changed"])
+    harness.tree = lambda cwd: next(trees)
+    assert harness.run(make_request(tmp_path)).status == Status.OK
+    assert "Start implementing now" in _handoff(clients, 2)
+    assert "Start implementing now" not in _handoff(clients, 3)
+
+
+@pytest.mark.parametrize("access", [Access.READ, Access.VERIFY])
+def test_a_role_that_cannot_write_is_never_stopped_for_reading(tmp_path: Path, access: Access) -> None:
+    from dataclasses import replace
+
+    def tree(cwd: Path) -> str:
+        raise AssertionError("not asked for this role")
+
+    clients = ScriptedClients({"m1": [*_reads(6), _done()]})
+    harness = make_harness(tmp_path, clients, _read_box(), compact_after_tokens=100)
+    harness.tree = tree
+    result = harness.run(replace(make_request(tmp_path), access=access))
+    assert result.status == Status.OK
+    assert all("Start implementing" not in call.messages[0]["text"] for call in clients.calls)
+
+
+def test_a_worktree_that_cannot_be_told_stops_nobody(tmp_path: Path) -> None:
+    clients = ScriptedClients({"m1": [*_reads(6), _done()]})
+    harness = make_harness(tmp_path, clients, _read_box(), compact_after_tokens=100)
+    answers = iter(["start"])
+    harness.tree = lambda cwd: next(answers, None)
+    assert harness.run(make_request(tmp_path)).status == Status.OK
+
+
+def test_one_request_never_gets_more_than_its_own_limit_or_the_time_left(tmp_path: Path) -> None:
+    now = [0.0]
+
+    def slow() -> Reply:
+        now[0] += 550.0
+        return _reads(1)[0]
+
+    clients = ScriptedClients({"m1": [slow, slow, _done()]})
+    harness = make_harness(tmp_path, clients, _read_box(), clock=lambda: now[0])
+    assert harness.run(make_request(tmp_path, timeout_s=1300)).status == Status.OK
+    assert [call.timeout_s for call in clients.calls] == [600, 600, 200.0]
+
+
+@pytest.mark.parametrize("value", [0, -1, True, "600", 1.5])
+def test_create_refuses_a_bad_request_timeout(tmp_path: Path, value: Any) -> None:
+    deps = HarnessDeps(
+        state_dir=tmp_path, secret=lambda name: None, redact=lambda text: text,
+        diff=lambda cwd, path: DiffResult(files=(), text=""), checks=cast(Checks, object()),
+    )
+    settings = {"kind": "openai", "api_key_env": "K"}
+    assert create("p", settings, deps).request_timeout_s == 600
+    assert create("p", {**settings, "request_timeout_s": 90}, deps).request_timeout_s == 90
+    with pytest.raises(ValueError):
+        create("p", {**settings, "request_timeout_s": value}, deps)

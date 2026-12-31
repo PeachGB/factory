@@ -24,6 +24,8 @@ from .native import ToolBox, ToolOutcome, ToolSpec
 MAX_RESULT_CHARS = 30_000
 MAX_PAGE_CHARS = 28_000
 MAX_NOTE_CHARS = 500
+RECORD_TREE_EVERY_S = 5.0
+_EFFECTS = frozenset({"run_command", "write_file", "edit_file", "delete_file"})
 _TRUNCATION_MARK = "\n[... truncated ...]\n"
 
 _ACCESS_RANK = {Access.READ: 0, Access.VERIFY: 1, Access.WRITE: 2}
@@ -172,7 +174,8 @@ _DESCRIPTIONS: dict[str, tuple[str, type[BaseModel]]] = {
     ),
     "run_command": (
         "Run a command with /bin/sh -c in the worktree under the sandbox. The environment is "
-        "limited to PATH, HOME, LANG, TERM, CI and PYTHONDONTWRITEBYTECODE. git does not work "
+        "limited to PATH, HOME, LANG, TERM, CI and PYTHONDONTWRITEBYTECODE. A command has a time "
+        "limit, so run the tests you need and not a whole slow suite. git does not work "
         "inside commands because the host repository is hidden; use git_diff instead. With "
         "verify access each command starts fresh and all writes are discarded, so do not "
         "rely on files written by an earlier command.",
@@ -202,6 +205,8 @@ class _ToolBox:
         self._deps = deps
         self._root = Root(request.cwd)
         self._finishing_name, self._finishing_model = _FINISHING[request.output]
+        self._changed = False
+        self._recorded_at = float("-inf")
 
     def close(self) -> None:
         self._root.close()
@@ -270,10 +275,29 @@ class _ToolBox:
             return exc
 
     def call(self, name: str, arguments: dict[str, Any]) -> ToolOutcome:
+        self._record_tree()         # a long command must not hide what was written before it
         started = time.monotonic()
         outcome = self._dispatch(name, arguments)
         self._report(name, arguments, outcome, started)
+        if self._request.access is Access.WRITE and name in _EFFECTS:
+            self._changed = True
+            self._record_tree()
         return outcome
+
+    def _record_tree(self) -> None:
+        """Only between calls: git never looks at the worktree while a command writes in it."""
+        if not self._changed or time.monotonic() - self._recorded_at < RECORD_TREE_EVERY_S:
+            return
+        self._changed = False
+        try:
+            tree = self._deps.tree(self._request.cwd)
+            if tree is not None:
+                self._deps.progress(Progress(
+                    session_id=self._request.session_id, kind="tree", data={"tree": tree},
+                ))
+        except Exception:
+            pass
+        self._recorded_at = time.monotonic()
 
     def _dispatch(self, name: str, arguments: dict[str, Any]) -> ToolOutcome:
         try:
@@ -446,6 +470,10 @@ class _ToolBox:
         lines = [f"exit_code: {result.exit_code}"]
         if result.timed_out:
             lines.append("timed_out: true")
+            lines.append(
+                "The command was stopped at the time limit for one command. Do not run it again as it is: run a "
+                "smaller part, such as the tests of the files you changed."
+            )
         if result.error:
             lines.append(f"error: {result.error}")
         if result.output:

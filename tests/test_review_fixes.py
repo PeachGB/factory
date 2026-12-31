@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import asyncio
+import dataclasses
 import os
 import shutil
 import subprocess
@@ -874,3 +875,49 @@ def test_ticket_get_runs_include_generation(e: Env) -> None:
     assert got["runs"][0]["generation"] == 2
     run = e("run.get", id=got["runs"][0]["id"])
     assert run["generation"] == 2
+
+
+def test_the_diff_of_a_running_ticket_shows_what_its_first_builder_has_written(e: Env) -> None:
+    from factory_graph.app import App
+    from factory_graph.contracts import Access, ModelRef, Output, RoleRequest
+    from factory_graph.harness.tools import create_toolbox
+
+    repo = _new_repo(e.tmp / "web")
+    pid = e.add(repo)["doc"]["id"]
+    ticket = e.q.add("x", repo=str(repo), project_id=pid, start="now")
+    path = e.tmp / "config" / "app.toml"
+    path.write_text('[sandbox]\nmode = "off"\nagent_command_timeout_s = 45\ncommand_timeout_s = 600\n', encoding="utf-8")
+    config = dataclasses.replace(config_module.load(path, e.env), git=config_module.GitConfig("factory/integration"))
+    with e.q.claim(ticket.id) as claim:
+        assert claim is not None
+        app = App(config, e.state, harness="fake", queue=e.q, env=e.env)
+        ws = app.prepare_workspace(ticket.id, "x", str(repo))
+        key = f"{ticket.id}-g0-build-1-0"
+        app.recorder.run_started(
+            key=key, ticket_id=ticket.id, generation=0, node="build", agent="build", role="build", round=0, tree=None,
+        )
+        request = RoleRequest(
+            ticket_id=ticket.id, role="build", instructions="", task="", cwd=Path(ws.path), access=Access.WRITE,
+            output=Output.REPORT, session_id=key, model=ModelRef("p", "m"), timeout_s=5400,
+        )
+        limits: list[int] = []
+        runner = app.checks_for(str(repo))
+        real_run = runner.run
+        runner.run = lambda *a: limits.append(a[3]) or real_run(*a)      # type: ignore[method-assign]
+        diff = e("ticket.diff", id=ticket.id, offset=0, limit=1000)
+        assert diff["files"] == []
+        box = create_toolbox(request, app._harness_deps)
+        assert not box.call("run_command", {"command": "echo hi > new.txt"}).is_error
+        assert limits == [45]                   # not the 600 s of the checks, nor the 5400 s of the role
+        diff = e("ticket.diff", id=ticket.id, offset=0, limit=1000)
+        assert diff["files"] == ["new.txt"] and diff["live"] is True
+
+        # A repository the agent made for its tests stays where it is while the agent works.
+        fixture = Path(ws.path) / "tests" / "fixture"
+        fixture.mkdir(parents=True)
+        _git(fixture, "init", "-q")
+        box._recorded_at = float("-inf")
+        box.call("write_file", {"path": "more.txt", "content": "x"})
+        assert (fixture / ".git").is_dir()
+        assert app._harness_tree(Path(ws.path)) is None
+        app.close()

@@ -277,6 +277,7 @@ def _config_dict(config: Config) -> dict[str, Any]:
             "extra_ro_paths": list(config.sandbox.extra_ro_paths),
             "command_timeout_s": config.sandbox.command_timeout_s,
             "max_output_chars": config.sandbox.max_output_chars,
+            "agent_command_timeout_s": config.sandbox.agent_command_timeout_s,
         },
         "limits": dataclasses.asdict(config.limits),
         "service": dataclasses.asdict(config.service),

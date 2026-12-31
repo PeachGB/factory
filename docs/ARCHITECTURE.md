@@ -474,6 +474,8 @@ class Recorder:
 A SQLite error in the recorder is logged and swallowed: losing a log line must not fail a ticket. Buffered for at most 250 ms or 50 events, one transaction per flush,
 `PRAGMA synchronous = NORMAL` on this connection. Run records flush immediately. When a worker releases or a claim recovers a ticket, its `running` runs become `interrupted`.
 If the harness sent no `usage`, `run_finished` stores `RoleResult.usage`.
+A `tree` progress event sets `runs.tree` of a running run and writes no event: the toolbox of a WRITE role sends it between two calls, at most every 5 s, after a command or a file tool. `ticket.diff` of a running ticket reads that tree, because the service never runs git in a worktree an agent is using. While a single command runs, the diff is the one from before it; with a repository inside the worktree it waits until the agent asks for `git_diff` or ends.
+
 For a `model` progress event, `Recorder.progress` updates `runs.model` and enqueues `run_model {model}` only while the run state is `running`; a late event after finish or interrupt changes nothing. `run_started` clears the model on a resumed run, and `run_finished` remains the final word.
 
 ### 2.3 Event kinds

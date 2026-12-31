@@ -94,7 +94,7 @@ class RoleResult:
 class Progress:
     """One advisory progress event from a harness."""
     session_id: str
-    kind: Literal["tool", "text", "usage", "model"]
+    kind: Literal["tool", "text", "usage", "model", "tree"]
     data: Mapping[str, Any]
 
 
@@ -511,6 +511,10 @@ def _no_progress(event: Progress) -> None:
     return None
 
 
+def _no_tree(cwd: Path) -> str | None:
+    return None
+
+
 @dataclass(frozen=True)
 class HarnessDeps:
     """Everything a harness may use. app.py builds it; a harness imports no other wiring."""
@@ -521,6 +525,7 @@ class HarnessDeps:
     checks: Checks                           # the sandboxed command runner
     progress: Callable[[Progress], None] = _no_progress
     app_read: Callable[[Mapping[str, Any]], str] | None = None   # only the chat has it: reads the app, never writes
+    tree: Callable[[Path], str | None] = _no_tree    # the worktree's content as one id; None when it cannot be told
 
 
 class HarnessFactory(Protocol):
