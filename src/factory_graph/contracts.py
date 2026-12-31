@@ -10,7 +10,7 @@ from contextlib import AbstractContextManager
 from dataclasses import dataclass, field
 from enum import StrEnum
 from pathlib import Path
-from typing import Any, Callable, Literal, Mapping, Protocol, Sequence, runtime_checkable
+from typing import Annotated, Any, Callable, Literal, Mapping, Protocol, Sequence, runtime_checkable
 
 from pydantic import BaseModel, ConfigDict, Field, model_serializer, model_validator
 
@@ -285,7 +285,8 @@ class SubticketSpec(_Strict):
 
 class Split(_Strict):
     reason: str = Field(min_length=1, max_length=4000)
-    subtickets: list[SubticketSpec] = Field(min_length=1, max_length=8)
+    subtickets: list[SubticketSpec] = Field(min_length=1, max_length=40)     # the engine applies the real limit
+    checks: list[Annotated[str, Field(min_length=1, max_length=500)]] = Field(default_factory=list, max_length=5)
 
 
 OUTPUT_MODELS: dict[Output, type[_Strict]] = {

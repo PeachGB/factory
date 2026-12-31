@@ -161,6 +161,12 @@ most twice per run. A command that keeps retrying downloads without network is e
 **A ticket that is too big** is split by the lead. The builder can say so too, once it has read the code and before it
 changes a file: the ticket goes back to the lead, who splits it or plans it again. It happens once per ticket at most.
 
+**An app from its description.** A ticket of the type "Plan an app" turns a description into the tickets that build it, in
+an empty project or in one that has code. The product agent sets what the first version does, the architect chooses the
+technology and the structure (or follows what is there), and the planner writes the list, 20 tickets at most
+(`limits.tickets_per_plan`). You read it once: accept it, or say what to change. Nothing exists before that. Then the
+tickets run in order, and each one waits for the one before. A project without checks takes the ones of the plan.
+
 **When a ticket gets stuck** an agent finds out why. In the project's settings, "When a ticket gets stuck" says what
 follows: ask you (the default), or repair it. With the second one the factory applies the proposal by itself when it
 allows nothing new: better instructions, more time for the checks (up to 2 h), the packages the project already
@@ -421,6 +427,7 @@ The main limits and turn settings:
 | `limits.subtickets_per_split` | 4 | subtickets one split may queue |
 | `limits.split_depth` | 2 | nested splits below the root (root 0 → children 1 → grandchildren 2) |
 | `harness.max_turn_continuations` | 2 | handoff continuations for a run that hits its turn limit; `0` asks at once |
+| `limits.tickets_per_plan` | 20 | tickets that a plan may make |
 | `limits.auto_input_tokens` | 30000000 | input tokens a ticket may use before the factory asks instead of repairing it once more; looked at each time it stops; `0`: no limit |
 | `harness.watch_after_s` | 300 | seconds one command of an agent that writes may run before another agent, which only reads, looks at it; `0` turns this off |
 | `sandbox.agent_command_timeout_s` | 900 | seconds one command of an agent may take; the project's checks keep their own limit. Only in `config.toml` |

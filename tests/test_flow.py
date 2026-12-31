@@ -568,3 +568,23 @@ def test_checks_are_never_replaced_without_the_user(flow: Flow) -> None:
     assert flow("ticket.get", id=ticket["id"])["ticket"]["state"] == "needs_you"
     assert ticket["asks"] == "permission" and ticket["repairs"] == []
     assert flow("project.list")["projects"][0]["doc"]["checks"] == ["sleep 30 # [faster]"]
+
+
+def test_a_plan_is_accepted_once_and_its_tickets_run_in_order(flow: Flow) -> None:
+    project = flow.project(mode="auto")
+    plan = flow.ticket(project, "Notas", template="plan")
+    asked = flow.reach(plan, "needs_you")
+    assert asked["kind"] == "plan" and asked["question"]["kind"] == "approval"
+    shown = [t["title"] for t in asked["question"]["context"]["plan"]["tickets"]]
+    assert len(flow("ticket.list", limit=10)["tickets"]) == 1
+    flow("ticket.approve", id=plan, interrupt_id=asked["question"]["interrupt_id"], tree=asked["question"]["context"]["tree"])
+    ended = flow.reach(plan, "split")
+    one, two = (c["id"] for c in ended["result"]["children"])
+    assert [c["title"] for c in ended["result"]["children"]] == shown
+    waiting = flow("ticket.get", id=two)["ticket"]
+    assert waiting["state"] != "queued" or waiting["waits_for"] in (None, {"id": one, "title": shown[0]})
+    for ticket in (one, two):
+        flow.until(lambda t=ticket: flow("ticket.get", id=t)["ticket"]["state"] == "done", f"{ticket} to end", 120)
+    with sqlite3.connect(flow.state / "queue.db") as db:
+        when = dict(db.execute("SELECT ticket_id || kind, MIN(seq) FROM events WHERE kind IN ('claimed', 'done') GROUP BY ticket_id, kind"))
+    assert when[two + "claimed"] > when[one + "done"]

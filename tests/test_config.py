@@ -713,7 +713,7 @@ def test_owned_files_have_no_forbidden_references() -> None:
     prompt_names = {
         path.name for path in resources.files("factory_graph").joinpath("prompts").iterdir()
     }
-    extra_agents = {"researcher", "resolver", "merge-tester", "merge-reviewer"}
+    extra_agents = {"researcher", "resolver", "merge-tester", "merge-reviewer", "planner"}
     assert prompt_names == {
         "contract.md", "diagnose.md", "advise.md", *[f"{role}.md" for role in ROLE_OUTPUTS], *[f"{name}.md" for name in extra_agents],
     }

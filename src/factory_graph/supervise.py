@@ -105,6 +105,7 @@ def run_ticket(
         state_dir, config.limits.followups_per_ticket, config.limits.followup_depth,
         crash_claims=config.limits.crash_claims,
         subtickets_per_split=config.limits.subtickets_per_split,
+        tickets_per_plan=config.limits.tickets_per_plan,
         split_depth=config.limits.split_depth,
     )
     config_dir = config_module.resolve_config_path(config_path, env).parent

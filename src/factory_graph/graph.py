@@ -831,7 +831,7 @@ def _route(deps: GraphDeps, flow: Flow, name: str, state: Mapping[str, Any]) -> 
     if result == "again":
         return name
     engine = {
-        ("prepare", "ok"): flow.entry if flow.kind == "subdivide" else "precheck",
+        ("prepare", "ok"): flow.entry if flow.kind in ("subdivide", "plan") else "precheck",
         ("precheck", "ok"): flow.entry,
         (GATE, "approved"): "commit",
         ("commit", "ok"): "sync",
@@ -1268,13 +1268,49 @@ def _report_node(deps: GraphDeps, flow: Flow, state: GraphState, role: str) -> d
     task = (
         _ticket_text(state)
         + "\n\n"
-        + (f"Plan:\n{_plan_text(state.get('plan'))}\n\n" if flow.kind != "research" else "")
-        + (_reports_text(state, flow.pre_reports) if flow.kind == "research" else "")
+        + (f"Plan:\n{_plan_text(state.get('plan'))}\n\n" if flow.kind not in ("research", "plan") else "")
+        + (_reports_text(state, flow.pre_reports) if flow.kind in ("research", "plan") else "")
         + _feedback_text(state)
         + _join_notes(state, role, "Notes")
+        + (_PLAN_REPORTS.get(flow.role(role), "") if flow.kind == "plan" else "")
         + "Produce your report."
     )
     return _run_report(deps, flow, state, role, str(state.get("round") or 0), task)
+
+
+# What product and architect do for a whole app, on top of their usual instructions.
+_PLAN_REPORTS = {
+    "product": (
+        "This is the description of a whole app, or of a large addition to the one in the repository, not of one change. "
+        "In `summary` say who it is for, what the first version has to do, what stays for later, and what you assumed "
+        "where the description is silent. Keep the first version small enough to be useful soon. "
+    ),
+    "architect": (
+        "This is the architecture of that first version. In `summary` decide the technology, the structure of the "
+        "folders, the data, the main parts and how they talk to each other, and how the app is run and tested. Use what the "
+        "user asked for and what the repository already has; where nothing says it, take common, well-known pieces and "
+        "as few as possible. Give each decision with its reason. "
+    ),
+}
+
+
+def _split_limit(deps: GraphDeps, flow: Flow) -> int:
+    return int(deps.limits.tickets_per_plan if flow.kind == "plan" else deps.limits.subtickets_per_split)
+
+
+def _planner_task(deps: GraphDeps, flow: Flow, state: GraphState, name: str) -> str:
+    before, feedback = state.get("split_output"), _feedback_text(state)
+    return (
+        _ticket_text(state)
+        + "\n\n"
+        + _reports_text(state, flow.pre_reports, "Scope and architecture")
+        + (f"The list you made before:\n{json.dumps(before, ensure_ascii=False)}\n\n" if before and feedback else "")
+        + feedback
+        + _join_notes(state, name, "Notes")
+        + ("The project has its own checks: leave `checks` empty.\n" if state.get("checks") else
+           "The project has no checks yet: give them in `checks`.\n")
+        + f"Produce the list of tickets that builds this, {_split_limit(deps, flow)} at most, in the order in which they run."
+    )
 
 
 def _splitter_task(deps: GraphDeps, state: GraphState) -> str:
@@ -1292,7 +1328,7 @@ def _splitter_task(deps: GraphDeps, state: GraphState) -> str:
 
 def _splitter_node(deps: GraphDeps, flow: Flow, state: GraphState, name: str) -> dict[str, Any]:
     """A read-only splitter turns a ticket the lead could not plan into subticket specs."""
-    task = _splitter_task(deps, state)
+    task = _planner_task(deps, flow, state, name) if flow.kind == "plan" else _splitter_task(deps, state)
     request, result, before, after, session_id, continuations = _run_role(
         deps, flow, state, name, str(state.get("round") or 0), task
     )
@@ -1314,7 +1350,7 @@ def _splitter_node(deps: GraphDeps, flow: Flow, state: GraphState, name: str) ->
             ),
             **counter,
         }
-    limit = int(deps.limits.subtickets_per_split)
+    limit = _split_limit(deps, flow)
     subtickets = split.get("subtickets") or []
     if len(subtickets) > limit:
         message = f"{name} returned {len(subtickets)} subtickets, over the limit of {limit}"
@@ -1346,7 +1382,7 @@ def _splitter_session(flow: Flow, state: Mapping[str, Any]) -> str:
 
 def _child_details(
     parent_id: str, parent_title: str, reason: str,
-    subticket: Mapping[str, Any], index: int, total: int,
+    subticket: Mapping[str, Any], index: int, total: int, plan: bool = False,
 ) -> str:
     acceptance = "\n".join(f"- {item}" for item in (subticket.get("acceptance") or []))
     return (
@@ -1354,7 +1390,8 @@ def _child_details(
         "## Acceptance criteria\n\n"
         f"{acceptance}\n\n"
         "--\n"
-        f"Subticket {index} of {total} of ticket {parent_id} ({parent_title}), split because:\n"
+        + (f"Ticket {index} of {total} of the plan {parent_id} ({parent_title}). The whole plan:\n" if plan else
+           f"Subticket {index} of {total} of ticket {parent_id} ({parent_title}), split because:\n") +
         f"{str(reason)[:1500]}"
     )
 
@@ -1395,7 +1432,7 @@ def _split_node(deps: GraphDeps, flow: Flow, state: GraphState) -> dict[str, Any
     queued: list[dict[str, str]] = []
     for index, subticket in enumerate(subtickets, start=1):
         key = f"split:{session_id}#{index - 1}"
-        details = _child_details(parent_id, parent_title, reason, subticket, index, total)
+        details = _child_details(parent_id, parent_title, reason, subticket, index, total, flow.kind == "plan")
         try:
             ticket = deps.subtickets.add(
                 parent_id, key, str(subticket.get("title") or ""), details,
@@ -2255,8 +2292,26 @@ def _question_node(deps: GraphDeps, flow: Flow, state: GraphState, name: str) ->
     return _ask_update(name, payload, last={"node": name, "kind": "question"})
 
 
+def _plan_approval(deps: GraphDeps, flow: Flow, state: GraphState, name: str) -> dict[str, Any]:
+    """The user reads the list of tickets once, before any of them exists."""
+    tree = deps.workspace.snapshot(_ws(state))
+    if _approved(state, tree):
+        return {"outcome": "approved", "ask": None, "resume_to": None, "last": {"node": name, "kind": "ok"}}
+    split = state.get("split_output") or {}
+    payload = _ask_payload(
+        "approval", "The plan is ready. Accept it to queue its tickets, or say what to change.",
+        {"tree": tree, "node": name, "files": [], "plan": {
+            "reason": split.get("reason"), "checks": [] if state.get("checks") else list(split.get("checks") or []),
+            "tickets": [dict(t) for t in split.get("subtickets") or []],
+        }},
+    )
+    return _ask_update(name, payload, last={"node": name, "kind": "approval"})
+
+
 def _approval_node(deps: GraphDeps, flow: Flow, state: GraphState, name: str) -> dict[str, Any]:
     """The user's decision, bound to one tree. The answer comes back here and the tree is read again."""
+    if flow.kind == "plan":
+        return _plan_approval(deps, flow, state, name)
     ws = _ws(state)
     tree = state.get("tree")
     if not tree or deps.workspace.snapshot(ws) != tree:
@@ -2982,7 +3037,7 @@ def build_graph(deps: GraphDeps, checkpointer: Any, pipeline: Compiled | None = 
         return lambda s: fn(deps, flow, s, name)
 
     add("prepare", lambda s: _prepare(deps, s, flow), stage="prepare")
-    if flow.kind != "subdivide":
+    if flow.kind not in ("subdivide", "plan"):
         add("precheck", lambda s: _precheck_node(deps, s, flow))
     add("diagnose", lambda s: _diagnose_node(deps, s, flow))
     for name, item in flow.nodes.items():

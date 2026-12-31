@@ -65,7 +65,7 @@ _SANDBOX_SETTINGS = {"network", "extra_ro_paths", "command_timeout_s", "max_outp
 _LIMIT_KEYS = {
     "build_rounds", "conflict_rounds", "followups_per_ticket", "followup_depth",
     "max_diff_chars", "crash_claims", "limit_waits",
-    "subtickets_per_split", "split_depth", "auto_input_tokens",
+    "subtickets_per_split", "split_depth", "auto_input_tokens", "tickets_per_plan",
 }
 _HARNESS_KEYS = {"max_handovers", "limit_cooldown_s", "max_turn_continuations", "watch_after_s"}
 _SERVICE_KEYS = {"max_parallel", "event_days", "notify"}
@@ -155,6 +155,7 @@ class Limits:
     subtickets_per_split: int = 4
     split_depth: int = 2
     auto_input_tokens: int = 30_000_000
+    tickets_per_plan: int = 20
 
 
 @dataclass(frozen=True)
@@ -752,7 +753,7 @@ def _parse_limits(value: Any) -> Limits:
     allowed = {
         "build_rounds", "conflict_rounds", "followups_per_ticket", "followup_depth",
         "max_diff_chars", "crash_claims", "limit_waits",
-        "subtickets_per_split", "split_depth", "auto_input_tokens",
+        "subtickets_per_split", "split_depth", "auto_input_tokens", "tickets_per_plan",
     }
     _reject_unknown(table, allowed, "limits")
     return Limits(
@@ -793,6 +794,10 @@ def _parse_limits(value: Any) -> Limits:
         auto_input_tokens=_expect_int(
             _require_key(table, "auto_input_tokens", "limits"),
             "limits.auto_input_tokens", minimum=0,
+        ),
+        tickets_per_plan=_expect_int(
+            _require_key(table, "tickets_per_plan", "limits"),
+            "limits.tickets_per_plan", minimum=1,
         ),
     )
 

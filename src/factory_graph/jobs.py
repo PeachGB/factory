@@ -230,6 +230,7 @@ def run_job(
     queue = TicketQueue(
         state_dir, config.limits.followups_per_ticket, config.limits.followup_depth,
         subtickets_per_split=config.limits.subtickets_per_split,
+        tickets_per_plan=config.limits.tickets_per_plan,
         split_depth=config.limits.split_depth,
     )
     store = ChatStore(queue)

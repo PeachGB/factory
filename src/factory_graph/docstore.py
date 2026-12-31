@@ -872,7 +872,7 @@ class DocStore:
                     if isinstance(data, dict):
                         if isinstance(data.get("name"), str):
                             name = data["name"]
-                        if data.get("kind") in ("work", "research", "merge", "subdivide"):
+                        if data.get("kind") in ("work", "research", "merge", "subdivide", "plan"):
                             kind = data["kind"]
                 rows.append(
                     PipelineRow(

@@ -961,6 +961,27 @@ const es = {
   newTicketWhy: "¿Por qué?",
   newTicketResearchName: "Investigación",
   newTicketResearchAbout: "Una respuesta, sin tocar archivos",
+  newTicketPlanName: "Planificar app",
+  newTicketPlanAbout: "Describís una app o una parte grande, y la fábrica arma los tickets que la construyen",
+  newTicketPlanDescription: "¿Qué querés construir?",
+  newTicketPlanPlaceholder: "Una app para llevar las cuentas de una casa entre varias personas…",
+  newTicketPlanMust: "Qué tiene que poder hacer",
+  newTicketPlanMustPlaceholder: "Ver cuánto debe cada uno",
+  newTicketPlanMustAdd: "Agregar otra cosa",
+  newTicketPlanStack: "Tecnología",
+  newTicketPlanStackPlaceholder: "Si no decís nada, la elige la fábrica",
+  newTicketPlanScope: "Qué queda afuera",
+  pipelinesPlan: "Para planificar una app",
+  ticketWaitsFor: "Espera a que termine:",
+  ticketPlanDone: "El plan está en marcha: {n} tickets",
+  planTitle: "La lista de tickets está lista",
+  planHelp: "Todavía no se creó nada. Si la aceptás, los tickets corren en este orden y cada uno espera al anterior.",
+  planTickets: "Tickets del plan",
+  planChecks: "Checks que va a usar el proyecto:",
+  planAccept: "Crear los {n} tickets",
+  planChange: "Pedir cambios",
+  planWhatChange: "¿Qué hay que cambiar de la lista?",
+  planSendBack: "Rehacer la lista",
   newTicketResearchDescription: "¿De qué se trata?",
   newTicketResearchQuestion: "¿Qué pregunta hay que contestar?",
   newTicketHypotheses: "Hipótesis a revisar",
@@ -2143,6 +2164,27 @@ const en: Record<MessageKey, string> = {
   newTicketWhy: "Why?",
   newTicketResearchName: "Research",
   newTicketResearchAbout: "An answer, without touching files",
+  newTicketPlanName: "Plan an app",
+  newTicketPlanAbout: "You describe an app or a large part of one, and the factory makes the tickets that build it",
+  newTicketPlanDescription: "What do you want to build?",
+  newTicketPlanPlaceholder: "An app for several people to share the costs of a house…",
+  newTicketPlanMust: "What it has to do",
+  newTicketPlanMustPlaceholder: "See how much each person owes",
+  newTicketPlanMustAdd: "Add another",
+  newTicketPlanStack: "Technology",
+  newTicketPlanStackPlaceholder: "The factory chooses when you say nothing",
+  newTicketPlanScope: "What stays out",
+  pipelinesPlan: "To plan an app",
+  ticketWaitsFor: "Waits until this one ends:",
+  ticketPlanDone: "The plan is under way: {n} tickets",
+  planTitle: "The list of tickets is ready",
+  planHelp: "Nothing has been created yet. If you accept it, the tickets run in this order and each one waits for the one before.",
+  planTickets: "Tickets of the plan",
+  planChecks: "Checks that the project will use:",
+  planAccept: "Create the {n} tickets",
+  planChange: "Ask for changes",
+  planWhatChange: "What has to change in the list?",
+  planSendBack: "Make the list again",
   newTicketResearchDescription: "What is it about?",
   newTicketResearchQuestion: "What question must be answered?",
   newTicketHypotheses: "Hypotheses to check",
@@ -2403,9 +2445,9 @@ const EN_ACCESS: Record<AccessKey, string> = {
 const ES_PRIORITY = { high: "alta", normal: "normal", low: "baja" } as const;
 type PriorityKey = keyof typeof ES_PRIORITY;
 const EN_PRIORITY: Record<PriorityKey, string> = { high: "high", normal: "normal", low: "low" };
-const ES_TEMPLATE = { free: "libre", feature: "feature", bug: "bug", refactor: "refactor", research: "investigación" } as const;
+const ES_TEMPLATE = { free: "libre", feature: "feature", bug: "bug", refactor: "refactor", research: "investigación", plan: "plan de app" } as const;
 type TemplateKey = keyof typeof ES_TEMPLATE;
-const EN_TEMPLATE: Record<TemplateKey, string> = { free: "free", feature: "feature", bug: "bug", refactor: "refactor", research: "research" };
+const EN_TEMPLATE: Record<TemplateKey, string> = { free: "free", feature: "feature", bug: "bug", refactor: "refactor", research: "research", plan: "app plan" };
 type SeverityView = { text: string; tone: "bad" | undefined };
 const ES_SEVERITY: Record<"blocker" | "critical" | "major" | "minor" | "info", SeverityView> = {
   blocker: { text: "bloqueante", tone: "bad" }, critical: { text: "crítico", tone: "bad" }, major: { text: "importante", tone: "bad" },
@@ -2433,6 +2475,7 @@ const BUILTIN_DESCRIPTIONS = {
     chat: "Arma tickets a partir de la conversación y pide confirmación antes de crear nada.",
     intake: "Hace preguntas sobre el pedido para completar el ticket antes de planificarlo.",
     splitter: "Parte un ticket demasiado grande en subtickets que se sostienen solos.",
+    planner: "Convierte la descripción de una app en la lista ordenada de tickets que la construye.",
   },
   en: {
     lead: "Plans the ticket, assigns tasks and decides when each agent is needed.",
@@ -2451,11 +2494,12 @@ const BUILTIN_DESCRIPTIONS = {
     chat: "Builds tickets from the conversation and asks for confirmation before creating anything.",
     intake: "Asks questions about the request to complete the ticket before planning it.",
     splitter: "Splits a ticket that is too large into subtickets that stand on their own.",
+    planner: "Turns the description of an app into the ordered list of tickets that builds it.",
   },
 } as const;
 const BUILTIN_PIPELINES = {
-  es: { classic: "Clásica", default: "Estándar", research: "Investigación", devops: "DevOps" },
-  en: { classic: "Classic", default: "Standard", research: "Research", devops: "DevOps" },
+  es: { classic: "Clásica", default: "Estándar", research: "Investigación", devops: "DevOps", plan: "Plan de app" },
+  en: { classic: "Classic", default: "Standard", research: "Research", devops: "DevOps", plan: "App plan" },
 } as const;
 
 const QUESTION_KINDS = [
@@ -2555,6 +2599,9 @@ const ISSUE_EN: [RegExp, string | ((m: RegExpMatchArray) => string)][] = [
   [/^El nodo merge es solo para pipelines de merge\.$/, "The merge node is only for merge pipelines."],
   [/^El nodo report es solo para pipelines de investigación\.$/, "The report node is only for research pipelines."],
   [/^La entrada de una pipeline de subdivisión tiene que ser el splitter\.$/, "A subdivide pipeline must start with the splitter."],
+  [/^Un plan solo tiene agentes que leen, una aprobación y el nodo split\.$/, "A plan only has agents that read, one approval and the split node."],
+  [/^Un plan tiene un solo planner, una sola aprobación y un solo nodo split\.$/, "A plan has exactly one planner, one approval and one split node."],
+  [/^La lista de tickets tiene que pasar por la aprobación, que la acepta o la devuelve al planner\.$/, "The list of tickets must go through the approval, which accepts it or sends it back to the planner."],
   [/^Tiene que haber un solo agente en una pipeline de subdivisión\.$/, "A subdivide pipeline must have exactly one agent."],
   [/^La subdivisión tiene que terminar en un solo nodo split\.$/, "Subdivision must finish at exactly one split node."],
   [/^La subdivisión no puede tener nodos de aprobación\.$/, "Subdivision cannot have approval nodes."],

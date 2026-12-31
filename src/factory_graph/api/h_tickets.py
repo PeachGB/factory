@@ -83,6 +83,7 @@ def view(queue: TicketQueue, ticket: Ticket, ticket_runs: Sequence[Mapping[str, 
         } for c in queue.changes(ticket.id)],
         "generation": ticket.generation,
         "attempts": ticket.attempts,
+        "waits_for": queue.waits_for(ticket.id),
         "repairs": [{k: r[k] for k in ("at", "step", "kind", "what", "why", "did")} for r in queue.repairs(ticket.id)[0]],
     }
 
@@ -341,11 +342,27 @@ def ticket_fix(ctx: RequestContext, params: s.TicketFixParams) -> Any:
     return _changed(ctx, fixed)
 
 
+def _use_checks(ctx: RequestContext, ticket: Ticket, checks: list[str]) -> None:
+    """A project without checks takes the ones of the plan that the user accepts: the first ticket makes them pass."""
+    stored = ctx.context.projects.get(str(ticket.project_id))
+    if not checks or stored.doc.checks:
+        return
+    ctx.context.projects.update(stored.doc.model_copy(update={"checks": checks}), stored.hash)
+    with ctx.context.queue.transaction() as conn:
+        ctx.context.queue.append_event(
+            conn, None, "project", {"id": stored.doc.id, "action": "updated"}, project_id=stored.doc.id,
+        )
+
+
 def _decide(ctx: RequestContext, params: Any, decision: str, text: str) -> Any:
     ticket = _ticket(ctx, params.id, "needs_you")
     question = ticket.question or {}
-    if question.get("kind") != "approval" or (question.get("context") or {}).get("tree") != params.tree:
+    context = question.get("context") or {}
+    if question.get("kind") != "approval" or context.get("tree") != params.tree \
+            or question.get("interrupt_id") != params.interrupt_id:
         raise RpcError("CONFLICT", "that result is not the one waiting for approval")
+    if decision == "approve" and context.get("plan"):
+        _use_checks(ctx, ticket, [str(c) for c in context["plan"].get("checks") or []])
     return _changed(ctx, ctx.context.queue.answer(
         ticket.id, text, interrupt_id=params.interrupt_id, decision=decision,
     ))

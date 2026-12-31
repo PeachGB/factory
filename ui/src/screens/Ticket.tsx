@@ -37,7 +37,7 @@ function Live({ project, ticket, runs, cursor, reload }: { project: Project; tic
     ticket.pipeline ? { hash: ticket.pipeline.hash } : {
       id: ticket.phase === "subdivide"
         ? project.doc.subdivide_pipeline ?? "subdivide"
-        : ticket.kind === "merge" ? project.doc.devops_pipeline : ticket.kind === "research" ? project.doc.research_pipeline : project.doc.pipeline,
+        : ticket.kind === "merge" ? project.doc.devops_pipeline : ticket.kind === "research" ? project.doc.research_pipeline : ticket.kind === "plan" ? "plan" : project.doc.pipeline,
     },
     manual || ticket.question?.kind === "approval",
   );
@@ -178,6 +178,7 @@ function Live({ project, ticket, runs, cursor, reload }: { project: Project; tic
         ? <div className="notice notice-bad"><Icon name="cross" /><span className="grow wrap-anywhere selectable">{backendText(ticket.error || t("ticketFallbackError"))}</span></div>
         : ticket.error && <div className="notice notice-bad"><Icon name="warn" /><span className="grow wrap-anywhere selectable">{backendText(ticket.error)}</span></div>}
       {ticket.state === "queued" && ticket.not_before && new Date(ticket.not_before) > new Date() && <div className="notice"><Icon name="clock" /><span className="grow">{t("ticketNoModelNotice", { when: ago(ticket.not_before) })}</span></div>}
+      {ticket.state === "queued" && ticket.waits_for && <div className="notice"><Icon name="clock" /><span className="grow wrap-anywhere">{t("ticketWaitsFor")} <a href={format({ at: "ticket", project: project.doc.id, ticket: ticket.waits_for.id })}>{visible(ticket.waits_for.title)}</a></span></div>}
       {(ticket.state === "queued" || ticket.state === "running") && ticket.phase === "subdivide" && (
         <div className="notice" role="status">
           <Icon name="pipe" />
@@ -285,7 +286,7 @@ export function Done({ ticket, project }: { ticket: TicketDoc; project: Project 
       <div className="notice notice-ok">
         <Icon name="pipe" />
         <div className="grow stack" style={{ gap: 4 }}>
-          <span className="grow wrap-anywhere">{t("ticketSplitDone", { n: children.length })}</span>
+          <span className="grow wrap-anywhere">{t(ticket.kind === "plan" ? "ticketPlanDone" : "ticketSplitDone", { n: children.length })}</span>
           {reason && <span className="small wrap-anywhere">{t("ticketSplitReason", { reason: visible(reason) })}</span>}
           {children.length > 0 && (
             <ul className="bullets" aria-label={t("ticketSplitChildren")}>

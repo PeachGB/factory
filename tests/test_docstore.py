@@ -295,7 +295,7 @@ def test_subdivide_builtin_is_reserved_listed_and_in_use(env: Env) -> None:
 def test_agents_builtin_override_delete_and_restore(env: Env) -> None:
     store = env.store
     rows = {row.id: row for row in store.list_agents()}
-    assert len(rows) == 16
+    assert len(rows) == 17
     assert rows["build"].builtin and not rows["build"].modified
     original, original_hash, builtin, issues = store.get_agent("build")
     assert builtin and _errors(issues) == []

@@ -30,8 +30,8 @@ def _title_words(title: str) -> set[str]:
 
 
 STATES = ("queued", "running", "needs_you", "failed", "done", "cancelled", "split")
-KINDS = ("work", "research", "merge")
-TEMPLATES = ("free", "feature", "bug", "refactor", "research")
+KINDS = ("work", "research", "merge", "plan")
+TEMPLATES = ("free", "feature", "bug", "refactor", "research", "plan")
 STARTS = ("auto", "now", "hold")
 CHANGE_EFFECTS = ("added", "reopened", "new_ticket")
 MERGE_STATES = ("preparing", "ready", "merged", "stale", "discarded")
@@ -217,6 +217,7 @@ class TicketQueue:
         followup_depth: int = 1,
         crash_claims: int = 3,
         subtickets_per_split: int = 4,
+        tickets_per_plan: int = 20,
         split_depth: int = 2,
     ) -> None:
         if (
@@ -235,6 +236,7 @@ class TicketQueue:
         self.followup_depth = followup_depth
         self.crash_claims = crash_claims
         self.subtickets_per_split = subtickets_per_split
+        self.tickets_per_plan = tickets_per_plan
         self.split_depth = split_depth
         self._init_db()
 
@@ -287,8 +289,8 @@ class TicketQueue:
             not_before=row["not_before"],
             retry_requested=bool(row["retry_requested"]),
             project_id=row["project_id"],
-            kind=row["kind"],
-            template=row["template"],
+            kind="plan" if row["plan"] else row["kind"],
+            template="plan" if row["plan"] else row["template"],
             fields=json.loads(row["fields_json"]),
             assumptions=json.loads(row["assumptions_json"]),
             start=row["start"],
@@ -636,15 +638,16 @@ class TicketQueue:
                 created_at, updated_at, attempts, cancel_requested,
                 question_json, answer_json, error, result_json,
                 generation, crashes, waits, not_before, retry_requested,
-                pipeline_hash, stage, phase
+                pipeline_hash, stage, phase, plan
             ) VALUES (?, ?, ?, ?, ?, ?, 'queued', ?, ?, ?, ?, ?, ?, NULL,
                       0, NULL, ?, ?, ?, 0, 0, NULL, NULL, NULL, NULL,
-                      0, 0, 0, NULL, 0, NULL, NULL, 'work')
+                      0, 0, 0, NULL, 0, NULL, NULL, 'work', ?)
             """,
             (
                 ticket_id, title, details, repo, project_id, priority, start,
-                kind, template, _dumps(fields_dict), _dumps(assumptions_list),
-                _dumps(checks_list), client_key, now, now,
+                "research" if kind == "plan" else kind, "research" if template == "plan" else template,
+                _dumps(fields_dict), _dumps(assumptions_list),
+                _dumps(checks_list), client_key, now, now, int(kind == "plan"),
             ),
         )
         self._append_event(
@@ -815,13 +818,13 @@ class TicketQueue:
                 "AND dedupe_key LIKE 'split:%'",
                 (parent,),
             ).fetchone()[0]
-            if count >= self.subtickets_per_split:
-                raise ValueError(
-                    f"subticket limit {self.subtickets_per_split} reached for {parent}",
-                )
+            limit = self.tickets_per_plan if parent_row["plan"] else self.subtickets_per_split
+            if count >= limit:
+                raise ValueError(f"subticket limit {limit} reached for {parent}")
             ticket_id = self._new_id(conn)
             now = _now()
             start = "now" if parent_row["start"] == "now" else "auto"
+            priority = parent_row["priority"] if parent_row["plan"] else "high"
             conn.execute(
                 """
                 INSERT INTO tickets(
@@ -832,19 +835,19 @@ class TicketQueue:
                     question_json, answer_json, error, result_json,
                     generation, crashes, waits, not_before, retry_requested,
                     pipeline_hash, stage, phase
-                ) VALUES (?, ?, ?, ?, ?, 'high', 'queued', ?, 'work', 'free',
+                ) VALUES (?, ?, ?, ?, ?, ?, 'queued', ?, 'work', 'free',
                           '{}', '[]', ?, ?, ?, ?, NULL, ?, ?, 0, 0, NULL, NULL,
                           NULL, NULL, 0, 0, 0, NULL, 0, NULL, NULL, 'work')
                 """,
                 (
                     ticket_id, title, details, parent_row["repo"],
-                    parent_row["project_id"], start,
+                    parent_row["project_id"], priority, start,
                     parent_row["checks_json"], parent, depth, key, now, now,
                 ),
             )
             self._append_event(
                 conn, ticket_id, "created",
-                {"parent_id": parent, "key": key, "priority": "high"},
+                {"parent_id": parent, "key": key, "priority": priority},
             )
             return ticket_id
 
@@ -1264,9 +1267,9 @@ class TicketQueue:
         if mode not in ("auto", "manual"):
             raise ValueError(f"unknown project mode: {mode}")
         with self._connect() as conn:
-            row = conn.execute(
+            for row in conn.execute(
                 """
-                SELECT id FROM tickets
+                SELECT * FROM tickets
                 WHERE project_id = ?
                   AND (state = 'running'
                        OR (state = 'queued'
@@ -1280,11 +1283,41 @@ class TicketQueue:
                              ELSE 2
                          END,
                          created_at, rowid
-                LIMIT 1
                 """,
                 (project_id, now, mode),
-            ).fetchone()
-            return None if row is None else row["id"]
+            ).fetchall():
+                if row["state"] == "running" or self._goes_first(conn, row) is None:
+                    return row["id"]
+            return None
+
+    @staticmethod
+    def _goes_first(conn: sqlite3.Connection, row: sqlite3.Row) -> sqlite3.Row | None:
+        """The parts of a split or a plan run in order, each from the result of the one before. The first earlier
+        part, or part of that part, that has not ended."""
+        if not str(row["dedupe_key"] or "").startswith("split:"):
+            return None
+        return conn.execute(
+            """
+            WITH RECURSIVE earlier(id, state) AS (
+                SELECT id, state FROM tickets
+                WHERE parent_id = ? AND dedupe_key LIKE 'split:%'
+                  AND rowid < (SELECT rowid FROM tickets WHERE id = ?)
+                UNION
+                SELECT t.id, t.state FROM tickets t JOIN earlier e ON t.parent_id = e.id
+                WHERE e.state = 'split' AND t.dedupe_key LIKE 'split:%'
+            )
+            SELECT t.id, t.title FROM earlier e JOIN tickets t ON t.id = e.id
+            WHERE e.state NOT IN ('done', 'cancelled', 'split') ORDER BY t.rowid LIMIT 1
+            """,
+            (row["parent_id"], row["id"]),
+        ).fetchone()
+
+    def waits_for(self, ticket_id: str | Ticket) -> dict[str, str] | None:
+        """The ticket that has to end before this queued one starts."""
+        with self._connect() as conn:
+            row = conn.execute("SELECT * FROM tickets WHERE id = ?", (_ticket_id(ticket_id),)).fetchone()
+            first = self._goes_first(conn, row) if row is not None and row["state"] == "queued" else None
+            return None if first is None else {"id": first["id"], "title": first["title"]}
 
     def changes(self, ticket_id: str | Ticket) -> list[Change]:
         ticket_id = _ticket_id(ticket_id)
@@ -1420,7 +1453,7 @@ class TicketQueue:
             start = "now" if parent_row["start"] == "now" else "auto"
             title = " ".join(text.split())[:100] or "Change"
             # A wish about a merge or an answer is still new work.
-            kind = "work" if parent_row["kind"] == "merge" else parent_row["kind"]
+            kind = "work" if parent_row["kind"] == "merge" or parent_row["plan"] else parent_row["kind"]
             conn.execute(
                 """
                 INSERT INTO tickets(

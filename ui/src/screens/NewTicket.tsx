@@ -8,7 +8,7 @@ import { RoleIcon } from "../ui/RoleIcon";
 import { Button, Check, Segments, TextArea, TextField } from "../ui/kit";
 import { ErrorNote } from "../ui/kit-extra";
 
-type Template = "feature" | "bug" | "refactor" | "research";
+type Template = "feature" | "bug" | "refactor" | "research" | "plan";
 type FieldSpec = { key: string; label: string; required?: boolean; list?: boolean; placeholder?: string; add?: string; one?: boolean };
 
 export function formsFor(t: TFunction): Record<Template, { name: string; about: string; fields: FieldSpec[] }> {
@@ -29,6 +29,11 @@ export function formsFor(t: TFunction): Record<Template, { name: string; about: 
       { key: "description", label: t("newTicketResearchDescription"), required: true }, { key: "question", label: t("newTicketResearchQuestion"), required: true, one: true },
       { key: "hypotheses", label: t("newTicketHypotheses"), list: true, add: t("newTicketAddHypothesis") }, { key: "scope", label: t("newTicketScope"), one: true },
       { key: "motivation", label: t("newTicketResearchMotivation") }, context] },
+    plan: { name: t("newTicketPlanName"), about: t("newTicketPlanAbout"), fields: [
+      { key: "description", label: t("newTicketPlanDescription"), required: true, placeholder: t("newTicketPlanPlaceholder") },
+      { key: "must", label: t("newTicketPlanMust"), list: true, placeholder: t("newTicketPlanMustPlaceholder"), add: t("newTicketPlanMustAdd") },
+      { key: "stack", label: t("newTicketPlanStack"), one: true, placeholder: t("newTicketPlanStackPlaceholder") },
+      { key: "scope", label: t("newTicketPlanScope") }, context] },
   };
 }
 

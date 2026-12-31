@@ -157,7 +157,8 @@ def test_split_model_is_strict_and_bounded() -> None:
 
     for payload in (
         {"reason": "big", "subtickets": []},
-        {"reason": "big", "subtickets": [piece] * 9},
+        {"reason": "big", "subtickets": [piece] * 41},
+        {"reason": "big", "subtickets": [piece], "checks": [""]},
         {"reason": "", "subtickets": [piece]},
         {"reason": "big", "subtickets": [{**piece, "acceptance": []}]},
         {"reason": "big", "subtickets": [{k: v for k, v in piece.items() if k != "acceptance"}]},

@@ -79,6 +79,7 @@ def _bundle(ticket: Ticket, project: ProjectDoc, queue: TicketQueue, docs: DocSt
             "work": project.pipeline,
             "research": project.research_pipeline,
             "merge": project.devops_pipeline,
+            "plan": "plan",
         }[ticket.kind]
     digest, body = docs.bundle_for(wanted)
     queue.put_document(digest, body)

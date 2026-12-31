@@ -107,6 +107,7 @@ limit_waits = 24
 subtickets_per_split = 4
 split_depth = 2
 auto_input_tokens = 30000000
+tickets_per_plan = 20
 
 [git]
 integration_branch = "dev"

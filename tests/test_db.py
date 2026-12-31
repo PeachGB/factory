@@ -541,7 +541,7 @@ def test_v1_migrates_with_every_row_and_column_and_backup_restores(
         assert conn.execute("PRAGMA user_version").fetchone()[0] == 2
         info_after = conn.execute("PRAGMA table_info(tickets)").fetchall()
         names_after = {row[1] for row in info_after}
-        assert names_after == set(V1_COLUMNS) | {"phase"}
+        assert names_after == set(V1_COLUMNS) | {"phase", "plan"}
         defs_after = {row[1]: row[2:] for row in info_after}
         for column in V1_COLUMNS:
             assert defs_after[column] == defs_before[column], column

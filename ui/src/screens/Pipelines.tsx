@@ -32,9 +32,9 @@ export function Pipelines({ id, creating = false }: { id?: string; creating?: bo
         <Button kind="primary" icon="plus" onClick={() => go({ at: "new-pipeline" })}>{t("newPipeline")}</Button>
       </header>
       <Loaded query={query}>{({ pipelines, defaults }) => <>
-        {(["work", "merge", "research", "subdivide"] as const).map((kind) => (
-          <section className="stack" key={kind}><h2>{t(kind === "work" ? "pipelinesWork" : kind === "merge" ? "pipelinesMerge" : kind === "research" ? "pipelinesResearch" : "pipelinesSubdivide")}</h2>
-            {pipelines.filter((p) => p.kind === kind).map((p) => <Card key={p.id} p={p} isDefault={defaults[kind] === p.id} />)}
+        {(["work", "merge", "research", "subdivide", "plan"] as const).map((kind) => (
+          <section className="stack" key={kind}><h2>{t(kind === "work" ? "pipelinesWork" : kind === "merge" ? "pipelinesMerge" : kind === "research" ? "pipelinesResearch" : kind === "plan" ? "pipelinesPlan" : "pipelinesSubdivide")}</h2>
+            {pipelines.filter((p) => p.kind === kind).map((p) => <Card key={p.id} p={p} isDefault={kind === "plan" || defaults[kind] === p.id} />)}
           </section>
         ))}
         {creating && <NewPipelineDialog pipelines={pipelines} onClose={() => go({ at: "pipelines" })} />}
@@ -165,7 +165,7 @@ function Editor({ got, agentDocs }: { got: PipelineGetResult; agentDocs: Record<
   const changed = JSON.stringify(doc) !== JSON.stringify(base.doc);
   const errors = issues.filter((i) => i.severity === "error");
   const defaults = listQuery.data?.defaults;
-  const isDefault = defaults !== undefined && defaults[base.doc.kind] === base.doc.id;
+  const isDefault = defaults !== undefined && (base.doc.kind === "plan" || defaults[base.doc.kind] === base.doc.id);
   const defaultBlocked = changed || errors.length > 0;
   const defaultBlockedReason = changed ? t("pipelineDefaultUnsaved") : errors.length > 0 ? t("pipelineDefaultErrors") : undefined;
   const shownName = base.builtin && doc.name === base.doc.name ? pipelineName({ id: base.doc.id, name: doc.name, builtin: true }) : doc.name;

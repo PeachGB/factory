@@ -29,7 +29,7 @@ def builtin(cfg):
 EXPECTED_IDS = {
     "lead", "product", "architect", "design", "build", "qa", "security",
     "release", "review", "researcher", "resolver", "merge-tester",
-    "merge-reviewer", "chat", "intake", "splitter",
+    "merge-reviewer", "chat", "intake", "splitter", "planner",
 }
 
 EXPECTED_NAMES = {
@@ -49,6 +49,7 @@ EXPECTED_NAMES = {
     "chat": "Chat",
     "intake": "Intake",
     "splitter": "Splitter",
+    "planner": "Planner",
 }
 
 def test_cards_have_role_names_and_descriptions() -> None:
@@ -99,7 +100,7 @@ def test_builtin_agents_take_role_config_fields(cfg, builtin) -> None:
         "security": "security", "release": "release", "review": "review",
         "researcher": "architect", "resolver": "build",
         "merge-tester": "qa", "merge-reviewer": "review",
-        "chat": "chat", "intake": "intake", "splitter": "splitter",
+        "chat": "chat", "intake": "intake", "splitter": "splitter", "planner": "splitter",
     }
     for agent_id, agent in builtin.items():
         assert agent.id == agent_id
@@ -113,7 +114,7 @@ def test_builtin_agents_take_role_config_fields(cfg, builtin) -> None:
         assert agent.access == role_config.access.value
         assert agent.timeout_s == role_config.timeout_s
         assert agent.max_turns == role_config.max_turns
-        own = agent.id in ("researcher", "resolver", "merge-tester", "merge-reviewer")
+        own = agent.id in ("researcher", "resolver", "merge-tester", "merge-reviewer", "planner")
         assert (agent.prompt is not None) == own
         assert agent.skills == []
 

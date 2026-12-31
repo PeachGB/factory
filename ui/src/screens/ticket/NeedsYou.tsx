@@ -11,10 +11,12 @@ import { RoleIcon } from "../../ui/RoleIcon";
 import { Confirm, ErrorNote } from "../../ui/kit-extra";
 import { ModelText } from "../../ui/ModelText";
 import { AsksWhy } from "./Repairs";
+import { PlanApproval, readPlan } from "./PlanApproval";
 import { Stop } from "./Stop";
 import { readStop } from "./stopInfo";
 
 export function NeedsYou({ ticket, project, runs, slot, onDiff }: { ticket: Ticket; project: Project; runs: Run[]; slot: Slot | undefined; onDiff: () => void }) {
+  if (readPlan(ticket.question!.context)) return <PlanApproval ticket={ticket} />;
   if (ticket.question!.kind === "approval") return <Approval ticket={ticket} project={project} runs={runs} onDiff={onDiff} />;
   return <Question ticket={ticket} slot={slot} />;
 }

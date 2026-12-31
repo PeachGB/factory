@@ -376,6 +376,14 @@ def _ensure_retry_column(conn: sqlite3.Connection) -> None:
         )
 
 
+def _ensure_plan_column(conn: sqlite3.Connection) -> None:
+    """A plan is kept as a research ticket with this mark: its CHECKs do not know the kind, and an older version
+    of the factory can still open the file."""
+    columns = {str(row[1]) for row in conn.execute("PRAGMA table_info(tickets)").fetchall()}
+    if columns and "plan" not in columns:
+        _run_in_transaction(conn, ["ALTER TABLE tickets ADD COLUMN plan INTEGER NOT NULL DEFAULT 0"])
+
+
 def _ensure_thread_model_column(conn: sqlite3.Connection) -> None:
     columns = {
         str(row[1]) for row in conn.execute("PRAGMA table_info(threads)").fetchall()
@@ -474,6 +482,7 @@ def open(path: str | Path) -> sqlite3.Connection:
                 version = 2
             elif version == SCHEMA_VERSION:
                 _ensure_retry_column(conn)
+            _ensure_plan_column(conn)
             _ensure_thread_model_column(conn)
             _ensure_branch_merges_table(conn)
             _ensure_requests_table(conn)

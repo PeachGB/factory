@@ -94,5 +94,11 @@
     "name": "Splitter",
     "description": "Parte un ticket demasiado grande en subtickets que se sostienen solos.",
     "role": "splitter"
+  },
+  {
+    "id": "planner",
+    "name": "Planner",
+    "description": "Convierte la descripción de una app en la lista ordenada de tickets que la construye.",
+    "role": "splitter"
   }
 ]

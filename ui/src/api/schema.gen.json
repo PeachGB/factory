@@ -5058,7 +5058,8 @@
             "work",
             "research",
             "merge",
-            "subdivide"
+            "subdivide",
+            "plan"
           ],
           "title": "Kind",
           "type": "string"
@@ -5304,7 +5305,8 @@
             "work",
             "research",
             "merge",
-            "subdivide"
+            "subdivide",
+            "plan"
           ],
           "title": "Kind",
           "type": "string"
@@ -5392,7 +5394,8 @@
             "work",
             "research",
             "merge",
-            "subdivide"
+            "subdivide",
+            "plan"
           ],
           "title": "Kind",
           "type": "string"
@@ -8611,7 +8614,8 @@
           "enum": [
             "work",
             "research",
-            "merge"
+            "merge",
+            "plan"
           ],
           "title": "Kind",
           "type": "string"
@@ -8774,7 +8778,8 @@
             "feature",
             "bug",
             "refactor",
-            "research"
+            "research",
+            "plan"
           ],
           "title": "Template",
           "type": "string"
@@ -8787,6 +8792,17 @@
           "pattern": "^\\d{4}-\\d{2}-\\d{2}T\\d{2}:\\d{2}:\\d{2}(?:\\.\\d{6})?(?:\\+00:00|Z)$",
           "title": "Updated At",
           "type": "string"
+        },
+        "waits_for": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/WaitsFor"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null
         }
       },
       "required": [
@@ -8892,7 +8908,8 @@
           "enum": [
             "work",
             "research",
-            "merge"
+            "merge",
+            "plan"
           ],
           "title": "Kind",
           "type": "string"
@@ -9006,7 +9023,8 @@
             "feature",
             "bug",
             "refactor",
-            "research"
+            "research",
+            "plan"
           ],
           "title": "Template",
           "type": "string"
@@ -9090,7 +9108,8 @@
           "enum": [
             "work",
             "research",
-            "merge"
+            "merge",
+            "plan"
           ],
           "title": "Kind",
           "type": "string"
@@ -9204,7 +9223,8 @@
             "feature",
             "bug",
             "refactor",
-            "research"
+            "research",
+            "plan"
           ],
           "title": "Template",
           "type": "string"
@@ -9277,7 +9297,8 @@
           "enum": [
             "work",
             "research",
-            "merge"
+            "merge",
+            "plan"
           ],
           "title": "Kind",
           "type": "string"
@@ -9391,7 +9412,8 @@
             "feature",
             "bug",
             "refactor",
-            "research"
+            "research",
+            "plan"
           ],
           "title": "Template",
           "type": "string"
@@ -9532,7 +9554,8 @@
             "feature",
             "bug",
             "refactor",
-            "research"
+            "research",
+            "plan"
           ],
           "title": "Template",
           "type": "string"
@@ -9641,7 +9664,8 @@
           "enum": [
             "work",
             "research",
-            "merge"
+            "merge",
+            "plan"
           ],
           "title": "Kind",
           "type": "string"
@@ -9804,7 +9828,8 @@
             "feature",
             "bug",
             "refactor",
-            "research"
+            "research",
+            "plan"
           ],
           "title": "Template",
           "type": "string"
@@ -9817,6 +9842,17 @@
           "pattern": "^\\d{4}-\\d{2}-\\d{2}T\\d{2}:\\d{2}:\\d{2}(?:\\.\\d{6})?(?:\\+00:00|Z)$",
           "title": "Updated At",
           "type": "string"
+        },
+        "waits_for": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/WaitsFor"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null
         }
       },
       "required": [
@@ -9891,7 +9927,8 @@
           "enum": [
             "work",
             "research",
-            "merge"
+            "merge",
+            "plan"
           ],
           "title": "Kind",
           "type": "string"
@@ -10005,7 +10042,8 @@
             "feature",
             "bug",
             "refactor",
-            "research"
+            "research",
+            "plan"
           ],
           "title": "Template",
           "type": "string"
@@ -10168,7 +10206,8 @@
           "enum": [
             "work",
             "research",
-            "merge"
+            "merge",
+            "plan"
           ],
           "title": "Kind",
           "type": "string"
@@ -10282,7 +10321,8 @@
             "feature",
             "bug",
             "refactor",
-            "research"
+            "research",
+            "plan"
           ],
           "title": "Template",
           "type": "string"
@@ -10396,7 +10436,8 @@
           "enum": [
             "work",
             "research",
-            "merge"
+            "merge",
+            "plan"
           ],
           "title": "Kind",
           "type": "string"
@@ -10510,7 +10551,8 @@
             "feature",
             "bug",
             "refactor",
-            "research"
+            "research",
+            "plan"
           ],
           "title": "Template",
           "type": "string"
@@ -10672,7 +10714,8 @@
             "feature",
             "bug",
             "refactor",
-            "research"
+            "research",
+            "plan"
           ],
           "title": "Template",
           "type": "string"
@@ -10760,7 +10803,8 @@
           "enum": [
             "work",
             "research",
-            "merge"
+            "merge",
+            "plan"
           ],
           "title": "Kind",
           "type": "string"
@@ -10874,7 +10918,8 @@
             "feature",
             "bug",
             "refactor",
-            "research"
+            "research",
+            "plan"
           ],
           "title": "Template",
           "type": "string"
@@ -10963,7 +11008,8 @@
           "enum": [
             "work",
             "research",
-            "merge"
+            "merge",
+            "plan"
           ],
           "title": "Kind",
           "type": "string"
@@ -11077,7 +11123,8 @@
             "feature",
             "bug",
             "refactor",
-            "research"
+            "research",
+            "plan"
           ],
           "title": "Template",
           "type": "string"
@@ -11150,7 +11197,8 @@
           "enum": [
             "work",
             "research",
-            "merge"
+            "merge",
+            "plan"
           ],
           "title": "Kind",
           "type": "string"
@@ -11264,7 +11312,8 @@
             "feature",
             "bug",
             "refactor",
-            "research"
+            "research",
+            "plan"
           ],
           "title": "Template",
           "type": "string"
@@ -11322,7 +11371,8 @@
           "enum": [
             "work",
             "research",
-            "merge"
+            "merge",
+            "plan"
           ],
           "title": "Kind",
           "type": "string"
@@ -11436,7 +11486,8 @@
             "feature",
             "bug",
             "refactor",
-            "research"
+            "research",
+            "plan"
           ],
           "title": "Template",
           "type": "string"
@@ -11509,7 +11560,8 @@
           "enum": [
             "work",
             "research",
-            "merge"
+            "merge",
+            "plan"
           ],
           "title": "Kind",
           "type": "string"
@@ -11623,7 +11675,8 @@
             "feature",
             "bug",
             "refactor",
-            "research"
+            "research",
+            "plan"
           ],
           "title": "Template",
           "type": "string"
@@ -11832,7 +11885,8 @@
           "enum": [
             "work",
             "research",
-            "merge"
+            "merge",
+            "plan"
           ],
           "title": "Kind",
           "type": "string"
@@ -11995,7 +12049,8 @@
             "feature",
             "bug",
             "refactor",
-            "research"
+            "research",
+            "plan"
           ],
           "title": "Template",
           "type": "string"
@@ -12008,6 +12063,17 @@
           "pattern": "^\\d{4}-\\d{2}-\\d{2}T\\d{2}:\\d{2}:\\d{2}(?:\\.\\d{6})?(?:\\+00:00|Z)$",
           "title": "Updated At",
           "type": "string"
+        },
+        "waits_for": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/WaitsFor"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null
         }
       },
       "required": [
@@ -12231,6 +12297,26 @@
         "cache_read_tokens"
       ],
       "title": "UsageEventData",
+      "type": "object"
+    },
+    "WaitsFor": {
+      "additionalProperties": false,
+      "properties": {
+        "id": {
+          "pattern": "^[a-z][a-z0-9-]{0,31}$",
+          "title": "Id",
+          "type": "string"
+        },
+        "title": {
+          "title": "Title",
+          "type": "string"
+        }
+      },
+      "required": [
+        "id",
+        "title"
+      ],
+      "title": "WaitsFor",
       "type": "object"
     },
     "WorkerInfo": {

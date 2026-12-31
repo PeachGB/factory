@@ -48,8 +48,8 @@ class _Loose(BaseModel):
 
 # --- enums as literals -------------------------------------------------------
 
-TicketKind = Literal["work", "research", "merge"]
-TicketTemplate = Literal["free", "feature", "bug", "refactor", "research"]
+TicketKind = Literal["work", "research", "merge", "plan"]
+TicketTemplate = Literal["free", "feature", "bug", "refactor", "research", "plan"]
 Priority = Literal["high", "normal", "low"]
 TicketState = Literal["queued", "running", "needs_you", "failed", "done", "cancelled", "split"]
 TicketPhase = Literal["work", "subdivide"]
@@ -71,7 +71,7 @@ ProposalKind = Literal[
     "project.update", "project.pause", "project.remove",
     "chat.set_model", "open",
 ]
-PipelineKind = Literal["work", "research", "merge", "subdivide"]
+PipelineKind = Literal["work", "research", "merge", "subdivide", "plan"]
 BaseRole = Literal[
     "lead", "product", "architect", "design", "build", "qa", "security",
     "release", "review", "chat", "intake", "splitter",
@@ -199,6 +199,11 @@ class TicketPipeline(_Strict):
     name: str
 
 
+class WaitsFor(_Strict):
+    id: Id
+    title: str
+
+
 class Repair(_Strict):
     """What the service did by itself with a stop."""
     at: Timestamp
@@ -222,6 +227,7 @@ class Ticket(TicketRow):
     generation: int
     attempts: int
     repairs: list[Repair]
+    waits_for: WaitsFor | None = None       # the ticket of the same plan or split that goes first
     asks: Literal["person", "permission", "budget", "tries", "nothing"] | None = None
 
 
