@@ -412,12 +412,23 @@ def test_project_and_ticket_models_are_strict() -> None:
     parsed = api_schema.Ticket.model_validate(ticket)
     assert parsed.id == "t-12345678"
     assert parsed.question is None
+    assert parsed.phase == "work"
+    split = api_schema.Ticket.model_validate(
+        {**ticket, "state": "split", "phase": "subdivide"}
+    )
+    assert split.state == "split" and split.phase == "subdivide"
+    subdivide = api_schema.TicketRow.model_validate(
+        {**{k: v for k, v in ticket.items() if k in api_schema.TicketRow.model_fields},
+         "state": "queued", "phase": "subdivide"}
+    )
+    assert subdivide.phase == "subdivide"
     row = api_schema.TicketRow.model_validate(
         {k: v for k, v in ticket.items() if k in api_schema.TicketRow.model_fields}
     )
     assert row.kind == "work"
     for bad in (
         {**ticket, "state": "paused"},
+        {**ticket, "phase": "other"},
         {**ticket, "created_at": "2026-12-26 23:56"},
         {**ticket, "extra": "no"},
         {**ticket, "generation": "0"},

@@ -375,6 +375,7 @@ def _print_status(
     if ticket.result is not None:
         runs = None
         notes = None
+        children = None
         summary = ticket.result
         if isinstance(ticket.result, dict):
             raw_runs = ticket.result.get("runs")
@@ -383,13 +384,30 @@ def _print_status(
             raw_notes = ticket.result.get("notes")
             if raw_notes:
                 notes = raw_notes
+            raw_children = ticket.result.get("children")
+            if isinstance(raw_children, list):
+                children = raw_children
             summary = {
                 key: value
                 for key, value in ticket.result.items()
-                if key != "runs" and key != "notes"
+                if key not in ("runs", "notes", "children")
             }
         if summary:
             _print_safe(f"result: {json.dumps(summary, sort_keys=True)}")
+        if children is not None:
+            for child in children:
+                if isinstance(child, dict):
+                    child_id = child.get("id")
+                    child_title = child.get("title")
+                    line = " ".join(
+                        part for part in (
+                            str(child_id) if child_id is not None else "",
+                            str(child_title) if child_title is not None else "",
+                        ) if part
+                    )
+                    _print_safe(f"child: {line}".rstrip())
+                elif isinstance(child, str):
+                    _print_safe(f"child: {child}")
         if runs is not None:
             for run in runs:
                 _print_safe(f"run: {_run_line(run)}")

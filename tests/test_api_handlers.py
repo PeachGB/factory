@@ -1506,6 +1506,47 @@ def test_project_probe_and_add_expand_tilde(api: Api) -> None:
     assert kind == "REPO" and data["reason"] == "not_git"
 
 
+def test_split_ticket_round_trips_phase_and_change_creates_new_ticket(
+    api: Api, tmp_path: Path,
+) -> None:
+    repo = _new_repo(tmp_path / "split")
+    pid = api.add(repo)["doc"]["id"]
+    ticket = api.queue.add("Partir el trabajo", project_id=pid, repo=str(repo), start="auto")
+
+    with api.queue.claim(ticket.id) as claim:
+        claim.request_split("abarca dos entregables independientes")
+    queued = api.call("ticket.get", id=ticket.id)["ticket"]
+    assert queued["state"] == "queued" and queued["phase"] == "subdivide"
+    assert queued["result"] == {
+        "status": "split_requested", "reason": "abarca dos entregables independientes",
+    }
+    children = [
+        {"id": api.queue.add_subticket(ticket.id, "split:s#0", "Parte 1", "detalle 1"), "title": "Parte 1"},
+        {"id": api.queue.add_subticket(ticket.id, "split:s#1", "Parte 2", "detalle 2"), "title": "Parte 2"},
+    ]
+    with api.queue.claim(ticket.id) as claim:
+        claim.split({
+            "status": "split", "reason": "abarca dos entregables independientes", "children": children,
+        })
+
+    got = api.call("ticket.get", id=ticket.id)["ticket"]
+    assert got["state"] == "split" and got["phase"] == "subdivide"
+    assert got["result"]["children"] == children
+    listed = api.call("ticket.list", project_id=pid, states=["split"], limit=10)["tickets"]
+    assert [item["id"] for item in listed] == [ticket.id]
+    assert listed[0]["state"] == "split" and listed[0]["phase"] == "subdivide"
+
+    changed = api.call("ticket.change", id=ticket.id, text="Agregar otra cosa", now=False)
+    assert changed["predicted"] == "new_ticket"
+    assert changed["ticket_id"] != ticket.id
+    assert changed["change"]["state"] == "moved"
+    assert changed["change"]["effect"] == "new_ticket"
+    assert changed["change"]["new_ticket_id"] == changed["ticket_id"]
+    fresh = api.call("ticket.get", id=changed["ticket_id"])["ticket"]
+    assert fresh["parent_id"] == ticket.id
+    assert fresh["state"] == "queued" and fresh["phase"] == "work"
+
+
 def test_language_setting_round_trip_through_api(api: Api) -> None:
     assert api.call("language.get")["language"] in ("es", "en")
     assert api.call("language.set", language="en") == {"language": "en"}

@@ -610,7 +610,8 @@
             "needs_you",
             "failed",
             "done",
-            "cancelled"
+            "cancelled",
+            "split"
           ],
           "title": "Ticket State",
           "type": "string"
@@ -719,7 +720,8 @@
             "needs_you",
             "failed",
             "done",
-            "cancelled"
+            "cancelled",
+            "split"
           ],
           "title": "Ticket State",
           "type": "string"
@@ -842,7 +844,8 @@
             "needs_you",
             "failed",
             "done",
-            "cancelled"
+            "cancelled",
+            "split"
           ],
           "title": "Ticket State",
           "type": "string"
@@ -1031,7 +1034,8 @@
             "needs_you",
             "failed",
             "done",
-            "cancelled"
+            "cancelled",
+            "split"
           ],
           "title": "Ticket State",
           "type": "string"
@@ -2755,7 +2759,8 @@
                 "needs_you",
                 "failed",
                 "done",
-                "cancelled"
+                "cancelled",
+                "split"
               ],
               "type": "string"
             },
@@ -8510,6 +8515,15 @@
           "default": null,
           "title": "Parent Id"
         },
+        "phase": {
+          "default": "work",
+          "enum": [
+            "work",
+            "subdivide"
+          ],
+          "title": "Phase",
+          "type": "string"
+        },
         "pipeline": {
           "anyOf": [
             {
@@ -8614,7 +8628,8 @@
             "needs_you",
             "failed",
             "done",
-            "cancelled"
+            "cancelled",
+            "split"
           ],
           "title": "State",
           "type": "string"
@@ -8773,6 +8788,15 @@
           "default": null,
           "title": "Parent Id"
         },
+        "phase": {
+          "default": "work",
+          "enum": [
+            "work",
+            "subdivide"
+          ],
+          "title": "Phase",
+          "type": "string"
+        },
         "priority": {
           "enum": [
             "high",
@@ -8835,7 +8859,8 @@
             "needs_you",
             "failed",
             "done",
-            "cancelled"
+            "cancelled",
+            "split"
           ],
           "title": "State",
           "type": "string"
@@ -8961,6 +8986,15 @@
           "default": null,
           "title": "Parent Id"
         },
+        "phase": {
+          "default": "work",
+          "enum": [
+            "work",
+            "subdivide"
+          ],
+          "title": "Phase",
+          "type": "string"
+        },
         "priority": {
           "enum": [
             "high",
@@ -9023,7 +9057,8 @@
             "needs_you",
             "failed",
             "done",
-            "cancelled"
+            "cancelled",
+            "split"
           ],
           "title": "State",
           "type": "string"
@@ -9138,6 +9173,15 @@
           "default": null,
           "title": "Parent Id"
         },
+        "phase": {
+          "default": "work",
+          "enum": [
+            "work",
+            "subdivide"
+          ],
+          "title": "Phase",
+          "type": "string"
+        },
         "priority": {
           "enum": [
             "high",
@@ -9200,7 +9244,8 @@
             "needs_you",
             "failed",
             "done",
-            "cancelled"
+            "cancelled",
+            "split"
           ],
           "title": "State",
           "type": "string"
@@ -9473,6 +9518,15 @@
           "default": null,
           "title": "Parent Id"
         },
+        "phase": {
+          "default": "work",
+          "enum": [
+            "work",
+            "subdivide"
+          ],
+          "title": "Phase",
+          "type": "string"
+        },
         "pipeline": {
           "anyOf": [
             {
@@ -9577,7 +9631,8 @@
             "needs_you",
             "failed",
             "done",
-            "cancelled"
+            "cancelled",
+            "split"
           ],
           "title": "State",
           "type": "string"
@@ -9705,6 +9760,15 @@
           "default": null,
           "title": "Parent Id"
         },
+        "phase": {
+          "default": "work",
+          "enum": [
+            "work",
+            "subdivide"
+          ],
+          "title": "Phase",
+          "type": "string"
+        },
         "priority": {
           "enum": [
             "high",
@@ -9767,7 +9831,8 @@
             "needs_you",
             "failed",
             "done",
-            "cancelled"
+            "cancelled",
+            "split"
           ],
           "title": "State",
           "type": "string"
@@ -9972,6 +10037,15 @@
           "default": null,
           "title": "Parent Id"
         },
+        "phase": {
+          "default": "work",
+          "enum": [
+            "work",
+            "subdivide"
+          ],
+          "title": "Phase",
+          "type": "string"
+        },
         "priority": {
           "enum": [
             "high",
@@ -10034,7 +10108,8 @@
             "needs_you",
             "failed",
             "done",
-            "cancelled"
+            "cancelled",
+            "split"
           ],
           "title": "State",
           "type": "string"
@@ -10190,6 +10265,15 @@
           "default": null,
           "title": "Parent Id"
         },
+        "phase": {
+          "default": "work",
+          "enum": [
+            "work",
+            "subdivide"
+          ],
+          "title": "Phase",
+          "type": "string"
+        },
         "priority": {
           "enum": [
             "high",
@@ -10252,7 +10336,8 @@
             "needs_you",
             "failed",
             "done",
-            "cancelled"
+            "cancelled",
+            "split"
           ],
           "title": "State",
           "type": "string"
@@ -10337,7 +10422,8 @@
                   "needs_you",
                   "failed",
                   "done",
-                  "cancelled"
+                  "cancelled",
+                  "split"
                 ],
                 "type": "string"
               },
@@ -10543,6 +10629,15 @@
           "default": null,
           "title": "Parent Id"
         },
+        "phase": {
+          "default": "work",
+          "enum": [
+            "work",
+            "subdivide"
+          ],
+          "title": "Phase",
+          "type": "string"
+        },
         "priority": {
           "enum": [
             "high",
@@ -10605,7 +10700,8 @@
             "needs_you",
             "failed",
             "done",
-            "cancelled"
+            "cancelled",
+            "split"
           ],
           "title": "State",
           "type": "string"
@@ -10736,6 +10832,15 @@
           "default": null,
           "title": "Parent Id"
         },
+        "phase": {
+          "default": "work",
+          "enum": [
+            "work",
+            "subdivide"
+          ],
+          "title": "Phase",
+          "type": "string"
+        },
         "priority": {
           "enum": [
             "high",
@@ -10798,7 +10903,8 @@
             "needs_you",
             "failed",
             "done",
-            "cancelled"
+            "cancelled",
+            "split"
           ],
           "title": "State",
           "type": "string"
@@ -10913,6 +11019,15 @@
           "default": null,
           "title": "Parent Id"
         },
+        "phase": {
+          "default": "work",
+          "enum": [
+            "work",
+            "subdivide"
+          ],
+          "title": "Phase",
+          "type": "string"
+        },
         "priority": {
           "enum": [
             "high",
@@ -10975,7 +11090,8 @@
             "needs_you",
             "failed",
             "done",
-            "cancelled"
+            "cancelled",
+            "split"
           ],
           "title": "State",
           "type": "string"
@@ -11075,6 +11191,15 @@
           "default": null,
           "title": "Parent Id"
         },
+        "phase": {
+          "default": "work",
+          "enum": [
+            "work",
+            "subdivide"
+          ],
+          "title": "Phase",
+          "type": "string"
+        },
         "priority": {
           "enum": [
             "high",
@@ -11137,7 +11262,8 @@
             "needs_you",
             "failed",
             "done",
-            "cancelled"
+            "cancelled",
+            "split"
           ],
           "title": "State",
           "type": "string"
@@ -11252,6 +11378,15 @@
           "default": null,
           "title": "Parent Id"
         },
+        "phase": {
+          "default": "work",
+          "enum": [
+            "work",
+            "subdivide"
+          ],
+          "title": "Phase",
+          "type": "string"
+        },
         "priority": {
           "enum": [
             "high",
@@ -11314,7 +11449,8 @@
             "needs_you",
             "failed",
             "done",
-            "cancelled"
+            "cancelled",
+            "split"
           ],
           "title": "State",
           "type": "string"
@@ -11546,6 +11682,15 @@
           "default": null,
           "title": "Parent Id"
         },
+        "phase": {
+          "default": "work",
+          "enum": [
+            "work",
+            "subdivide"
+          ],
+          "title": "Phase",
+          "type": "string"
+        },
         "pipeline": {
           "anyOf": [
             {
@@ -11650,7 +11795,8 @@
             "needs_you",
             "failed",
             "done",
-            "cancelled"
+            "cancelled",
+            "split"
           ],
           "title": "State",
           "type": "string"

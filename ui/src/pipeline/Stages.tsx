@@ -7,7 +7,7 @@ import { slotModel, type Stage, type SlotState } from "./layout";
 import "./stages.css";
 
 const PIECE_ICON: Record<string, IconName> = {
-  checks: "terminal", integrate: "merge", merge: "merge", approval: "bell", question: "chat", condition: "pipe", report: "file",
+  checks: "terminal", integrate: "merge", merge: "merge", approval: "bell", question: "chat", condition: "pipe", report: "file", split: "pipe",
 };
 const MARK: Partial<Record<SlotState, IconName>> = { ok: "check", rejected: "cross", failed: "warn", calling: "bell", skipped: "skip" };
 

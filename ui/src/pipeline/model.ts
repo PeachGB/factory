@@ -21,6 +21,7 @@ export function outcomes(node: Node, agents: Agents): Outcome[] {
     case "merge": return ["clean", "conflict"];
     case "integrate": return ["conflict"];
     case "report": return [];
+    case "split": return [];
   }
 }
 const BACK = new Set<Outcome>(["reject", "fail", "rejected", "conflict"]);
@@ -60,7 +61,7 @@ function settle(doc: PipelineDoc, id: string, agents: Agents, onward: string | u
   return next;
 }
 
-export type NewNode = { type: "agent"; agent: string } | { type: "checks" | "question" | "approval" | "condition" };
+export type NewNode = { type: "agent"; agent: string } | { type: "checks" | "question" | "approval" | "condition" | "split" };
 
 function build(doc: PipelineDoc, spec: NewNode): Node {
   switch (spec.type) {
@@ -69,6 +70,7 @@ function build(doc: PipelineDoc, spec: NewNode): Node {
     case "question": return { id: freshId(doc, "pregunta"), type: "question", text: "" };
     case "approval": return { id: freshId(doc, "ok"), type: "approval" };
     case "condition": return { id: freshId(doc, "si"), type: "condition", test: { field: "template", op: "in", value: ["bug"] } };
+    case "split": return { id: freshId(doc, "split"), type: "split" };
   }
 }
 

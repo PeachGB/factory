@@ -15,7 +15,7 @@ import { MergeBranchesDialog } from "./MergeBranches";
 import { ProjectRequests } from "./Requests";
 
 const RANK = { high: 0, normal: 1, low: 2 };
-const CHANGES_ROWS = new Set(["created", "claimed", "needs_you", "answered", "released", "done", "failed", "cancelled", "cancel_requested", "new_generation", "stage", "change", "ticket", "retried", "priority", "started", "interrupted", "warning"]);
+const CHANGES_ROWS = new Set(["created", "claimed", "needs_you", "answered", "released", "done", "split", "split_requested", "failed", "cancelled", "cancel_requested", "new_generation", "stage", "change", "ticket", "retried", "priority", "started", "interrupted", "warning", "turn_continued"]);
 
 export function ProjectHome({ project, onAdd }: { project: Project; onAdd: () => void }) {
   const { t, errorText, issueText } = useText();
@@ -104,7 +104,7 @@ function Queue({ project, tickets, manual }: { project: Project; tickets: Ticket
   const playing = of("running");
   const calling = of("needs_you");
   const queued = of("queued").sort((a, b) => RANK[a.priority] - RANK[b.priority] || a.created_at.localeCompare(b.created_at));
-  const over = of("done", "failed", "cancelled").sort((a, b) => b.updated_at.localeCompare(a.updated_at));
+  const over = of("done", "split", "failed", "cancelled").sort((a, b) => b.updated_at.localeCompare(a.updated_at));
   if (!tickets.length) {
     return <Empty title={t("homeNoTicketsTitle")} action={<Button kind="primary" icon="plus" onClick={() => go({ at: "new", project: project.doc.id })}>{t("homeWriteTicket")}</Button>}>
       <p>{t("homeNoTicketsBody")}</p>

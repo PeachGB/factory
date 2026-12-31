@@ -15,7 +15,7 @@ import "./board.css";
 export type BoardViewport = { x: number; y: number; zoom: number };
 type FlowAgents = Record<string, Pick<AgentDoc, "role" | "access" | "name" | "models">>;
 
-export const ICON: Record<string, IconName> = { checks: "terminal", integrate: "merge", merge: "merge", approval: "bell", question: "chat", condition: "pipe", report: "file", group: "agents" };
+export const ICON: Record<string, IconName> = { checks: "terminal", integrate: "merge", merge: "merge", approval: "bell", question: "chat", condition: "pipe", report: "file", split: "pipe", group: "agents" };
 
 type PieceData = { node: Node; agents: FlowAgents; out: Outcome[]; bad: boolean; warn: boolean; count: number; locked: boolean; model: SlotModel | null };
 type Piece = FlowNode<PieceData, "piece" | "group">;

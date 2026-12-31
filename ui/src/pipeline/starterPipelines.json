@@ -56,5 +56,18 @@
       {"from": "review", "on": "reject", "to": "resolver"},
       {"from": "integrate", "on": "conflict", "to": "resolver"}
     ]
+  },
+  "subdivide": {
+    "schema": 1,
+    "kind": "subdivide",
+    "fixer": null,
+    "limits": {"build_rounds": 1, "conflict_rounds": 0},
+    "nodes": [
+      {"id": "split-plan", "type": "agent", "agent": "splitter", "optional": false},
+      {"id": "split", "type": "split"}
+    ],
+    "edges": [
+      {"from": "split-plan", "on": "ok", "to": "split"}
+    ]
   }
 }

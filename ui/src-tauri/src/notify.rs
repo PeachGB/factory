@@ -14,12 +14,14 @@ fn title_for(code: &str, lang: &str) -> Option<&'static str> {
         ("en", "ticket_done") => Some("Ticket finished"),
         ("en", "ticket_needs_you") => Some("The factory needs you"),
         ("en", "ticket_failed") => Some("A ticket failed"),
+        ("en", "ticket_split") => Some("Ticket split"),
         ("en", "providers_unavailable") => Some("No models available"),
         ("en", "project_paused") => Some("Project paused"),
         ("en", "merge_ready") => Some("Merge ready for your OK"),
         (_, "ticket_done") => Some("Ticket terminado"),
         (_, "ticket_needs_you") => Some("La factory te necesita"),
         (_, "ticket_failed") => Some("Un ticket falló"),
+        (_, "ticket_split") => Some("Ticket partido"),
         (_, "providers_unavailable") => Some("No hay modelos disponibles"),
         (_, "project_paused") => Some("Proyecto en pausa"),
         (_, "merge_ready") => Some("Merge listo para tu OK"),
@@ -71,5 +73,9 @@ mod tests {
         let en = json!({"code": "ticket_needs_you", "language": "en", "params": {"title": "x", "project": "app"}});
         assert_eq!(text(&es).unwrap().0, "La factory te necesita");
         assert_eq!(text(&en).unwrap().0, "The factory needs you");
+        let splitEs = json!({"code": "ticket_split", "language": "es", "params": {"title": "x", "project": "app"}});
+        let splitEn = json!({"code": "ticket_split", "language": "en", "params": {"title": "x", "project": "app"}});
+        assert_eq!(text(&splitEs).unwrap().0, "Ticket partido");
+        assert_eq!(text(&splitEn).unwrap().0, "Ticket split");
     }
 }

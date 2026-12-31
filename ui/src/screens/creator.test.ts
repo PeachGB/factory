@@ -103,6 +103,15 @@ describe("starter pipelines", () => {
     expect(merge.edges).toContainEqual({ from: "merge", on: "conflict", to: "resolver" });
     expect(merge.edges).toContainEqual({ from: "resolver", on: "ok", to: "checks" });
     expect(merge.edges).toContainEqual({ from: "integrate", on: "conflict", to: "resolver" });
+
+    const subdivide = starterPipeline("subdivide", "subdivide", "Subdivide");
+    expect(subdivide.kind).toBe("subdivide");
+    expect(subdivide.fixer).toBeNull();
+    expect(subdivide.nodes).toEqual([
+      { id: "split-plan", type: "agent", agent: "splitter", optional: false },
+      { id: "split", type: "split" },
+    ]);
+    expect(subdivide.edges).toEqual([{ from: "split-plan", on: "ok", to: "split" }]);
   });
 });
 

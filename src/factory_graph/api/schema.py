@@ -51,7 +51,8 @@ class _Loose(BaseModel):
 TicketKind = Literal["work", "research", "merge"]
 TicketTemplate = Literal["free", "feature", "bug", "refactor", "research"]
 Priority = Literal["high", "normal", "low"]
-TicketState = Literal["queued", "running", "needs_you", "failed", "done", "cancelled"]
+TicketState = Literal["queued", "running", "needs_you", "failed", "done", "cancelled", "split"]
+TicketPhase = Literal["work", "subdivide"]
 TicketStart = Literal["auto", "now", "hold"]
 ChangeState = Literal["pending", "applied", "moved"]
 ChangeEffect = Literal["added", "reopened", "new_ticket"]
@@ -180,6 +181,7 @@ class TicketRow(_Strict):
     template: TicketTemplate
     priority: Priority
     state: TicketState
+    phase: TicketPhase = "work"
     start: TicketStart
     stage: str | None = None
     question_kind: str | None = None

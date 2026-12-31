@@ -32,8 +32,8 @@ export function Pipelines({ id, creating = false }: { id?: string; creating?: bo
         <Button kind="primary" icon="plus" onClick={() => go({ at: "new-pipeline" })}>{t("newPipeline")}</Button>
       </header>
       <Loaded query={query}>{({ pipelines, defaults }) => <>
-        {(["work", "merge", "research"] as const).map((kind) => (
-          <section className="stack" key={kind}><h2>{t(kind === "work" ? "pipelinesWork" : kind === "merge" ? "pipelinesMerge" : "pipelinesResearch")}</h2>
+        {(["work", "merge", "research", "subdivide"] as const).map((kind) => (
+          <section className="stack" key={kind}><h2>{t(kind === "work" ? "pipelinesWork" : kind === "merge" ? "pipelinesMerge" : kind === "research" ? "pipelinesResearch" : "pipelinesSubdivide")}</h2>
             {pipelines.filter((p) => p.kind === kind).map((p) => <Card key={p.id} p={p} isDefault={defaults[kind] === p.id} />)}
           </section>
         ))}
@@ -54,7 +54,7 @@ function NewPipelineDialog({ pipelines, onClose }: { pipelines: PipelineRow[]; o
   const [error, setError] = useState<ApiError | null>(null);
   const id = pipelineIdFor(name);
   const taken = isNameTaken(error);
-  const help = kind === "work" ? "pipelineKindWorkHelp" : kind === "research" ? "pipelineKindResearchHelp" : "pipelineKindMergeHelp";
+  const help = kind === "work" ? "pipelineKindWorkHelp" : kind === "research" ? "pipelineKindResearchHelp" : kind === "subdivide" ? "pipelineKindSubdivideHelp" : "pipelineKindMergeHelp";
   const sources = pipelines.filter((p) => p.kind === kind);
   const create = () => void (async () => {
     setBusy(true);
@@ -84,6 +84,7 @@ function NewPipelineDialog({ pipelines, onClose }: { pipelines: PipelineRow[]; o
         <option value="work">{t("pipelineKindWork")}</option>
         <option value="research">{t("pipelineKindResearch")}</option>
         <option value="merge">{t("pipelineKindMerge")}</option>
+        <option value="subdivide">{t("pipelineKindSubdivide")}</option>
       </Select>
       <p className="small muted">{t(help)}</p>
       <Select label={t("pipelineStartFrom")} value={source} onChange={(e) => { setSource(e.target.value); if (error) setError(null); }}>
@@ -169,7 +170,7 @@ function Editor({ got, agentDocs }: { got: PipelineGetResult; agentDocs: Record<
   const defaultBlockedReason = changed ? t("pipelineDefaultUnsaved") : errors.length > 0 ? t("pipelineDefaultErrors") : undefined;
   const shownName = base.builtin && doc.name === base.doc.name ? pipelineName({ id: base.doc.id, name: doc.name, builtin: true }) : doc.name;
   const node = doc.nodes.find((n) => n.id === selected);
-  const removable = (n: Node) => n.type !== "integrate" && n.type !== "report" && n.type !== "merge";
+  const removable = (n: Node) => n.type !== "integrate" && n.type !== "report" && n.type !== "merge" && n.type !== "split";
   const select = (next: string | null) => {
     setSelected(next);
     editorViews.set(got.doc.id, { selected: next, viewport: viewport.current });
@@ -287,7 +288,7 @@ function General({ doc, agents, setDoc, builtin }: { doc: PipelineDoc; agents: R
   return <>
     <p className="muted">{t("generalHint")}</p>
     <TextField label={t("nameLabel")} maxLength={60} value={builtin ? pipelineName({ id: doc.id, name: doc.name, builtin: true }) : doc.name} onChange={(e) => setDoc({ ...doc, name: e.target.value })} />
-    {doc.kind !== "research" && <>
+    {doc.kind !== "research" && doc.kind !== "subdivide" && <>
       <Select label={t("fixerLabel")} hint={t("fixerHint")} value={doc.fixer ?? ""} onChange={(e) => setDoc({ ...doc, fixer: e.target.value || null })}>{!doc.fixer && <option value="">{t("choose")}</option>}{writers.map((n) => <option key={n.id} value={n.id}>{nodeName(n, agents, pieceName, pipelineNodeLabel)}</option>)}</Select>
       <TextField label={t("buildRoundsLabel")} type="number" min={1} max={10} hint={t("buildRoundsHint")} value={doc.limits.build_rounds} onChange={(e) => setDoc({ ...doc, limits: { ...doc.limits, build_rounds: Number(e.target.value) } })} />
       <TextField label={t("conflictRoundsLabel")} type="number" min={0} max={5} value={doc.limits.conflict_rounds} onChange={(e) => setDoc({ ...doc, limits: { ...doc.limits, conflict_rounds: Number(e.target.value) } })} />
@@ -299,19 +300,21 @@ function Inspector({ doc, node, agents, setDoc, pick, onRemove, onSelect, onEdit
   doc: PipelineDoc; node: Node; agents: Record<string, AgentDoc>; setDoc: (d: PipelineDoc) => void; pick: (r: { doc: PipelineDoc; id: string }) => void; onRemove: (() => void) | undefined; onSelect: (id: string) => void; onEditAgent: (id: string) => void;
 }) {
   const { t, roleName, pieceName, whenName, pipelineNodeLabel } = useText();
+  const subdivide = doc.kind === "subdivide";
   const agent = node.type === "agent" ? agents[node.agent] : undefined;
-  const usable = Object.values(agents).filter((a) => a.role !== "chat" && a.role !== "intake").sort((a, b) => a.name.localeCompare(b.name));
+  const baseUsable = Object.values(agents).filter((a) => a.role !== "chat" && a.role !== "intake").sort((a, b) => a.name.localeCompare(b.name));
+  const usable = subdivide ? baseUsable.filter((a) => a.role === "splitter") : baseUsable;
   const inGroup = node.type === "agent" && !!node.group;
   const tops = doc.nodes.filter((n) => n.id !== node.id && !(n.type === "agent" && n.group));
   const verdicts = usable.filter((a) => !writes(a) && a.role !== "lead");
-  const parallel = node.type === "group" || (!!agent && !writes(agent) && agent.role !== "lead");
+  const parallel = !subdivide && (node.type === "group" || (!!agent && !writes(agent) && agent.role !== "lead"));
   const add = (value: string) => {
     const [how, what] = value.split(":") as [string, string];
     if (how === "beside") pick(insertBeside(doc, node.id, what));
     else pick(insertAfter(doc, node.id, (how === "agent" ? { type: "agent", agent: what } : { type: how }) as NewNode, agents));
   };
   const hasForward = outcomes(node, agents).some((on) => !isBack(on));
-  const about = node.type === "checks" ? t("aboutChecks") : node.type === "approval" ? t("aboutApproval") : node.type === "integrate" ? t("aboutIntegrate") : node.type === "merge" ? t("aboutMerge") : node.type === "report" ? t("aboutReport") : node.type === "group" ? t("aboutGroup") : null;
+  const about = node.type === "checks" ? t("aboutChecks") : node.type === "approval" ? t("aboutApproval") : node.type === "integrate" ? t("aboutIntegrate") : node.type === "merge" ? t("aboutMerge") : node.type === "report" ? t("aboutReport") : node.type === "split" ? t("aboutSplit") : node.type === "group" ? t("aboutGroup") : null;
   const agentFields = node.type === "agent" ? <>
     <Select label={t("agentLabel")} value={node.agent} onChange={(e) => setDoc(setAgent(doc, node.id, e.target.value, agents))}>
       {!agent && <option value={node.agent}>{t("agentMissing", { id: node.agent })}</option>}
@@ -329,8 +332,10 @@ function Inspector({ doc, node, agents, setDoc, pick, onRemove, onSelect, onEdit
       <option value="">{t("addPieceChoose")}</option>
       {hasForward && <optgroup label={t("addPieceAfter")}>
         {usable.filter((a) => a.role !== "lead").map((a) => <option key={a.id} value={`agent:${a.id}`}>{a.name}, {roleName(a.role).toLowerCase()}</option>)}
-        {!doc.nodes.some((n) => n.type === "checks") && <option value="checks:">{t("pieceChecks")}</option>}
-        <option value="approval:">{t("pieceApproval")}</option><option value="question:">{t("pieceQuestion")}</option><option value="condition:">{t("pieceCondition")}</option>
+        {subdivide ? <option value="split:">{t("pieceSplit")}</option> : <>
+          {!doc.nodes.some((n) => n.type === "checks") && <option value="checks:">{t("pieceChecks")}</option>}
+          <option value="approval:">{t("pieceApproval")}</option><option value="question:">{t("pieceQuestion")}</option><option value="condition:">{t("pieceCondition")}</option>
+        </>}
       </optgroup>}
       {parallel && <optgroup label={t("addPieceParallel")}>{verdicts.map((a) => <option key={a.id} value={`beside:${a.id}`}>{a.name}, {roleName(a.role).toLowerCase()}</option>)}</optgroup>}
     </Select>}

@@ -25,8 +25,8 @@ def _question_kind(ticket: Ticket) -> str | None:
 def row(ticket: Ticket) -> dict[str, Any]:
     return {
         "id": ticket.id, "project_id": ticket.project_id, "title": ticket.title, "kind": ticket.kind,
-        "template": ticket.template, "priority": ticket.priority, "state": ticket.state, "start": ticket.start,
-        "stage": ticket.stage, "question_kind": _question_kind(ticket), "created_at": ticket.created_at,
+        "template": ticket.template, "priority": ticket.priority, "state": ticket.state, "phase": ticket.phase,
+        "start": ticket.start, "stage": ticket.stage, "question_kind": _question_kind(ticket), "created_at": ticket.created_at,
         "updated_at": ticket.updated_at, "parent_id": ticket.parent_id, "not_before": ticket.not_before,
         "error": ticket.error,
     }
@@ -263,7 +263,7 @@ def ticket_priority(ctx: RequestContext, params: s.TicketPriorityParams) -> Any:
 
 def _predict(ctx: RequestContext, ticket: Ticket) -> str:
     """What the engine will do with a change (section 8). It decides again when it reads it."""
-    if ticket.state == "done" or ticket.kind == "merge" or (ticket.state == "running" and ticket.stage == "integrate"):
+    if ticket.state in ("done", "split") or ticket.kind == "merge" or (ticket.state == "running" and ticket.stage == "integrate"):
         return "new_ticket"
     stages = ctx.context.queue.read_events(ticket_id=ticket.id, kinds=["stage"], limit=1, latest=True)
     return "reopened" if stages and stages[-1].data.get("round") else "added"
@@ -281,7 +281,7 @@ def change(
     change = queue.add_change(ticket.id, params.text.strip(), now=params.now, also=also)
     current = queue.get(ticket.id) or ticket
     target = ticket.id
-    if current.state == "done":
+    if current.state in ("done", "split"):
         target = str(queue.add_change_ticket(ticket.id, change.id, change.text))
     elif params.now and current.state == "running":
         ctx.context.scheduler.interrupt(ticket.id)

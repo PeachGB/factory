@@ -149,6 +149,7 @@ const es = {
   pipelinesWork: "Para los tickets",
   pipelinesResearch: "Para investigar",
   pipelinesMerge: "Para los merges",
+  pipelinesSubdivide: "Subdivisión",
   pipelineBuiltin: "incluida",
   pipelineDefault: "por defecto",
   pipelineUnusable: "no se puede usar",
@@ -161,9 +162,11 @@ const es = {
   pipelineKindWork: "Tickets de trabajo",
   pipelineKindResearch: "Investigación",
   pipelineKindMerge: "Merges de ramas",
+  pipelineKindSubdivide: "Subdivisión",
   pipelineKindWorkHelp: "Planifica, construye, revisa e integra el trabajo de un ticket.",
   pipelineKindResearchHelp: "Investiga el repositorio y entrega un informe.",
   pipelineKindMergeHelp: "Une ramas, resuelve conflictos y revisa antes de integrar.",
+  pipelineKindSubdivideHelp: "Parte un ticket demasiado grande en subtickets.",
   pipelineStartFrom: "Empezar desde",
   pipelineBlank: "En blanco",
   newPipelineIdHintPre: "Se guarda como ",
@@ -195,6 +198,7 @@ const es = {
   aboutIntegrate: "Commitea lo aprobado y lo suma a la rama de integración. Es siempre el final.",
   aboutMerge: "Une la rama de integración con la tuya en una copia aparte.",
   aboutReport: "Entrega el informe. Es siempre el final.",
+  aboutSplit: "Carga los subtickets que armó el splitter. Es siempre el final.",
   aboutGroup: "Estos agentes trabajan a la vez. Si uno rechaza, el trabajo vuelve con todas las observaciones juntas.",
   agentLabel: "Agente",
   agentMissing: "{id} (ya no existe)",
@@ -229,6 +233,7 @@ const es = {
   pieceIntegrate: "Integrar",
   pieceMerge: "Unir ramas",
   pieceReport: "Informe",
+  pieceSplit: "Partir",
   pieceApprovalShort: "Tu OK",
   pieceQuestionShort: "Pregunta",
   pieceConditionShort: "Condición",
@@ -420,6 +425,12 @@ const es = {
   ticketResearchDone: "La investigación terminó. El informe está en la actividad de su última etapa.",
   ticketMergeDonePrefix: "El merge terminó",
   ticketMergeDoneSuffix: ". El resultado espera tu OK en la pantalla de merge.",
+  ticketSplitDone: "Se partió en {n} subtickets",
+  ticketSplitReason: "Motivo: {reason}",
+  ticketSplitChildren: "Subtickets",
+  ticketSubdivideNotice: "Se está partiendo en subtickets. Motivo: {reason}",
+  ticketSubdivideNoticeNoReason: "Se está partiendo en subtickets.",
+  ticketOrigin: "Viene del ticket {id}",
   ticketDonePrefix: "Quedó en",
   ticketSeeMerge: "Ver el merge",
   ticketStart: "Arrancar",
@@ -739,6 +750,7 @@ const es = {
   pipelinesForWork: "Para los tickets",
   pipelinesForResearch: "Para investigar",
   pipelinesForMerge: "Para los merges",
+  pipelinesForSubdivide: "Para subdividir",
   saveProjectSettings: "Guardar los ajustes",
   backWithoutSaving: "Volver sin guardar",
   removeProject: "Sacar el proyecto",
@@ -1034,6 +1046,7 @@ const es = {
   stateWaitingApproval: "esperando tu OK",
   stateNeedsYou: "te necesita",
   stateDone: "terminado",
+  stateSplit: "Partido",
   stateFailed: "falló",
   stateCancelled: "cancelado",
   stateWaitingModels: "esperando modelos",
@@ -1127,6 +1140,8 @@ const es = {
   questionProvidersUnavailableTitle: "No hay modelos disponibles",
   questionProvidersUnavailableHelp: "No se pudo usar ningún modelo de esta etapa. Revisá en Ajustes que la key esté cargada o que hayas iniciado sesión en Claude Code. Cuando esté listo, reintentá.",
   questionProvidersUnavailableQuick: "Reintentar",
+  questionSplitDepthTitle: "Se llegó al límite de subdivisiones",
+  questionSplitDepthHelp: "El lead quiere volver a partir este ticket, pero ya está en la profundidad máxima. Dejale una indicación para que lo planifique como un solo ticket, o abandonalo.",
   questionIntegrateErrorTitle: "No se pudo integrar el trabajo",
   questionIntegrateErrorHelp: "La integración no devolvió un commit. Reintentá; si vuelve a pasar, mirá el detalle.",
   questionIntegrateErrorQuick: "Reintentar",
@@ -1308,6 +1323,7 @@ const en: Record<MessageKey, string> = {
   pipelinesWork: "For tickets",
   pipelinesResearch: "For research",
   pipelinesMerge: "For merges",
+  pipelinesSubdivide: "Subdivision",
   pipelineBuiltin: "built-in",
   pipelineDefault: "default",
   pipelineUnusable: "can't be used",
@@ -1320,9 +1336,11 @@ const en: Record<MessageKey, string> = {
   pipelineKindWork: "Work tickets",
   pipelineKindResearch: "Research",
   pipelineKindMerge: "Branch merges",
+  pipelineKindSubdivide: "Subdivision",
   pipelineKindWorkHelp: "Plans, builds, reviews and integrates a ticket's work.",
   pipelineKindResearchHelp: "Researches the repository and delivers a report.",
   pipelineKindMergeHelp: "Merges branches, resolves conflicts and reviews before integrating.",
+  pipelineKindSubdivideHelp: "Splits a ticket that is too large into subtickets.",
   pipelineStartFrom: "Start from",
   pipelineBlank: "Blank",
   newPipelineIdHintPre: "Saved as ",
@@ -1354,6 +1372,7 @@ const en: Record<MessageKey, string> = {
   aboutIntegrate: "Commits what was approved and adds it to the integration branch. Always the end.",
   aboutMerge: "Joins the integration branch with yours in a separate copy.",
   aboutReport: "Delivers the report. Always the end.",
+  aboutSplit: "Queues the subtickets the splitter made. Always the end.",
   aboutGroup: "These agents work at the same time. If one rejects, the work comes back with all observations together.",
   agentLabel: "Agent",
   agentMissing: "{id} (no longer exists)",
@@ -1388,6 +1407,7 @@ const en: Record<MessageKey, string> = {
   pieceIntegrate: "Integrate",
   pieceMerge: "Merge branches",
   pieceReport: "Report",
+  pieceSplit: "Split",
   pieceApprovalShort: "Your OK",
   pieceQuestionShort: "Question",
   pieceConditionShort: "Condition",
@@ -1577,6 +1597,12 @@ const en: Record<MessageKey, string> = {
   ticketResearchDone: "Research finished. The report is in the activity of its last stage.",
   ticketMergeDonePrefix: "The merge finished",
   ticketMergeDoneSuffix: ". The result waits for your OK on the merge screen.",
+  ticketSplitDone: "Split into {n} subtickets",
+  ticketSplitReason: "Reason: {reason}",
+  ticketSplitChildren: "Subtickets",
+  ticketSubdivideNotice: "Being split into subtickets. Reason: {reason}",
+  ticketSubdivideNoticeNoReason: "Being split into subtickets.",
+  ticketOrigin: "Comes from ticket {id}",
   ticketDonePrefix: "It landed in",
   ticketSeeMerge: "View merge",
   ticketStart: "Start",
@@ -1887,6 +1913,7 @@ const en: Record<MessageKey, string> = {
   pipelinesForWork: "For tickets",
   pipelinesForResearch: "For research",
   pipelinesForMerge: "For merges",
+  pipelinesForSubdivide: "For splitting",
   saveProjectSettings: "Save settings",
   backWithoutSaving: "Back without saving",
   removeProject: "Remove project",
@@ -2176,6 +2203,7 @@ const en: Record<MessageKey, string> = {
   stateWaitingApproval: "waiting for your OK",
   stateNeedsYou: "needs you",
   stateDone: "done",
+  stateSplit: "Split",
   stateFailed: "failed",
   stateCancelled: "cancelled",
   stateWaitingModels: "waiting for models",
@@ -2268,6 +2296,8 @@ const en: Record<MessageKey, string> = {
   questionProvidersUnavailableTitle: "No models available",
   questionProvidersUnavailableHelp: "No model for this stage could be used. In Settings, check that the key is set or that you are signed in to Claude Code. When ready, retry.",
   questionProvidersUnavailableQuick: "Retry",
+  questionSplitDepthTitle: "The split depth limit was reached",
+  questionSplitDepthHelp: "The lead wants to split this ticket again, but it is already at the maximum depth. Leave an instruction so it plans it as one ticket, or abandon it.",
   questionIntegrateErrorTitle: "The work could not be integrated",
   questionIntegrateErrorHelp: "Integration did not return a commit. Retry; if it happens again, look at the detail.",
   questionIntegrateErrorQuick: "Retry",
@@ -2313,11 +2343,13 @@ const MESSAGES: Record<Lang, Record<MessageKey, string>> = { es, en };
 const ES_ROLES = {
   lead: "Líder", product: "Producto", architect: "Arquitectura", design: "Diseño", build: "Construcción",
   qa: "QA", security: "Seguridad", release: "Release", review: "Revisión", chat: "Chat", intake: "Recepción",
+  splitter: "División",
 } as const;
 type RoleKey = keyof typeof ES_ROLES;
 const EN_ROLES: Record<RoleKey, string> = {
   lead: "Lead", product: "Product", architect: "Architecture", design: "Design", build: "Build",
   qa: "QA", security: "Security", release: "Release", review: "Review", chat: "Chat", intake: "Intake",
+  splitter: "Splitter",
 };
 const ES_ACCESS = { read: "lee", verify: "lee y corre comandos", write: "lee, escribe y corre comandos" } as const;
 type AccessKey = keyof typeof ES_ACCESS;
@@ -2356,6 +2388,7 @@ const BUILTIN_DESCRIPTIONS = {
     "merge-reviewer": "Revisa los cambios del merge y decide si se puede integrar.",
     chat: "Arma tickets a partir de la conversación y pide confirmación antes de crear nada.",
     intake: "Hace preguntas sobre el pedido para completar el ticket antes de planificarlo.",
+    splitter: "Parte un ticket demasiado grande en subtickets que se sostienen solos.",
   },
   en: {
     lead: "Plans the ticket, assigns tasks and decides when each agent is needed.",
@@ -2373,6 +2406,7 @@ const BUILTIN_DESCRIPTIONS = {
     "merge-reviewer": "Reviews merge changes and decides whether it can be integrated.",
     chat: "Builds tickets from the conversation and asks for confirmation before creating anything.",
     intake: "Asks questions about the request to complete the ticket before planning it.",
+    splitter: "Splits a ticket that is too large into subtickets that stand on their own.",
   },
 } as const;
 const BUILTIN_PIPELINES = {
@@ -2383,7 +2417,7 @@ const BUILTIN_PIPELINES = {
 const QUESTION_KINDS = [
   "round_limit", "conflict_limit", "moved_limit", "diff_too_large", "no_changes", "tree_changed",
   "commit_refused", "retry", "invalid_verdict", "checks_blocked", "check_unavailable", "workspace_error",
-  "providers_unavailable", "integrate_error", "blocked", "merge_stuck",
+  "providers_unavailable", "integrate_error", "blocked", "merge_stuck", "split_depth",
 ] as const;
 type QuestionKind = (typeof QUESTION_KINDS)[number];
 const QUESTION_CAMEL: Record<QuestionKind, string> = {
@@ -2391,7 +2425,7 @@ const QUESTION_CAMEL: Record<QuestionKind, string> = {
   no_changes: "NoChanges", tree_changed: "TreeChanged", commit_refused: "CommitRefused", retry: "Retry",
   invalid_verdict: "InvalidVerdict", checks_blocked: "ChecksBlocked", check_unavailable: "CheckUnavailable", workspace_error: "WorkspaceError",
   providers_unavailable: "ProvidersUnavailable", integrate_error: "IntegrateError", blocked: "Blocked",
-  merge_stuck: "MergeStuck",
+  merge_stuck: "MergeStuck", split_depth: "SplitDepth",
 };
 const QUESTION_QUICK_TEXT: Partial<Record<QuestionKind, string>> = {
   round_limit: "retry", conflict_limit: "retry", moved_limit: "retry", diff_too_large: "ok",
@@ -2476,6 +2510,17 @@ const ISSUE_EN: [RegExp, string | ((m: RegExpMatchArray) => string)][] = [
   [/^La investigación no puede terminar sin pasar por un agente obligatorio\.$/, "Research cannot finish without passing through a required agent."],
   [/^El nodo merge es solo para pipelines de merge\.$/, "The merge node is only for merge pipelines."],
   [/^El nodo report es solo para pipelines de investigación\.$/, "The report node is only for research pipelines."],
+  [/^La entrada de una pipeline de subdivisión tiene que ser el splitter\.$/, "A subdivide pipeline must start with the splitter."],
+  [/^Tiene que haber un solo agente en una pipeline de subdivisión\.$/, "A subdivide pipeline must have exactly one agent."],
+  [/^La subdivisión tiene que terminar en un solo nodo split\.$/, "Subdivision must finish at exactly one split node."],
+  [/^La subdivisión no puede tener nodos de aprobación\.$/, "Subdivision cannot have approval nodes."],
+  [/^La subdivisión no puede hacer preguntas\.$/, "Subdivision cannot ask questions."],
+  [/^La subdivisión no usa el nodo integrate\.$/, "Subdivision does not use the integrate node."],
+  [/^La subdivisión no puede tener condiciones\.$/, "Subdivision cannot have conditions."],
+  [/^La subdivisión no puede tener grupos\.$/, "Subdivision cannot have groups."],
+  [/^La subdivisión no puede tener agentes que escriban\.$/, "Subdivision cannot have writing agents."],
+  [/^La subdivisión no puede tener checks\.$/, "Subdivision cannot have checks."],
+  [/^La subdivisión no tiene fixer\.$/, "Subdivision has no fixer."],
   [/^Tiene que haber un solo nodo integrate\.$/, "There must be exactly one integrate node."],
   [/^El nodo terminal tiene que llamarse integrate\.$/, "The terminal node must be named integrate."],
   [/^La pipeline de merge tiene que tener un solo nodo merge\.$/, "A merge pipeline must have exactly one merge node."],
@@ -2632,6 +2677,7 @@ export function createText(lang: Lang) {
       case "running": return { text: t("stateWorking"), tone: "run", icon: "spin" };
       case "needs_you": return { text: row.question_kind === "approval" ? t("stateWaitingApproval") : t("stateNeedsYou"), tone: "call", icon: "bell" };
       case "done": return { text: t("stateDone"), tone: "ok", icon: "check" };
+      case "split": return { text: t("stateSplit"), tone: "ok", icon: "pipe" };
       case "failed": return { text: t("stateFailed"), tone: "bad", icon: "cross" };
       case "cancelled": return { text: t("stateCancelled"), tone: undefined, icon: "skip" };
       case "queued":
@@ -2675,6 +2721,7 @@ export function createText(lang: Lang) {
       case "integrate": case "commit": case "sync": return t("pieceIntegrate");
       case "merge": return t("pieceMerge");
       case "report": return t("pieceReport");
+      case "split": return t("pieceSplit");
       case "approval": return t("pieceApprovalShort");
       case "question": case "ask": return t("pieceQuestionShort");
       case "condition": return t("pieceConditionShort");

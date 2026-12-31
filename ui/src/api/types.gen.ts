@@ -111,7 +111,7 @@ export interface BranchMerge {
   target_branch: string;
   target_sha: string;
   ticket_id: string;
-  ticket_state: "queued" | "running" | "needs_you" | "failed" | "done" | "cancelled";
+  ticket_state: "queued" | "running" | "needs_you" | "failed" | "done" | "cancelled" | "split";
 }
 
 export interface BranchMergeApplyParams {
@@ -128,7 +128,7 @@ export interface BranchMergeApplyResult {
   target_branch: string;
   target_sha: string;
   ticket_id: string;
-  ticket_state: "queued" | "running" | "needs_you" | "failed" | "done" | "cancelled";
+  ticket_state: "queued" | "running" | "needs_you" | "failed" | "done" | "cancelled" | "split";
 }
 
 export interface BranchMergeCreateParams {
@@ -147,7 +147,7 @@ export interface BranchMergeCreateResult {
   target_branch: string;
   target_sha: string;
   ticket_id: string;
-  ticket_state: "queued" | "running" | "needs_you" | "failed" | "done" | "cancelled";
+  ticket_state: "queued" | "running" | "needs_you" | "failed" | "done" | "cancelled" | "split";
 }
 
 export interface BranchMergeDiscardParams {
@@ -186,7 +186,7 @@ export interface BranchMergeRenewResult {
   target_branch: string;
   target_sha: string;
   ticket_id: string;
-  ticket_state: "queued" | "running" | "needs_you" | "failed" | "done" | "cancelled";
+  ticket_state: "queued" | "running" | "needs_you" | "failed" | "done" | "cancelled" | "split";
 }
 
 export interface BranchMergeSource {
@@ -466,7 +466,7 @@ export interface ExternalStatus {
   request_id?: string | null;
   request_state?: "pending" | "confirmed" | "discarded" | null;
   ticket_id?: string | null;
-  ticket_state?: "queued" | "running" | "needs_you" | "failed" | "done" | "cancelled" | null;
+  ticket_state?: "queued" | "running" | "needs_you" | "failed" | "done" | "cancelled" | "split" | null;
   title: string;
   waiting_for?: "approval" | "answer" | null;
 }
@@ -1474,6 +1474,7 @@ export interface Ticket {
   kind: "work" | "research" | "merge";
   not_before?: string | null;
   parent_id?: string | null;
+  phase?: "work" | "subdivide";
   pipeline?: TicketPipeline | null;
   plan_assumptions: string[];
   priority: "high" | "normal" | "low";
@@ -1483,7 +1484,7 @@ export interface Ticket {
   result?: Record<string, unknown> | null;
   stage?: string | null;
   start: "auto" | "now" | "hold";
-  state: "queued" | "running" | "needs_you" | "failed" | "done" | "cancelled";
+  state: "queued" | "running" | "needs_you" | "failed" | "done" | "cancelled" | "split";
   template: "free" | "feature" | "bug" | "refactor" | "research";
   title: string;
   updated_at: string;
@@ -1507,12 +1508,13 @@ export interface TicketAnswerResult {
   kind: "work" | "research" | "merge";
   not_before?: string | null;
   parent_id?: string | null;
+  phase?: "work" | "subdivide";
   priority: "high" | "normal" | "low";
   project_id?: string | null;
   question_kind?: string | null;
   stage?: string | null;
   start: "auto" | "now" | "hold";
-  state: "queued" | "running" | "needs_you" | "failed" | "done" | "cancelled";
+  state: "queued" | "running" | "needs_you" | "failed" | "done" | "cancelled" | "split";
   template: "free" | "feature" | "bug" | "refactor" | "research";
   title: string;
   updated_at: string;
@@ -1531,12 +1533,13 @@ export interface TicketApproveResult {
   kind: "work" | "research" | "merge";
   not_before?: string | null;
   parent_id?: string | null;
+  phase?: "work" | "subdivide";
   priority: "high" | "normal" | "low";
   project_id?: string | null;
   question_kind?: string | null;
   stage?: string | null;
   start: "auto" | "now" | "hold";
-  state: "queued" | "running" | "needs_you" | "failed" | "done" | "cancelled";
+  state: "queued" | "running" | "needs_you" | "failed" | "done" | "cancelled" | "split";
   template: "free" | "feature" | "bug" | "refactor" | "research";
   title: string;
   updated_at: string;
@@ -1553,12 +1556,13 @@ export interface TicketCancelResult {
   kind: "work" | "research" | "merge";
   not_before?: string | null;
   parent_id?: string | null;
+  phase?: "work" | "subdivide";
   priority: "high" | "normal" | "low";
   project_id?: string | null;
   question_kind?: string | null;
   stage?: string | null;
   start: "auto" | "now" | "hold";
-  state: "queued" | "running" | "needs_you" | "failed" | "done" | "cancelled";
+  state: "queued" | "running" | "needs_you" | "failed" | "done" | "cancelled" | "split";
   template: "free" | "feature" | "bug" | "refactor" | "research";
   title: string;
   updated_at: string;
@@ -1602,6 +1606,7 @@ export interface TicketCreateResult {
   kind: "work" | "research" | "merge";
   not_before?: string | null;
   parent_id?: string | null;
+  phase?: "work" | "subdivide";
   pipeline?: TicketPipeline | null;
   plan_assumptions: string[];
   priority: "high" | "normal" | "low";
@@ -1611,7 +1616,7 @@ export interface TicketCreateResult {
   result?: Record<string, unknown> | null;
   stage?: string | null;
   start: "auto" | "now" | "hold";
-  state: "queued" | "running" | "needs_you" | "failed" | "done" | "cancelled";
+  state: "queued" | "running" | "needs_you" | "failed" | "done" | "cancelled" | "split";
   template: "free" | "feature" | "bug" | "refactor" | "research";
   title: string;
   updated_at: string;
@@ -1629,12 +1634,13 @@ export interface TicketDiagnoseResult {
   kind: "work" | "research" | "merge";
   not_before?: string | null;
   parent_id?: string | null;
+  phase?: "work" | "subdivide";
   priority: "high" | "normal" | "low";
   project_id?: string | null;
   question_kind?: string | null;
   stage?: string | null;
   start: "auto" | "now" | "hold";
-  state: "queued" | "running" | "needs_you" | "failed" | "done" | "cancelled";
+  state: "queued" | "running" | "needs_you" | "failed" | "done" | "cancelled" | "split";
   template: "free" | "feature" | "bug" | "refactor" | "research";
   title: string;
   updated_at: string;
@@ -1671,12 +1677,13 @@ export interface TicketFixResult {
   kind: "work" | "research" | "merge";
   not_before?: string | null;
   parent_id?: string | null;
+  phase?: "work" | "subdivide";
   priority: "high" | "normal" | "low";
   project_id?: string | null;
   question_kind?: string | null;
   stage?: string | null;
   start: "auto" | "now" | "hold";
-  state: "queued" | "running" | "needs_you" | "failed" | "done" | "cancelled";
+  state: "queued" | "running" | "needs_you" | "failed" | "done" | "cancelled" | "split";
   template: "free" | "feature" | "bug" | "refactor" | "research";
   title: string;
   updated_at: string;
@@ -1703,12 +1710,13 @@ export interface TicketInterruptResult {
   kind: "work" | "research" | "merge";
   not_before?: string | null;
   parent_id?: string | null;
+  phase?: "work" | "subdivide";
   priority: "high" | "normal" | "low";
   project_id?: string | null;
   question_kind?: string | null;
   stage?: string | null;
   start: "auto" | "now" | "hold";
-  state: "queued" | "running" | "needs_you" | "failed" | "done" | "cancelled";
+  state: "queued" | "running" | "needs_you" | "failed" | "done" | "cancelled" | "split";
   template: "free" | "feature" | "bug" | "refactor" | "research";
   title: string;
   updated_at: string;
@@ -1718,7 +1726,7 @@ export interface TicketListParams {
   before?: string | null;
   limit: number;
   project_id?: string | null;
-  states?: ("queued" | "running" | "needs_you" | "failed" | "done" | "cancelled")[] | null;
+  states?: ("queued" | "running" | "needs_you" | "failed" | "done" | "cancelled" | "split")[] | null;
 }
 
 export interface TicketListResult {
@@ -1755,12 +1763,13 @@ export interface TicketPriorityResult {
   kind: "work" | "research" | "merge";
   not_before?: string | null;
   parent_id?: string | null;
+  phase?: "work" | "subdivide";
   priority: "high" | "normal" | "low";
   project_id?: string | null;
   question_kind?: string | null;
   stage?: string | null;
   start: "auto" | "now" | "hold";
-  state: "queued" | "running" | "needs_you" | "failed" | "done" | "cancelled";
+  state: "queued" | "running" | "needs_you" | "failed" | "done" | "cancelled" | "split";
   template: "free" | "feature" | "bug" | "refactor" | "research";
   title: string;
   updated_at: string;
@@ -1780,12 +1789,13 @@ export interface TicketRejectResult {
   kind: "work" | "research" | "merge";
   not_before?: string | null;
   parent_id?: string | null;
+  phase?: "work" | "subdivide";
   priority: "high" | "normal" | "low";
   project_id?: string | null;
   question_kind?: string | null;
   stage?: string | null;
   start: "auto" | "now" | "hold";
-  state: "queued" | "running" | "needs_you" | "failed" | "done" | "cancelled";
+  state: "queued" | "running" | "needs_you" | "failed" | "done" | "cancelled" | "split";
   template: "free" | "feature" | "bug" | "refactor" | "research";
   title: string;
   updated_at: string;
@@ -1802,12 +1812,13 @@ export interface TicketRetryResult {
   kind: "work" | "research" | "merge";
   not_before?: string | null;
   parent_id?: string | null;
+  phase?: "work" | "subdivide";
   priority: "high" | "normal" | "low";
   project_id?: string | null;
   question_kind?: string | null;
   stage?: string | null;
   start: "auto" | "now" | "hold";
-  state: "queued" | "running" | "needs_you" | "failed" | "done" | "cancelled";
+  state: "queued" | "running" | "needs_you" | "failed" | "done" | "cancelled" | "split";
   template: "free" | "feature" | "bug" | "refactor" | "research";
   title: string;
   updated_at: string;
@@ -1820,12 +1831,13 @@ export interface TicketRow {
   kind: "work" | "research" | "merge";
   not_before?: string | null;
   parent_id?: string | null;
+  phase?: "work" | "subdivide";
   priority: "high" | "normal" | "low";
   project_id?: string | null;
   question_kind?: string | null;
   stage?: string | null;
   start: "auto" | "now" | "hold";
-  state: "queued" | "running" | "needs_you" | "failed" | "done" | "cancelled";
+  state: "queued" | "running" | "needs_you" | "failed" | "done" | "cancelled" | "split";
   template: "free" | "feature" | "bug" | "refactor" | "research";
   title: string;
   updated_at: string;
@@ -1842,12 +1854,13 @@ export interface TicketStartResult {
   kind: "work" | "research" | "merge";
   not_before?: string | null;
   parent_id?: string | null;
+  phase?: "work" | "subdivide";
   priority: "high" | "normal" | "low";
   project_id?: string | null;
   question_kind?: string | null;
   stage?: string | null;
   start: "auto" | "now" | "hold";
-  state: "queued" | "running" | "needs_you" | "failed" | "done" | "cancelled";
+  state: "queued" | "running" | "needs_you" | "failed" | "done" | "cancelled" | "split";
   template: "free" | "feature" | "bug" | "refactor" | "research";
   title: string;
   updated_at: string;
@@ -1891,6 +1904,7 @@ export interface TicketUpdateResult {
   kind: "work" | "research" | "merge";
   not_before?: string | null;
   parent_id?: string | null;
+  phase?: "work" | "subdivide";
   pipeline?: TicketPipeline | null;
   plan_assumptions: string[];
   priority: "high" | "normal" | "low";
@@ -1900,7 +1914,7 @@ export interface TicketUpdateResult {
   result?: Record<string, unknown> | null;
   stage?: string | null;
   start: "auto" | "now" | "hold";
-  state: "queued" | "running" | "needs_you" | "failed" | "done" | "cancelled";
+  state: "queued" | "running" | "needs_you" | "failed" | "done" | "cancelled" | "split";
   template: "free" | "feature" | "bug" | "refactor" | "research";
   title: string;
   updated_at: string;
