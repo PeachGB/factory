@@ -99,7 +99,7 @@ RepoErrorReason = Literal[
 ]
 KeysErrorReason = Literal["unknown_name", "bad_value", "store_failed"]
 NoticeCode = Literal[
-    "ticket_done", "ticket_needs_you", "ticket_failed",
+    "ticket_done", "ticket_needs_you", "ticket_failed", "ticket_split",
     "providers_unavailable", "project_paused", "merge_ready",
 ]
 
@@ -109,7 +109,7 @@ EventKind = Literal[
     "cleanup_error", "stage", "run_started", "run_finished", "tool", "text",
     "usage", "checks", "change", "project", "document", "settings", "job",
     "chat", "merge", "try", "notice", "retried", "priority", "started",
-    "interrupted", "warning", "run_model", "turn_continued",
+    "interrupted", "warning", "run_model", "turn_continued", "split",
 ]
 
 
@@ -1920,6 +1920,7 @@ EVENT_DATA: dict[str, type[BaseModel]] = {
     "done": TicketEventData,
     "failed": TicketEventData,
     "cancelled": TicketEventData,
+    "split": TicketEventData,
     "cancel_requested": TicketEventData,
     "new_generation": TicketEventData,
     "secured": TicketEventData,

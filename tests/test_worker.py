@@ -2309,3 +2309,166 @@ def test_worker_does_not_spin_when_clearing_crashed_marker_fails(
     assert worker._run_one() is False
     assert queue.take_crashed() == [ticket.id]
     assert workspace.calls
+
+
+def test_worker_records_split_with_verified_children(tmp_path: Path) -> None:
+    config = _config(tmp_path)
+    state = tmp_path / "state"
+    workspace = FakeWorkspace()
+    queue = _queue(config, state)
+    worker = Worker(
+        config, state, harness=FakeHarness(), workspace=workspace, queue=queue,
+    )
+    ticket = queue.add("split parent", repo=str(tmp_path / "repo"))
+    ws = workspace.prepare(ticket.id, ticket.title, tmp_path)
+    first = queue.add_subticket(ticket.id, "split:s#0", "Part one", "details one")
+    second = queue.add_subticket(ticket.id, "split:s#1", "Part two", "details two")
+    children = [
+        {"id": first, "title": "Part one"},
+        {"id": second, "title": "Part two"},
+    ]
+    values = {
+        "split_children": children,
+        "result": {"status": "split", "reason": "too big", "children": children},
+    }
+    with queue.claim(ticket.id) as claim:
+        worker._record_finished(claim, ws, values)
+    after = queue.get(ticket.id)
+    assert after is not None
+    assert after.state == "split"
+    assert after.error is None
+    assert after.result == {"status": "split", "reason": "too big", "children": children}
+    assert after.start == "auto"
+    kinds = [event.kind for event in queue.events(ticket.id)]
+    assert "split" in kinds and "cleanup_error" not in kinds
+
+
+def test_worker_split_falls_back_to_split_reason_without_finish_result(tmp_path: Path) -> None:
+    config = _config(tmp_path)
+    state = tmp_path / "state"
+    workspace = FakeWorkspace()
+    queue = _queue(config, state)
+    worker = Worker(
+        config, state, harness=FakeHarness(), workspace=workspace, queue=queue,
+    )
+    ticket = queue.add("split fallback", repo=str(tmp_path / "repo"))
+    ws = workspace.prepare(ticket.id, ticket.title, tmp_path)
+    child = queue.add_subticket(ticket.id, "split:s#0", "Part one", "details")
+    values = {
+        "split_children": [{"id": child, "title": "Part one"}],
+        "split_reason": "the lead's reason",
+    }
+    with queue.claim(ticket.id) as claim:
+        worker._record_finished(claim, ws, values)
+    after = queue.get(ticket.id)
+    assert after is not None and after.state == "split"
+    assert after.result == {
+        "status": "split",
+        "reason": "the lead's reason",
+        "children": [{"id": child, "title": "Part one"}],
+    }
+
+
+@pytest.mark.parametrize(
+    "children",
+    [[], None, [{"id": "", "title": "x"}], [{"title": "x"}]],
+    ids=["empty", "missing", "no-id", "no-id-key"],
+)
+def test_worker_refuses_split_without_children(
+    tmp_path: Path, children: Any,
+) -> None:
+    config = _config(tmp_path)
+    state = tmp_path / "state"
+    workspace = FakeWorkspace()
+    queue = _queue(config, state)
+    worker = Worker(
+        config, state, harness=FakeHarness(), workspace=workspace, queue=queue,
+    )
+    ticket = queue.add("no children", repo=str(tmp_path / "repo"))
+    ws = workspace.prepare(ticket.id, ticket.title, tmp_path)
+    with queue.claim(ticket.id) as claim:
+        worker._record_split(claim, ws, {
+            "split_children": children,
+            "result": {"status": "split", "reason": "r", "children": children},
+        })
+    after = queue.get(ticket.id)
+    assert after is not None
+    assert after.state == "failed"
+    assert after.error is not None and "split without children" in after.error
+    assert after.state != "split"
+
+
+def test_worker_refuses_split_when_child_is_missing_or_of_another_parent(
+    tmp_path: Path,
+) -> None:
+    config = _config(tmp_path)
+    state = tmp_path / "state"
+    workspace = FakeWorkspace()
+    queue = _queue(config, state)
+    worker = Worker(
+        config, state, harness=FakeHarness(), workspace=workspace, queue=queue,
+    )
+
+    missing_parent = queue.add("deleted child parent", repo=str(tmp_path / "repo"))
+    missing_ws = workspace.prepare(missing_parent.id, missing_parent.title, tmp_path)
+    deleted = queue.add_subticket(missing_parent.id, "split:s#0", "Part", "details")
+    with queue._connect(immediate=True) as conn:
+        conn.execute("DELETE FROM tickets WHERE id = ?", (deleted,))
+    with queue.claim(missing_parent.id) as claim:
+        worker._record_finished(claim, missing_ws, {
+            "split_children": [{"id": deleted, "title": "Part"}],
+            "result": {
+                "status": "split", "reason": "r",
+                "children": [{"id": deleted, "title": "Part"}],
+            },
+        })
+    missing_after = queue.get(missing_parent.id)
+    assert missing_after is not None and missing_after.state == "failed"
+    assert missing_after.error is not None
+    assert f"split recorded child {deleted} which is not in the queue" in missing_after.error
+
+    other = queue.add("other parent", repo=str(tmp_path / "repo"))
+    foreign = queue.add_subticket(other.id, "split:s#0", "Foreign part", "details")
+    parent = queue.add("wrong parent", repo=str(tmp_path / "repo"))
+    ws = workspace.prepare(parent.id, parent.title, tmp_path)
+    with queue.claim(parent.id) as claim:
+        worker._record_finished(claim, ws, {
+            "split_children": [{"id": foreign, "title": "Foreign part"}],
+            "result": {
+                "status": "split", "reason": "r",
+                "children": [{"id": foreign, "title": "Foreign part"}],
+            },
+        })
+    after = queue.get(parent.id)
+    assert after is not None and after.state == "failed"
+    assert after.error is not None
+    assert f"split recorded child {foreign} which is not in the queue" in after.error
+    assert after.state != "split"
+
+
+def test_cleanup_error_does_not_undo_split(tmp_path: Path) -> None:
+    class BadDropWorkspace(FakeWorkspace):
+        def drop_unchanged(self, ws: Any) -> None:
+            raise RuntimeError("drop exploded")
+
+    config = _config(tmp_path)
+    state = tmp_path / "state"
+    workspace = BadDropWorkspace()
+    queue = _queue(config, state)
+    worker = Worker(
+        config, state, harness=FakeHarness(), workspace=workspace, queue=queue,
+    )
+    ticket = queue.add("split cleanup", repo=str(tmp_path / "repo"))
+    ws = workspace.prepare(ticket.id, ticket.title, tmp_path)
+    child = queue.add_subticket(ticket.id, "split:s#0", "Part", "details")
+    with queue.claim(ticket.id) as claim:
+        worker._record_finished(claim, ws, {
+            "split_children": [{"id": child, "title": "Part"}],
+            "result": {
+                "status": "split", "reason": "r",
+                "children": [{"id": child, "title": "Part"}],
+            },
+        })
+    after = queue.get(ticket.id)
+    assert after is not None and after.state == "split"
+    assert "cleanup_error" in [event.kind for event in queue.events(ticket.id)]

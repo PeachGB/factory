@@ -199,12 +199,38 @@ class _QueueFollowUps:
         return self.queue.add_followup(parent_id, key, title, details)
 
 
+class _QueueSubtickets:
+    """The ticket queue's subtickets, as the engine sees them."""
+
+    def __init__(self, queue: TicketQueue) -> None:
+        self.queue = queue
+
+    def add(self, parent_id: str, key: str, title: str, details: str) -> str:
+        return self.queue.add_subticket(parent_id, key, title, details)
+
+
 class _MemoryFollowUps:
     def __init__(self) -> None:
         self.records: list[dict[str, str]] = []
 
     def add(self, parent_id: str, key: str, title: str, details: str) -> str:
         ticket_id = f"dry-followup-{len(self.records) + 1}"
+        self.records.append({
+            "parent_id": parent_id,
+            "key": key,
+            "title": title,
+            "details": details,
+            "ticket_id": ticket_id,
+        })
+        return ticket_id
+
+
+class _MemorySubtickets:
+    def __init__(self) -> None:
+        self.records: list[dict[str, str]] = []
+
+    def add(self, parent_id: str, key: str, title: str, details: str) -> str:
+        ticket_id = f"dry-subticket-{len(self.records) + 1}"
         self.records.append({
             "parent_id": parent_id,
             "key": key,
@@ -295,6 +321,9 @@ class App:
         self.workspace = _TrackingWorkspace(inner)
         self.follow_ups = (
             _QueueFollowUps(queue) if queue is not None else _MemoryFollowUps()
+        )
+        self.subtickets = (
+            _QueueSubtickets(queue) if queue is not None else _MemorySubtickets()
         )
         self._harness_deps = HarnessDeps(
             state_dir=self.state_dir,
@@ -595,6 +624,7 @@ class App:
             escalated_harness_for=self.escalated_harnesses.get,
             rescue=self.rescue,
             max_turn_continuations=self.config.harness.max_turn_continuations,
+            subtickets=self.subtickets,
         )
 
     def sandbox_self_test(self) -> CommandResult:
@@ -777,6 +807,7 @@ def dry_run(title: str, config: Config, *, details: str = "") -> dict[str, Any]:
     workspace = FakeWorkspace()
     fake = FakeHarness(script={("build", 0): _dry_run_build(workspace)})
     follow_ups = _MemoryFollowUps()
+    subtickets = _MemorySubtickets()
     deps = graph.GraphDeps(
         harness_for=lambda role: fake,
         model_for=lambda role: _primary_ref(config, role),
@@ -788,6 +819,7 @@ def dry_run(title: str, config: Config, *, details: str = "") -> dict[str, Any]:
         check_timeout_s=config.sandbox.command_timeout_s,
         roles=config.roles,
         redact=lambda text: text,
+        subtickets=subtickets,
     )
     compiled = graph.build_graph(deps, InMemorySaver())
     state = graph.initial_state("dry-run", 0, title, details, "dry-run", [])
@@ -803,4 +835,5 @@ def dry_run(title: str, config: Config, *, details: str = "") -> dict[str, Any]:
         "result": result,
         "requests": len(fake.requests),
         "follow_ups": follow_ups.records,
+        "subtickets": subtickets.records,
     }

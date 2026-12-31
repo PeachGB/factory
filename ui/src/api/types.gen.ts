@@ -383,7 +383,7 @@ export interface EmptyErrorData {
 export interface Event {
   at: string;
   data: Record<string, unknown>;
-  kind: "created" | "claimed" | "needs_you" | "answered" | "released" | "done" | "failed" | "cancelled" | "cancel_requested" | "new_generation" | "secured" | "secure_error" | "cleanup_error" | "stage" | "run_started" | "run_finished" | "tool" | "text" | "usage" | "checks" | "change" | "project" | "document" | "settings" | "job" | "chat" | "merge" | "try" | "notice" | "retried" | "priority" | "started" | "interrupted" | "warning" | "run_model" | "turn_continued";
+  kind: "created" | "claimed" | "needs_you" | "answered" | "released" | "done" | "failed" | "cancelled" | "cancel_requested" | "new_generation" | "secured" | "secure_error" | "cleanup_error" | "stage" | "run_started" | "run_finished" | "tool" | "text" | "usage" | "checks" | "change" | "project" | "document" | "settings" | "job" | "chat" | "merge" | "try" | "notice" | "retried" | "priority" | "started" | "interrupted" | "warning" | "run_model" | "turn_continued" | "split";
   project_id?: string | null;
   run_id?: number | null;
   seq: number;
@@ -828,7 +828,7 @@ export interface NotFoundErrorData {
 }
 
 export interface NoticeEventData {
-  code: "ticket_done" | "ticket_needs_you" | "ticket_failed" | "providers_unavailable" | "project_paused" | "merge_ready";
+  code: "ticket_done" | "ticket_needs_you" | "ticket_failed" | "ticket_split" | "providers_unavailable" | "project_paused" | "merge_ready";
   language?: "es" | "en";
   level: "info" | "attention" | "error";
   params: Record<string, string>;
@@ -2075,6 +2075,7 @@ export type EventKind =
   | "secure_error"
   | "secured"
   | "settings"
+  | "split"
   | "stage"
   | "started"
   | "text"

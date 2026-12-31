@@ -156,7 +156,7 @@ def retain(
     try:
         tickets = conn.execute(
             "SELECT id, state, generation FROM tickets "
-            "WHERE state IN ('done', 'failed', 'cancelled') AND updated_at <= ? "
+            "WHERE state IN ('done', 'failed', 'cancelled', 'split') AND updated_at <= ? "
             "ORDER BY updated_at ASC, rowid ASC",
             (cutoff,),
         ).fetchall()
@@ -172,7 +172,7 @@ def retain(
         events_deleted += _delete_ticket_events(
             db_path, ticket_id, batch_size=batch_size, pause_s=pause_s,
         )
-        if row["state"] != "done":
+        if row["state"] not in ("done", "split"):
             continue
         sessions_deleted += _delete_prefixed_files(
             root / "sessions", ticket_id,

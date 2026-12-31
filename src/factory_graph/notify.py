@@ -107,7 +107,7 @@ def build_notice(
     ticket_id = getattr(event, "ticket_id", None)
     project_id = getattr(event, "project_id", None)
 
-    if kind in ("done", "needs_you", "failed"):
+    if kind in ("done", "needs_you", "failed", "split"):
         ticket = queue.get(ticket_id) if ticket_id is not None else None
         if ticket is not None:
             title = ticket.title
@@ -129,6 +129,8 @@ def build_notice(
                 code, level = "providers_unavailable", "error"
             else:
                 code, level = "ticket_needs_you", "attention"
+        elif kind == "split":
+            code, level = "ticket_split", "info"
         else:
             code, level = "ticket_failed", "error"
         params = _sanitize_params(
@@ -136,6 +138,18 @@ def build_notice(
             str(project_id) if project_id is not None else None,
             title, project,
         )
+        if kind == "split":
+            children = data.get("children")
+            if children is None and ticket is not None and isinstance(ticket.result, dict):
+                children = ticket.result.get("children")
+            ids = []
+            if isinstance(children, list):
+                for child in children:
+                    if isinstance(child, dict) and child.get("id") is not None:
+                        ids.append(str(child["id"]))
+                    elif child is not None:
+                        ids.append(str(child))
+            params["children"] = sanitize(", ".join(ids))
         return Notice(
             data={"level": level, "code": code, "params": params},
             ticket_id=str(ticket_id) if ticket_id is not None else None,
@@ -215,6 +229,8 @@ def notice_body(code: str, title: str, project: str = "", lang: str = "es") -> s
             return f"“{title}” needs you"
         if code == "ticket_failed":
             return f"“{title}” failed"
+        if code == "ticket_split":
+            return f"“{title}” was split into subtickets"
         if code == "providers_unavailable":
             return f"“{title}” is waiting for a provider"
         if code == "project_paused":
@@ -228,6 +244,8 @@ def notice_body(code: str, title: str, project: str = "", lang: str = "es") -> s
         return f"«{title}» te necesita"
     if code == "ticket_failed":
         return f"«{title}» falló"
+    if code == "ticket_split":
+        return f"«{title}» se partió en subtickets"
     if code == "providers_unavailable":
         return f"«{title}» espera por un proveedor"
     if code == "project_paused":

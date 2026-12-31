@@ -2238,7 +2238,8 @@
             "interrupted",
             "warning",
             "run_model",
-            "turn_continued"
+            "turn_continued",
+            "split"
           ],
           "title": "Kind",
           "type": "string"
@@ -4877,6 +4878,7 @@
             "ticket_done",
             "ticket_needs_you",
             "ticket_failed",
+            "ticket_split",
             "providers_unavailable",
             "project_paused",
             "merge_ready"
@@ -12110,6 +12112,9 @@
     },
     "settings": {
       "$ref": "#/$defs/SettingsEventData"
+    },
+    "split": {
+      "$ref": "#/$defs/TicketEventData"
     },
     "stage": {
       "$ref": "#/$defs/StageEventData"

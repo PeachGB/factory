@@ -179,3 +179,57 @@ def test_retention_handles_missing_database_and_files(tmp_path: Path) -> None:
     result = retention.retain(tmp_path / "nothing", 30)
     assert result.events_deleted == 0
     assert result.checkpoint_threads_deleted == 0
+
+
+def test_retention_treats_split_like_done_for_events_sessions_and_checkpoints(
+    tmp_path: Path,
+) -> None:
+    state = tmp_path / "state"
+    queue = TicketQueue(state)
+    old_split = queue.add("old split", project_id="p")
+    recent_split = queue.add("recent split", project_id="p")
+    with queue._connect(immediate=True) as conn:
+        conn.execute(
+            "UPDATE tickets SET state = 'split', updated_at = ?, generation = 3 WHERE id = ?",
+            (_old(), old_split.id),
+        )
+        conn.execute(
+            "UPDATE tickets SET state = 'split', updated_at = ? WHERE id = ?",
+            (_now(), recent_split.id),
+        )
+        old_rows = []
+        for kind in ("tool", "text", "usage", "try"):
+            old_rows.append((_now(), "p", old_split.id, None, kind, "{}"))
+        old_rows.append((_now(), "p", old_split.id, None, "created", "{}"))
+        old_rows.append((_now(), "p", old_split.id, None, "split", "{}"))
+        old_rows.append((_now(), "p", recent_split.id, None, "tool", "{}"))
+        conn.executemany(
+            "INSERT INTO events(at, project_id, ticket_id, run_id, kind, data) "
+            "VALUES (?, ?, ?, ?, ?, ?)",
+            old_rows,
+        )
+    sessions = state / "sessions"
+    sessions.mkdir(mode=0o700)
+    handovers = state / "handovers"
+    handovers.mkdir(mode=0o700)
+    (sessions / f"{old_split.id}-g3-split-plan-0-0.json").write_text("{}")
+    (handovers / f"{old_split.id}-g3-split-plan-0-0.json").write_text("{}")
+    (sessions / f"{recent_split.id}-g0-split-plan-0-0.json").write_text("{}")
+    _make_checkpoints(state, {
+        f"{old_split.id}:3": 1,
+        f"{recent_split.id}:0": 1,
+    })
+
+    result = retention.retain(state, 30)
+    assert result.events_deleted == 4
+    assert result.session_files_deleted == 1
+    assert result.handover_files_deleted == 1
+    assert result.checkpoint_threads_deleted == 1
+    remaining = [(event.ticket_id, event.kind) for event in queue.read_events(0, 1000)]
+    assert (old_split.id, "tool") not in remaining
+    assert (old_split.id, "split") in remaining
+    assert (recent_split.id, "tool") in remaining
+    assert not (sessions / f"{old_split.id}-g3-split-plan-0-0.json").exists()
+    assert not (handovers / f"{old_split.id}-g3-split-plan-0-0.json").exists()
+    assert (sessions / f"{recent_split.id}-g0-split-plan-0-0.json").exists()
+    assert _checkpoint_threads(state) == {f"{recent_split.id}:0"}

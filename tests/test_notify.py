@@ -363,3 +363,41 @@ def test_pump_notices_follow_the_language_setting(tmp_path: Path) -> None:
             await events.close()
 
     asyncio.run(scenario())
+
+
+def test_split_event_builds_a_ticket_split_notice_with_children(tmp_path: Path) -> None:
+    queue = TicketQueue(tmp_path / "state")
+    ticket = queue.add("Exportar CSV", project_id="tienda")
+    queue.event(
+        "split",
+        {
+            "reason": "too big",
+            "children": [
+                {"id": "t-11111111", "title": "Parte 1"},
+                {"id": "t-22222222", "title": "Parte 2"},
+            ],
+        },
+        ticket_id=ticket.id,
+        project_id="tienda",
+    )
+    notice = notice_for_event(
+        _last_event(queue, "split"), queue, {"tienda": "Tienda web"},
+    )
+    assert notice == {
+        "level": "info",
+        "code": "ticket_split",
+        "params": {
+            "ticket_id": ticket.id,
+            "project_id": "tienda",
+            "title": "Exportar CSV",
+            "project": "Tienda web",
+            "children": "t-11111111, t-22222222",
+        },
+    }
+    NoticeEventData.model_validate(notice)
+    assert notice_body("ticket_split", "Exportar CSV", lang="es") == (
+        "«Exportar CSV» se partió en subtickets"
+    )
+    assert notice_body("ticket_split", "Export CSV", lang="en") == (
+        "“Export CSV” was split into subtickets"
+    )
