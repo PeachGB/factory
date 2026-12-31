@@ -361,10 +361,16 @@ class PreflightQuestion(_Strict):
     suggestion: str
 
 
+class Complexity(_Strict):
+    level: Literal["small", "medium", "large"]
+    why: str = Field(min_length=1, max_length=600)
+
+
 class Preflight(_Strict):
     understood: list[str] = Field(max_length=8)
     assumptions: list[str] = Field(max_length=8)
     questions: list[PreflightQuestion] = Field(max_length=5)
+    complexity: Complexity | None = None
 
 
 class Proposal(_Strict):

@@ -226,6 +226,33 @@ def test_preflight_model_is_strict_and_bounded() -> None:
         )
 
 
+def test_preflight_complexity_is_optional_and_bounded() -> None:
+    old = Preflight.model_validate(
+        {"understood": ["x"], "assumptions": [], "questions": []},
+    )
+    assert old.complexity is None
+    for level in ("small", "medium", "large"):
+        checked = Preflight.model_validate(
+            {
+                "understood": ["x"],
+                "assumptions": [],
+                "questions": [],
+                "complexity": {"level": level, "why": "touches two subsystems"},
+            },
+        )
+        assert checked.complexity is not None
+        assert checked.complexity.level == level
+        assert checked.complexity.why == "touches two subsystems"
+    with pytest.raises(ValidationError):
+        Preflight.model_validate(
+            {"understood": [], "assumptions": [], "questions": [], "complexity": {"level": "large", "why": ""}},
+        )
+    with pytest.raises(ValidationError):
+        Preflight.model_validate(
+            {"understood": [], "assumptions": [], "questions": [], "complexity": {"level": "huge", "why": "x"}},
+        )
+
+
 def test_reply_model_is_strict_and_bounded() -> None:
     assert OUTPUT_MODELS[Output.REPLY] is Reply
     reply = Reply.model_validate(

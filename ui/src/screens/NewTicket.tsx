@@ -1,6 +1,6 @@
 import { useEffect, useRef, useState } from "react";
 import { call, useAction, useQuery } from "../api/client";
-import type { Preflight, Project } from "../api/types.gen";
+import type { Complexity, Preflight, Project } from "../api/types.gen";
 import { go } from "../app/route";
 import { useText, type TFunction } from "../text";
 import { Lines } from "../ui/Lines";
@@ -103,6 +103,19 @@ export function NewTicket({ project }: { project: Project }) {
   );
 }
 
+export function ComplexitySuggestion({ complexity }: { complexity?: Complexity | null }) {
+  const { t } = useText();
+  if (complexity?.level !== "large") return null;
+  return (
+    <div className="notice notice-call" role="status">
+      <div className="grow stack">
+        <p>{t("newTicketComplexityLarge")}</p>
+        <p className="muted wrap-anywhere">{complexity.why}</p>
+      </div>
+    </div>
+  );
+}
+
 type Choice = { text: string; decide: boolean };
 
 function Review({ job, title, busy, start, setStart, error, onBack, onSend }: {
@@ -134,6 +147,7 @@ function Review({ job, title, busy, start, setStart, error, onBack, onSend }: {
   return (
     <form className="form-page" onSubmit={(e) => { e.preventDefault(); if (!open.length) send(); }}>
       <header><Button kind="quiet" small icon="left" onClick={onBack}>{t("newTicketBack")}</Button><h1 className="wrap-anywhere">{title}</h1></header>
+      <ComplexitySuggestion complexity={found.complexity} />
       <section className="stack"><h2>{t("newTicketUnderstood")}</h2><ul className="bullets">{found.understood.map((item, i) => <li key={i}>{item}</li>)}</ul></section>
       {found.questions.length > 0 && (
         <section className="stack"><h2>{t("newTicketDecisions")}</h2>

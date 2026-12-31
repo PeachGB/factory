@@ -1983,6 +1983,32 @@
       "title": "ClaudeStatus",
       "type": "object"
     },
+    "Complexity": {
+      "additionalProperties": false,
+      "properties": {
+        "level": {
+          "enum": [
+            "small",
+            "medium",
+            "large"
+          ],
+          "title": "Level",
+          "type": "string"
+        },
+        "why": {
+          "maxLength": 600,
+          "minLength": 1,
+          "title": "Why",
+          "type": "string"
+        }
+      },
+      "required": [
+        "level",
+        "why"
+      ],
+      "title": "Complexity",
+      "type": "object"
+    },
     "ConditionNode": {
       "additionalProperties": false,
       "properties": {
@@ -5456,6 +5482,17 @@
           "maxItems": 8,
           "title": "Assumptions",
           "type": "array"
+        },
+        "complexity": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/Complexity"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null
         },
         "questions": {
           "items": {

@@ -341,6 +341,11 @@ export interface ClaudeStatus {
   signed_in: boolean;
 }
 
+export interface Complexity {
+  level: "small" | "medium" | "large";
+  why: string;
+}
+
 export interface ConditionNode {
   id: string;
   test: ConditionTest;
@@ -933,6 +938,7 @@ export interface Point {
 
 export interface Preflight {
   assumptions: string[];
+  complexity?: Complexity | null;
   questions: PreflightQuestion[];
   understood: string[];
 }

@@ -946,6 +946,7 @@ const es = {
   newTicketAddHypothesis: "Agregar hipótesis",
   newTicketScope: "¿Hasta dónde buscar?",
   newTicketResearchMotivation: "¿Para qué lo querés saber?",
+  newTicketComplexityLarge: "Puede que este pedido sea demasiado grande para un solo ticket. Podés crearlo igual; si el lead llega a la misma conclusión al planificar, lo parte en subtickets automáticamente.",
   // errors and backend text
   errorDisconnected: "No hay conexión con el servicio de la factory.",
   errorNotFound: "Ya no existe. Puede que se haya borrado desde otro lado.",
@@ -2106,6 +2107,7 @@ const en: Record<MessageKey, string> = {
   newTicketAddHypothesis: "Add hypothesis",
   newTicketScope: "How far to search?",
   newTicketResearchMotivation: "Why do you want to know?",
+  newTicketComplexityLarge: "This request may be too large for a single ticket. You can still create it; if the lead reaches the same conclusion when planning, it splits it into subtickets automatically.",
   errorDisconnected: "No connection to the factory service.",
   errorNotFound: "It no longer exists. It may have been deleted elsewhere.",
   errorBadState: "That can't be done anymore: the state changed while you were looking. Check it and try again.",
