@@ -66,8 +66,10 @@ reviewed how good its resolution was.
   no model called), the window only fakes. Claude's report is experimental and may break with an update of its command; then the app shows
   "No disponible para este proveedor".
 - The model shown under an agent when a real provider reaches its limit: only with the demo harness.
-- The agent that looks at a stuck one (`watch.py`), and the limits for commands, requests and runs that only read: no real model and no
-  independent review yet, only tests with fakes and real local processes.
+- The agent that looks at a stuck one (`watch.py`) ran with real models on 31 Dec 2026, in a throwaway project with the wait lowered to 20 s:
+  Opus chose cut, wait and ask as expected, once each, and two Sonnet builders went on after a cut and reported the check as not passed.
+  Not tested: a native builder (OpenCode Go was at its monthly limit), a look at a full context, the question that follows an `ask`, and
+  the limits for requests and for runs that only read, which only have tests with fakes. No independent review yet.
 - The MCP server with a real model that calls its tools, with OpenCode as the client, and its cards in the native window.
 
 ## Known limits, deferred on purpose
