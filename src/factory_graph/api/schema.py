@@ -100,7 +100,7 @@ RepoErrorReason = Literal[
 ]
 KeysErrorReason = Literal["unknown_name", "bad_value", "store_failed"]
 NoticeCode = Literal[
-    "ticket_done", "ticket_needs_you", "ticket_failed", "ticket_split",
+    "ticket_done", "ticket_needs_you", "ticket_failed", "ticket_split", "ticket_fixing",
     "providers_unavailable", "project_paused", "merge_ready",
 ]
 
@@ -111,7 +111,7 @@ EventKind = Literal[
     "usage", "checks", "change", "project", "document", "settings", "job",
     "chat", "merge", "try", "notice", "retried", "priority", "started",
     "interrupted", "warning", "run_model", "turn_continued", "split",
-    "split_requested",
+    "split_requested", "auto_fix",
 ]
 
 
@@ -142,6 +142,7 @@ class ProjectDocInput(_Strict):
     subdivide_pipeline: Id = "subdivide"
     try_command: str | None = None
     try_network: bool
+    on_stop: Literal["ask", "fix"] = "ask"
 
 
 class ProjectDoc(ProjectDocInput):
@@ -198,6 +199,16 @@ class TicketPipeline(_Strict):
     name: str
 
 
+class Repair(_Strict):
+    """What the service did by itself with a stop."""
+    at: Timestamp
+    step: Literal["look", "fix", "stronger", "split", "failed"]
+    kind: str
+    what: str
+    why: str
+    did: list[str]
+
+
 class Ticket(TicketRow):
     details: str
     fields: dict[str, Any]
@@ -210,6 +221,8 @@ class Ticket(TicketRow):
     changes: list[Change]
     generation: int
     attempts: int
+    repairs: list[Repair]
+    asks: Literal["person", "permission", "budget", "tries", "nothing"] | None = None
 
 
 class Usage(_Strict):

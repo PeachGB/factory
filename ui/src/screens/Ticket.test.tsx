@@ -29,6 +29,7 @@ const splitTicket = {
   changes: [],
   generation: 2,
   attempts: 1,
+  repairs: [],
   result: {
     status: "split",
     reason: "Son dos entregables <independientes>",

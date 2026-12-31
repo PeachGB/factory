@@ -388,7 +388,7 @@ export interface EmptyErrorData {
 export interface Event {
   at: string;
   data: Record<string, unknown>;
-  kind: "created" | "claimed" | "needs_you" | "answered" | "released" | "done" | "failed" | "cancelled" | "cancel_requested" | "new_generation" | "secured" | "secure_error" | "cleanup_error" | "stage" | "run_started" | "run_finished" | "tool" | "text" | "usage" | "checks" | "change" | "project" | "document" | "settings" | "job" | "chat" | "merge" | "try" | "notice" | "retried" | "priority" | "started" | "interrupted" | "warning" | "run_model" | "turn_continued" | "split" | "split_requested";
+  kind: "created" | "claimed" | "needs_you" | "answered" | "released" | "done" | "failed" | "cancelled" | "cancel_requested" | "new_generation" | "secured" | "secure_error" | "cleanup_error" | "stage" | "run_started" | "run_finished" | "tool" | "text" | "usage" | "checks" | "change" | "project" | "document" | "settings" | "job" | "chat" | "merge" | "try" | "notice" | "retried" | "priority" | "started" | "interrupted" | "warning" | "run_model" | "turn_continued" | "split" | "split_requested" | "auto_fix";
   project_id?: string | null;
   run_id?: number | null;
   seq: number;
@@ -833,7 +833,7 @@ export interface NotFoundErrorData {
 }
 
 export interface NoticeEventData {
-  code: "ticket_done" | "ticket_needs_you" | "ticket_failed" | "ticket_split" | "providers_unavailable" | "project_paused" | "merge_ready";
+  code: "ticket_done" | "ticket_needs_you" | "ticket_failed" | "ticket_split" | "ticket_fixing" | "providers_unavailable" | "project_paused" | "merge_ready";
   language?: "es" | "en";
   level: "info" | "attention" | "error";
   params: Record<string, string>;
@@ -993,6 +993,7 @@ export interface ProjectDoc {
   mode: "manual" | "auto";
   name: string;
   network?: boolean | null;
+  on_stop?: "ask" | "fix";
   pipeline: string;
   repo: string;
   research_pipeline: string;
@@ -1012,6 +1013,7 @@ export interface ProjectDocInput {
   mode: "manual" | "auto";
   name: string;
   network?: boolean | null;
+  on_stop?: "ask" | "fix";
   pipeline: string;
   repo: string;
   research_pipeline: string;
@@ -1221,6 +1223,15 @@ export interface QuestionNode {
 export interface ReloadEventData {
   action: string;
   id?: string | null;
+}
+
+export interface Repair {
+  at: string;
+  did: string[];
+  kind: string;
+  step: "look" | "fix" | "stronger" | "split" | "failed";
+  what: string;
+  why: string;
 }
 
 export interface RepoErrorData {
@@ -1467,6 +1478,7 @@ export interface ThreadInfo {
 }
 
 export interface Ticket {
+  asks?: "person" | "permission" | "budget" | "tries" | "nothing" | null;
   assumptions: string[];
   attempts: number;
   changes: Change[];
@@ -1487,6 +1499,7 @@ export interface Ticket {
   project_id?: string | null;
   question?: Question | null;
   question_kind?: string | null;
+  repairs: Repair[];
   result?: Record<string, unknown> | null;
   stage?: string | null;
   start: "auto" | "now" | "hold";
@@ -1599,6 +1612,7 @@ export interface TicketCreateParams {
 }
 
 export interface TicketCreateResult {
+  asks?: "person" | "permission" | "budget" | "tries" | "nothing" | null;
   assumptions: string[];
   attempts: number;
   changes: Change[];
@@ -1619,6 +1633,7 @@ export interface TicketCreateResult {
   project_id?: string | null;
   question?: Question | null;
   question_kind?: string | null;
+  repairs: Repair[];
   result?: Record<string, unknown> | null;
   stage?: string | null;
   start: "auto" | "now" | "hold";
@@ -1897,6 +1912,7 @@ export interface TicketUpdateParams {
 }
 
 export interface TicketUpdateResult {
+  asks?: "person" | "permission" | "budget" | "tries" | "nothing" | null;
   assumptions: string[];
   attempts: number;
   changes: Change[];
@@ -1917,6 +1933,7 @@ export interface TicketUpdateResult {
   project_id?: string | null;
   question?: Question | null;
   question_kind?: string | null;
+  repairs: Repair[];
   result?: Record<string, unknown> | null;
   stage?: string | null;
   start: "auto" | "now" | "hold";

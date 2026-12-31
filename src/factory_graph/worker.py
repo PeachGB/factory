@@ -858,6 +858,8 @@ class Worker:
                         reply = {"decision": answer["decision"], "text": answer["text"]}
                         if isinstance(answer.get("skip"), list):
                             reply["skip"] = answer["skip"]
+                        if answer.get("how"):
+                            reply["how"] = answer["how"]
                     command = Command(resume={pending["interrupt_id"]: reply})
                     if self._run_graph(compiled, command, config, claim):
                         return

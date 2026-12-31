@@ -83,6 +83,7 @@ def view(queue: TicketQueue, ticket: Ticket, ticket_runs: Sequence[Mapping[str, 
         } for c in queue.changes(ticket.id)],
         "generation": ticket.generation,
         "attempts": ticket.attempts,
+        "repairs": [{k: r[k] for k in ("at", "step", "kind", "what", "why", "did")} for r in queue.repairs(ticket.id)[0]],
     }
 
 

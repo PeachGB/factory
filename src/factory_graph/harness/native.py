@@ -127,8 +127,11 @@ def _no_advice(request: RoleRequest, done: str) -> Advice | None:
     return None
 
 
+STOPPED = "stopped by the factory while it was working: "      # a person has to act (watch.py)
+
+
 def stopped_text(reason: str) -> str:
-    return f"stopped by the factory while it was working: {reason}"
+    return STOPPED + reason
 
 
 class _UnavailableClient:

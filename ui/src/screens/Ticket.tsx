@@ -16,6 +16,7 @@ import { BranchMergeCard } from "./BranchMerge";
 import { TicketRequests } from "./Requests";
 import { DiffView } from "./ticket/Diff";
 import { NeedsYou } from "./ticket/NeedsYou";
+import { Repairs } from "./ticket/Repairs";
 import { RunView } from "./ticket/RunView";
 import { UsageView } from "./ticket/UsageView";
 
@@ -187,6 +188,7 @@ function Live({ project, ticket, runs, cursor, reload }: { project: Project; tic
       {ticket.changes.filter((c) => c.state === "pending").map((c) => <div className="notice" key={c.id}><Icon name="edit" /><span className="grow wrap-anywhere">{t("ticketPendingChange", { text: c.text })}</span></div>)}
       <TicketRequests project={project} ticket={ticket} />
       {ticket.state === "needs_you" && ticket.question && <NeedsYou ticket={ticket} project={project} runs={current} slot={slots.find((s) => s.id === ticket.question!.context.node)} onDiff={() => setTab("diff")} />}
+      <Repairs ticket={ticket} />
       {branchMerge && <BranchMergeCard project={project} merge={branchMerge} ticketState={ticket.state} reload={refresh} />}
       {ticket.state === "running" && (ticket.stage === "precheck" || ticket.stage === "diagnose") && <div className="notice" role="status"><Icon name="clock" /><span className="grow">{ticket.stage === "precheck" ? t("runningPrecheck") : t("runningDiagnose")}</span></div>}
       {pipelineError && <ErrorNote error={pipelineError} retry={reloadPipeline} />}

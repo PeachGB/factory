@@ -6,7 +6,7 @@ import json
 import os
 import secrets
 import sqlite3
-from collections.abc import Callable, Iterable, Sequence
+from collections.abc import Callable, Iterable, Mapping, Sequence
 from contextlib import AbstractContextManager, contextmanager
 from dataclasses import dataclass, field
 from datetime import datetime, timedelta, timezone
@@ -948,8 +948,12 @@ class TicketQueue:
         interrupt_id: str | None = None,
         decision: str | None = None,
         skip: Iterable[str] | None = None,
+        how: str | None = None,
+        by_user: bool = True,
+        repair: Mapping[str, Any] | None = None,
     ) -> Ticket:
-        """`skip`, only with "fix": the changes of the card that the project's settings of now replace."""
+        """`skip`, only with "fix": the changes of the card that the project's settings of now replace. `how`, only
+        with "fix": "stronger" or "split". `repair`: what the service writes down when it answers by itself."""
         ticket_id = _ticket_id(ticket_id)
         if decision is not None and decision not in ("approve", "reject", "fix", "diagnose"):
             raise ValueError(f"unknown decision: {decision}")
@@ -974,6 +978,8 @@ class TicketQueue:
                 answer["decision"] = decision
             if skip is not None:
                 answer["skip"] = list(skip)
+            if how is not None:
+                answer["how"] = how
             self._transition(
                 ticket_id, ("needs_you",), "queued", conn=conn,
                 answer=answer, error=None, cancel_requested=False,
@@ -982,10 +988,38 @@ class TicketQueue:
             event_data: dict[str, Any] = {"interrupt_id": current}
             if decision is not None:
                 event_data["decision"] = decision
+            if not by_user:
+                event_data["auto"] = True
             self._append_event(conn, ticket_id, "answered", event_data)
+            if repair is not None:
+                self._append_event(conn, ticket_id, "auto_fix", repair)
             updated = self._get_on(conn, ticket_id)
         assert updated is not None
         return updated
+
+    def repairs(self, ticket_id: str | Ticket) -> tuple[list[dict[str, Any]], list[dict[str, Any]], int]:
+        """What the service did by itself: all of it, what came after the user last had a say, and the input tokens
+        spent since then."""
+        ticket_id = _ticket_id(ticket_id)
+        every: list[dict[str, Any]] = []
+        recent: list[dict[str, Any]] = []
+        since = ""
+        with self._connect() as conn:
+            for row in conn.execute(
+                "SELECT at, kind, data FROM events WHERE ticket_id = ? "
+                "AND kind IN ('auto_fix', 'answered', 'retried', 'new_generation') ORDER BY seq", (ticket_id,),
+            ):
+                data = json.loads(row["data"] or "{}")
+                if row["kind"] == "auto_fix":
+                    every.append({**data, "at": row["at"]})
+                    recent.append(every[-1])
+                elif not data.get("auto"):
+                    recent, since = [], row["at"]
+            spent = conn.execute(
+                "SELECT COALESCE(SUM(u.input_tokens), 0) FROM run_usage u JOIN runs r ON r.id = u.run_id "
+                "WHERE r.ticket_id = ? AND r.started_at >= ?", (ticket_id, since),
+            ).fetchone()[0]
+        return every, recent, int(spent)
 
     def retry(self, ticket_id: str | Ticket) -> Ticket:
         return self._mutate(

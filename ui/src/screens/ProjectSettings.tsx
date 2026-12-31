@@ -41,6 +41,7 @@ export function ProjectSettings({ project }: { project: Project }) {
       <header><Button kind="quiet" small icon="left" onClick={back}>{base.doc.name}</Button><h1>{t("projectSettingsTitle")}</h1><p className="mono muted selectable wrap-anywhere">{doc.repo}</p></header>
       <TextField label={t("nameLabel")} value={doc.name} onChange={(e) => set({ name: e.target.value })} />
       <div className="stack" style={{ gap: 6 }}><span className="field-label">{t("modeLabel")}</span><Segments label={t("modeLabel")} value={doc.mode} options={[["manual", t("modeManual")], ["auto", t("modeAuto")]]} onChange={(mode) => set({ mode })} /><p className="field-hint">{doc.mode === "manual" ? t("modeHelpManual") : t("modeHelpAuto")}</p></div>
+      <div className="stack" style={{ gap: 6 }}><span className="field-label">{t("onStopLabel")}</span><Segments label={t("onStopLabel")} value={doc.on_stop ?? "ask"} options={[["ask", t("onStopAsk")], ["fix", t("onStopFix")]]} onChange={(on_stop) => set({ on_stop })} /><p className="field-hint">{(doc.on_stop ?? "ask") === "ask" ? t("onStopHelpAsk") : t("onStopHelpFix")}</p></div>
       <h2>{t("branchesHeading")}</h2>
       <div className="columns">
         <Select label={t("yourBranch")} hint={t("yourBranchHint")} value={doc.target_branch ?? ""} onChange={(e) => set({ target_branch: e.target.value || null })}>

@@ -261,6 +261,7 @@ class GraphState(TypedDict, total=False):
     split_requested: dict[str, Any] | None
     split_output: dict[str, Any] | None
     split_children: list[dict[str, Any]] | None
+    stronger: bool                      # autofix.py: the writers go on with their stronger model
 
 
 def initial_state(
@@ -917,7 +918,7 @@ def _harness(deps: GraphDeps, state: Mapping[str, Any], key: str) -> Harness:
     settings = deps.roles[key]
     if settings.access is Access.WRITE:
         after = int(getattr(settings, "escalate_after", 2))
-        if int(state.get("rejections") or 0) >= after:
+        if int(state.get("rejections") or 0) >= after or state.get("stronger"):
             stronger = deps.escalated_harness_for(key)
             if stronger is not None:
                 return stronger
@@ -1673,6 +1674,25 @@ DIAGNOSIS_TURNS = 24
 DIAGNOSIS_TIMEOUT_S = 600
 
 
+def _ways_on(deps: GraphDeps, state: Mapping[str, Any], flow: Flow, kind: str, resume_to: str) -> dict[str, Any]:
+    """For autofix.py: the tree, to tell whether a repair moved the ticket, and which other ways of working are left."""
+    try:
+        ws = _ws(state)
+        tree, empty = deps.workspace.snapshot(ws), not deps.workspace.diff(ws, max_chars=1000).files
+    except WorkspaceError:
+        return {}
+    stuck = resume_to in flow.writers and kind not in ("checks_blocked", "check_unavailable")
+    after = int(getattr(deps.roles[resume_to], "escalate_after", 2)) if stuck else 0
+    return {
+        "tree": tree,
+        "stronger": stuck and not state.get("stronger") and int(state.get("rejections") or 0) < after
+        and deps.escalated_harness_for(resume_to) is not None,
+        # Subtickets start from the integration branch: what is already written would stay behind.
+        "split": stuck and empty and flow.kind == "work" and flow.roles.get(flow.entry) == "lead"
+        and int(state.get("depth") or 0) < int(deps.limits.split_depth),
+    }
+
+
 def _diagnose_node(deps: GraphDeps, state: GraphState, flow: Flow) -> dict[str, Any]:
     """An agent that only reads says why the ticket stopped. Once per stop; it never applies anything."""
     ask = dict(state.get("ask") or {})
@@ -1683,7 +1703,9 @@ def _diagnose_node(deps: GraphDeps, state: GraphState, flow: Flow) -> dict[str, 
 
     def end(**found: Any) -> dict[str, Any]:
         return {
-            "ask": {**ask, "context": {**context, "given": given, "changes": given, **found}},
+            "ask": {**ask, "context": {
+                **context, "given": given, "changes": given, "auto": _ways_on(deps, state, flow, kind, resume_to), **found,
+            }},
             "resume_to": state.get("resume_to"), "last": {"node": "diagnose", "kind": kind},
         }
 
@@ -2589,7 +2611,16 @@ def _ask_node(deps: GraphDeps, state: GraphState, flow: Flow) -> dict[str, Any]:
         changes = {str(c["kind"]): c for c in context.get("changes") or [] if str(c["kind"]) not in (skip or ())}
         if "close" in changes:
             return _already_done(deps, state, context)
+        how = answer.get("how") if isinstance(answer, Mapping) else None
+        if how == "split":
+            return {
+                "ask": None, "resume_to": flow.entry, "last": {"node": "ask", "kind": "fixed"},
+                "plan_guidance": [*(state.get("plan_guidance") or []), _TOO_BIG],
+                "round_limit": int(state.get("round") or 0) + _rounds(deps, flow),
+            }
         fixed, resume_to, text = _fixed(flow, state, kind, changes, context, resume_to, refreshed=skip is not None)
+        if how == "stronger":
+            fixed = {**fixed, "stronger": True}
         ours = deps.rescue.checks if deps.rescue is not None else None
         if skip is not None and "checks" not in changes and ours is not None and ours != list(state.get("checks") or []):
             fixed = {**fixed, "checks": list(ours), "checks_proposed": True}
@@ -2663,6 +2694,12 @@ def _ask_node(deps: GraphDeps, state: GraphState, flow: Flow) -> dict[str, Any]:
         updates["notes"] = notes
         updates["invalid"] = invalid
     return updates
+
+
+_TOO_BIG = (
+    "The agent that writes the code stopped several times on this ticket and left no file changed. It is too much for "
+    "one agent: split it into smaller tickets."
+)
 
 
 def _told_at_the_start(flow: Flow, state: Mapping[str, Any], text: str) -> dict[str, Any]:

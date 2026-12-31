@@ -2270,7 +2270,8 @@
             "run_model",
             "turn_continued",
             "split",
-            "split_requested"
+            "split_requested",
+            "auto_fix"
           ],
           "title": "Kind",
           "type": "string"
@@ -4911,6 +4912,7 @@
             "ticket_needs_you",
             "ticket_failed",
             "ticket_split",
+            "ticket_fixing",
             "providers_unavailable",
             "project_paused",
             "merge_ready"
@@ -5789,6 +5791,15 @@
           "default": null,
           "title": "Network"
         },
+        "on_stop": {
+          "default": "ask",
+          "enum": [
+            "ask",
+            "fix"
+          ],
+          "title": "On Stop",
+          "type": "string"
+        },
         "pipeline": {
           "pattern": "^[a-z][a-z0-9-]{0,31}$",
           "title": "Pipeline",
@@ -5923,6 +5934,15 @@
           ],
           "default": null,
           "title": "Network"
+        },
+        "on_stop": {
+          "default": "ask",
+          "enum": [
+            "ask",
+            "fix"
+          ],
+          "title": "On Stop",
+          "type": "string"
         },
         "pipeline": {
           "pattern": "^[a-z][a-z0-9-]{0,31}$",
@@ -7133,6 +7153,57 @@
         "action"
       ],
       "title": "ReloadEventData",
+      "type": "object"
+    },
+    "Repair": {
+      "additionalProperties": false,
+      "description": "What the service did by itself with a stop.",
+      "properties": {
+        "at": {
+          "pattern": "^\\d{4}-\\d{2}-\\d{2}T\\d{2}:\\d{2}:\\d{2}(?:\\.\\d{6})?(?:\\+00:00|Z)$",
+          "title": "At",
+          "type": "string"
+        },
+        "did": {
+          "items": {
+            "type": "string"
+          },
+          "title": "Did",
+          "type": "array"
+        },
+        "kind": {
+          "title": "Kind",
+          "type": "string"
+        },
+        "step": {
+          "enum": [
+            "look",
+            "fix",
+            "stronger",
+            "split",
+            "failed"
+          ],
+          "title": "Step",
+          "type": "string"
+        },
+        "what": {
+          "title": "What",
+          "type": "string"
+        },
+        "why": {
+          "title": "Why",
+          "type": "string"
+        }
+      },
+      "required": [
+        "at",
+        "step",
+        "kind",
+        "what",
+        "why",
+        "did"
+      ],
+      "title": "Repair",
       "type": "object"
     },
     "RepoErrorData": {
@@ -8457,6 +8528,25 @@
     "Ticket": {
       "additionalProperties": false,
       "properties": {
+        "asks": {
+          "anyOf": [
+            {
+              "enum": [
+                "person",
+                "permission",
+                "budget",
+                "tries",
+                "nothing"
+              ],
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Asks"
+        },
         "assumptions": {
           "items": {
             "type": "string"
@@ -8624,6 +8714,13 @@
           "default": null,
           "title": "Question Kind"
         },
+        "repairs": {
+          "items": {
+            "$ref": "#/$defs/Repair"
+          },
+          "title": "Repairs",
+          "type": "array"
+        },
         "result": {
           "anyOf": [
             {
@@ -8709,7 +8806,8 @@
         "checks",
         "changes",
         "generation",
-        "attempts"
+        "attempts",
+        "repairs"
       ],
       "title": "Ticket",
       "type": "object"
@@ -9460,6 +9558,25 @@
     "TicketCreateResult": {
       "additionalProperties": false,
       "properties": {
+        "asks": {
+          "anyOf": [
+            {
+              "enum": [
+                "person",
+                "permission",
+                "budget",
+                "tries",
+                "nothing"
+              ],
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Asks"
+        },
         "assumptions": {
           "items": {
             "type": "string"
@@ -9627,6 +9744,13 @@
           "default": null,
           "title": "Question Kind"
         },
+        "repairs": {
+          "items": {
+            "$ref": "#/$defs/Repair"
+          },
+          "title": "Repairs",
+          "type": "array"
+        },
         "result": {
           "anyOf": [
             {
@@ -9712,7 +9836,8 @@
         "checks",
         "changes",
         "generation",
-        "attempts"
+        "attempts",
+        "repairs"
       ],
       "title": "TicketCreateResult",
       "type": "object"
@@ -11624,6 +11749,25 @@
     "TicketUpdateResult": {
       "additionalProperties": false,
       "properties": {
+        "asks": {
+          "anyOf": [
+            {
+              "enum": [
+                "person",
+                "permission",
+                "budget",
+                "tries",
+                "nothing"
+              ],
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Asks"
+        },
         "assumptions": {
           "items": {
             "type": "string"
@@ -11791,6 +11935,13 @@
           "default": null,
           "title": "Question Kind"
         },
+        "repairs": {
+          "items": {
+            "$ref": "#/$defs/Repair"
+          },
+          "title": "Repairs",
+          "type": "array"
+        },
         "result": {
           "anyOf": [
             {
@@ -11876,7 +12027,8 @@
         "checks",
         "changes",
         "generation",
-        "attempts"
+        "attempts",
+        "repairs"
       ],
       "title": "TicketUpdateResult",
       "type": "object"

@@ -10,6 +10,7 @@ import { Icon } from "../../ui/Icon";
 import { RoleIcon } from "../../ui/RoleIcon";
 import { Confirm, ErrorNote } from "../../ui/kit-extra";
 import { ModelText } from "../../ui/ModelText";
+import { AsksWhy } from "./Repairs";
 import { Stop } from "./Stop";
 import { readStop } from "./stopInfo";
 
@@ -74,6 +75,7 @@ function Question({ ticket, slot }: { ticket: Ticket; slot: Slot | undefined }) 
       <RoleIcon role={slot?.agent?.role ?? "lead"} size={56} pose="calling" />
       <div className="grow stack">
         <h2>{known?.title ?? (slot ? t("needsYouAsk", { name: slot.label }) : t("needsYouFactoryAsk"))}</h2>
+        <AsksWhy ticket={ticket} />
         {warning && <div className="notice notice-bad" role="alert"><Icon name="warn" /><span className="grow wrap-anywhere selectable">{visible(backendText(warning))}</span></div>}
         {known ? <><Stop ticket={ticket} help={known.help} /><details><summary>{t("seeDetails")}</summary><pre className="well wrap-anywhere" style={{ whiteSpace: "pre-wrap", marginTop: 8 }}>{visible(typeof ctx.output === "string" && ctx.output ? `${question}\n\n${ctx.output}` : question)}</pre></details></> : <ModelText>{question}</ModelText>}
         {merge && <div className="well stack" style={{ gap: 6 }}>

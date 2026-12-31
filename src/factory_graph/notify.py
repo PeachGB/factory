@@ -100,15 +100,23 @@ def build_notice(
     event: Any,
     queue: Any,
     project_name: Callable[[str], str] | Mapping[str, str] | None = None,
+    calls: Callable[[Any, Any], bool] | None = None,
 ) -> Notice | None:
+    """`calls`: whether a stop needs the user, or the service repairs it by itself."""
     kind = getattr(event, "kind", "")
     data = getattr(event, "data", None)
     data = data if isinstance(data, dict) else {}
     ticket_id = getattr(event, "ticket_id", None)
     project_id = getattr(event, "project_id", None)
 
-    if kind in ("done", "needs_you", "failed", "split"):
+    if kind == "auto_fix" and data.get("step") == "look":
+        return None                 # only another look at the reason: nothing was decided
+    if kind in ("done", "needs_you", "failed", "split", "auto_fix"):
         ticket = queue.get(ticket_id) if ticket_id is not None else None
+        if kind == "needs_you" and calls is not None and ticket is not None and not calls(
+            ticket, (data.get("question") or {}).get("interrupt_id"),
+        ):
+            return None
         if ticket is not None:
             title = ticket.title
             project_id = project_id or ticket.project_id
@@ -129,6 +137,9 @@ def build_notice(
                 code, level = "providers_unavailable", "error"
             else:
                 code, level = "ticket_needs_you", "attention"
+        elif kind == "auto_fix":
+            failed = data.get("step") == "failed"
+            code, level = ("ticket_needs_you", "attention") if failed else ("ticket_fixing", "info")
         elif kind == "split":
             code, level = "ticket_split", "info"
         else:
@@ -231,6 +242,8 @@ def notice_body(code: str, title: str, project: str = "", lang: str = "es") -> s
             return f"“{title}” failed"
         if code == "ticket_split":
             return f"“{title}” was split into subtickets"
+        if code == "ticket_fixing":
+            return f"“{title}” got stuck and is being repaired. You do not have to do anything"
         if code == "providers_unavailable":
             return f"“{title}” is waiting for a provider"
         if code == "project_paused":
@@ -246,6 +259,8 @@ def notice_body(code: str, title: str, project: str = "", lang: str = "es") -> s
         return f"«{title}» falló"
     if code == "ticket_split":
         return f"«{title}» se partió en subtickets"
+    if code == "ticket_fixing":
+        return f"«{title}» se trabó y se está arreglando solo. No tenés que hacer nada"
     if code == "providers_unavailable":
         return f"«{title}» espera por un proveedor"
     if code == "project_paused":
@@ -316,6 +331,7 @@ class NoticePump:
         on_change: Callable[[], None] | None = None,
         env: Mapping[str, str] | None = None,
         language_provider: Callable[[], str] | None = None,
+        calls: Callable[[Any, Any], bool] | None = None,
     ) -> None:
         self.queue = queue
         self.events = events
@@ -326,6 +342,7 @@ class NoticePump:
         self._on_change = on_change
         self._env = env
         self._language_provider = language_provider
+        self._calls = calls
         self._closed = False
 
     def _notify_enabled(self) -> bool:
@@ -396,7 +413,7 @@ class NoticePump:
                         self._on_change()
                     except Exception:
                         pass
-                notice = build_notice(source, self.queue, self._project_name)
+                notice = build_notice(source, self.queue, self._project_name, self._calls)
                 if notice is None:
                     continue
                 notice.data["language"] = self._language()

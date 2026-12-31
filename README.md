@@ -158,6 +158,14 @@ its context without changing a file, another agent looks at what happened and ch
 tell the first agent what to do instead, or stop the ticket and ask you. It only reads, changes nothing, and looks at
 most twice per run. A command that keeps retrying downloads without network is ended without asking anyone.
 
+**When a ticket gets stuck** an agent finds out why. In the project's settings, "When a ticket gets stuck" says what
+follows: ask you (the default), or repair it. With the second one the factory applies the proposal by itself when it
+allows nothing new: better instructions, more time for the checks (up to 2 h), the packages the project already
+declares, or closing what was already done. If the ticket does not move, it goes on with the agent's stronger model,
+then asks for smaller tickets. It asks you when only you can decide, to change the checks, to give access to a
+folder, to install a package that the ticket added, after 3 repairs, or after `limits.auto_input_tokens`. Your answer
+starts both counts again. The ticket keeps what happened, why, and what was done each time.
+
 **Claude with an API key** is opt-in, so that a subscription limit never starts billing a key by surprise:
 
 ```toml
@@ -410,6 +418,7 @@ The main limits and turn settings:
 | `limits.subtickets_per_split` | 4 | subtickets one split may queue |
 | `limits.split_depth` | 2 | nested splits below the root (root 0 → children 1 → grandchildren 2) |
 | `harness.max_turn_continuations` | 2 | handoff continuations for a run that hits its turn limit; `0` asks at once |
+| `limits.auto_input_tokens` | 30000000 | input tokens a ticket may use before the factory asks instead of repairing it once more; looked at each time it stops; `0`: no limit |
 | `harness.watch_after_s` | 300 | seconds one command of an agent that writes may run before another agent, which only reads, looks at it; `0` turns this off |
 | `sandbox.agent_command_timeout_s` | 900 | seconds one command of an agent may take; the project's checks keep their own limit. Only in `config.toml` |
 | `providers.NAME.request_timeout_s` | 600 | seconds one request to a native provider may take, retries included, before the next model takes over. Only in `config.toml` |

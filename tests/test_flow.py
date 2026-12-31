@@ -537,3 +537,30 @@ def test_chat_stop_kills_the_real_claude_model_process(tmp_path: Path) -> None:
         flow.until(lambda: not _process_alive(model_pid), "the model process to be killed", timeout=10)
     finally:
         flow.stop()
+
+
+def test_a_project_that_repairs_itself_only_calls_when_nothing_else_is_left(flow: Flow) -> None:
+    project = flow.project(mode="auto", on_stop="fix")
+    stuck = flow.ticket(project, "Uno [fail]")
+
+    def asks() -> dict[str, Any] | None:
+        ticket = flow("ticket.get", id=stuck)["ticket"]
+        return ticket if ticket["state"] == "needs_you" and ticket["asks"] else None
+
+    ticket = flow.until(asks, "the user to be asked", 120)
+    steps = [r["step"] for r in ticket["repairs"]]
+    assert ticket["asks"] == "tries" and steps == ["fix", "stronger", "split"]
+    assert all(r["what"] and r["why"] and r["did"] is not None for r in ticket["repairs"])
+    with sqlite3.connect(flow.state / "queue.db") as db:
+        codes = [json.loads(row[0])["code"] for row in db.execute(
+            "SELECT data FROM events WHERE kind = 'notice' AND ticket_id = ? ORDER BY seq", (stuck,))]
+    assert codes == ["ticket_fixing"] * len(steps) + ["ticket_needs_you"]
+
+
+def test_checks_are_never_replaced_without_the_user(flow: Flow) -> None:
+    project = flow.project(mode="auto", on_stop="fix", checks=["sleep 30 # [faster]"], check_timeout_s=10)
+    ticket = flow.reach(flow.ticket(project, "Uno"), "needs_you")
+    time.sleep(1)
+    assert flow("ticket.get", id=ticket["id"])["ticket"]["state"] == "needs_you"
+    assert ticket["asks"] == "permission" and ticket["repairs"] == []
+    assert flow("project.list")["projects"][0]["doc"]["checks"] == ["sleep 30 # [faster]"]

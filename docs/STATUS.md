@@ -194,6 +194,13 @@ App and service:
   tight and stay unscaled. `FACTORY_TEST_WAIT_SCALE` is an opt-in (default 1.0) covering only five short waits and
   stays off for acceptance runs.
 
+Repairs without a press (`autofix.py`):
+- The token limit is looked at when a ticket stops, not while an agent works, and counts `input_tokens` as each harness reports them:
+  the native one includes what came from the cache, Claude's does not.
+- A ticket that adds a package always asks, even for a well-known one.
+- The chat cannot change `on_stop`.
+- `workspace_error`, `merge_stuck` and `integrate_error` get one look and one new try; no agent can repair a repository.
+
 Stuck agents:
 - The diff of a running ticket does not show what a command writes until that command ends, and is not refreshed while a repository
   exists inside the worktree.

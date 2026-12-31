@@ -509,6 +509,7 @@ class Service:
                 on_change=scheduler.kick,
                 env=self._env,
                 language_provider=lambda: language_module.read_language(context.config_dir, self._env),
+                calls=context.stops.calls,
             )
             self._pump = pump
             self._install_signals()
