@@ -158,6 +158,9 @@ its context without changing a file, another agent looks at what happened and ch
 tell the first agent what to do instead, or stop the ticket and ask you. It only reads, changes nothing, and looks at
 most twice per run. A command that keeps retrying downloads without network is ended without asking anyone.
 
+**A ticket that is too big** is split by the lead. The builder can say so too, once it has read the code and before it
+changes a file: the ticket goes back to the lead, who splits it or plans it again. It happens once per ticket at most.
+
 **When a ticket gets stuck** an agent finds out why. In the project's settings, "When a ticket gets stuck" says what
 follows: ask you (the default), or repair it. With the second one the factory applies the proposal by itself when it
 allows nothing new: better instructions, more time for the checks (up to 2 h), the packages the project already

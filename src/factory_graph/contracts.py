@@ -204,12 +204,18 @@ class Verdict(_Strict):
         return self.verdict == "accept" and not any(f.severity in ("blocker", "major") for f in self.findings)
 
 
+class TooBig(_Strict):
+    why: str = Field(min_length=1, max_length=2000)
+    parts: list[str] = Field(default_factory=list, max_length=8)
+
+
 class Report(_Strict):
     summary: str = Field(min_length=1)
     files_changed: list[str]
     checks_run: list[str]
     risks: list[str]
     follow_ups: list[FollowUp] = Field(default_factory=list, max_length=5)
+    too_big: TooBig | None = None       # only from an agent that writes code, before it changes a file
 
 
 class PreflightQuestion(_Strict):

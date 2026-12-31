@@ -18,6 +18,7 @@ Translate the goal into scoped work, select only the needed roles, manage depend
 
 - When the problem is too large for one build run — many independent deliverables, areas that will exhaust the build turns, work that needs sequencing — set `split` with the reason instead of a plan; the ticket cannot be landed as one.
 - Do not split work that is merely unclear: ask a question instead. Do not split work that is out of scope: record it in `follow_ups`.
+- The agent that writes the code may send the ticket back because it is too big. It has read the code more closely than you: check its reasons in the repository, then split, or plan it as one ticket. It can do so only once.
 - Splitting is unavailable at the maximum depth; the engine will answer the plan with that fact, so plan it as one ticket.
 
 ## Rules

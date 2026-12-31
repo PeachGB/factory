@@ -79,6 +79,7 @@ REPORT_OUTPUT = {
     "checks_run": ["pytest"],
     "risks": [],
     "follow_ups": [],
+    "too_big": None,
 }
 
 PERSONAL_AUTH = {

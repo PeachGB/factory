@@ -194,6 +194,13 @@ App and service:
   tight and stay unscaled. `FACTORY_TEST_WAIT_SCALE` is an opt-in (default 1.0) covering only five short waits and
   stays off for acceptance runs.
 
+Checks of this repository inside the factory's sandbox:
+- Tests that start a sandbox of their own cannot run there, and `test_cancel_job_kills_the_child_model_process` fails one time in
+  four there and never outside (36 runs each); the reason is not known. The checks of the project leave them out: run `make test` outside.
+
+A ticket that is too big:
+- A builder that notices it with much already written goes on: nothing hands written code over to subtickets.
+
 Repairs without a press (`autofix.py`):
 - The token limit is looked at when a ticket stops, not while an agent works, and counts `input_tokens` as each harness reports them:
   the native one includes what came from the cache, Claude's does not.

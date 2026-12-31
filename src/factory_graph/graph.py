@@ -261,6 +261,7 @@ class GraphState(TypedDict, total=False):
     split_requested: dict[str, Any] | None
     split_output: dict[str, Any] | None
     split_children: list[dict[str, Any]] | None
+    too_big: dict[str, Any] | None      # why an agent that writes code sent the ticket back to the lead; once
     stronger: bool                      # autofix.py: the writers go on with their stronger model
 
 
@@ -1160,6 +1161,7 @@ def _plan_node(deps: GraphDeps, flow: Flow, state: GraphState) -> dict[str, Any]
         _ticket_text(state)
         + "\n\n"
         + guidance_block
+        + _too_big_text(deps, state)
         + _join_notes(state, "lead", "Notes")
         + "Produce a plan. Ask a question only when a human decision is required first."
     )
@@ -1478,6 +1480,36 @@ def _run_report(
     }
 
 
+def _can_split(deps: GraphDeps, state: Mapping[str, Any]) -> bool:
+    return int(state.get("depth") or 0) < int(deps.limits.split_depth)
+
+
+def _too_big_text(deps: GraphDeps, state: Mapping[str, Any]) -> str:
+    said = state.get("too_big")
+    if not said:
+        return ""
+    parts = "".join(f"\n- {part}" for part in said.get("parts") or [])
+    return (
+        "The agent that writes the code read the repository with your earlier plan and says that the ticket is too big "
+        f"for one agent. No file was changed. It is its opinion; you decide.\nWhy: {said.get('why')}\n"
+        + (f"Parts it sees:{parts}\n" if parts else "")
+        + ("Set `split` if you agree. If you do not, plan it as one ticket and say in `build_task` where to start; it "
+           "cannot send the ticket back again.\n\n" if _can_split(deps, state) else
+           "This ticket cannot be split any further: plan it as one ticket and say in `build_task` in which order to "
+           "do it.\n\n")
+    )
+
+
+def _sent_back(deps: GraphDeps, flow: Flow, state: Mapping[str, Any], report: Mapping[str, Any]) -> bool:
+    """Whether the lead has to look again at a ticket that is too big. Subtickets start from the integration branch,
+    so never when something is already written."""
+    return bool(
+        report.get("too_big") and not state.get("too_big")
+        and flow.kind == "work" and flow.roles.get(flow.entry) == "lead"
+        and not deps.workspace.diff(_ws(state), max_chars=1000).files
+    )
+
+
 def _build_task(deps: GraphDeps, flow: Flow, state: GraphState, key: str) -> str:
     plan = state.get("plan") or {}
     return (
@@ -1489,6 +1521,8 @@ def _build_task(deps: GraphDeps, flow: Flow, state: GraphState, key: str) -> str
         + _reports_text(state, flow.pre_reports, "Reports from product, architect and design")
         + _feedback_text(state, "Feedback from earlier rounds")
         + _join_notes(state, key, "Notes")
+        + ("The lead knows that you found this ticket too big, and decided that it is done as one: do not set `too_big` "
+           "again.\n\n" if state.get("too_big") else "")
         + "Check git_diff first; the worktree may hold partial work. Do not redo finished work. "
         "Do not commit; make the changes in the worktree."
     )
@@ -1545,6 +1579,9 @@ def _build_node(
     if _stepwise(deps):
         # Whoever judges the merge has to know what was dropped, and why.
         base_updates["reports"] = {**base_updates["reports"], key: {"tree": None, "report": report}}
+    if _sent_back(deps, flow, state, report):
+        # Nothing was built: the round is not spent.
+        base_updates.update(too_big=dict(report["too_big"]), redirect=flow.entry, round=new_round - 1)
     return {
         **base_updates,
         "builder_report": report,
@@ -1689,7 +1726,7 @@ def _ways_on(deps: GraphDeps, state: Mapping[str, Any], flow: Flow, kind: str, r
         and deps.escalated_harness_for(resume_to) is not None,
         # Subtickets start from the integration branch: what is already written would stay behind.
         "split": stuck and empty and flow.kind == "work" and flow.roles.get(flow.entry) == "lead"
-        and int(state.get("depth") or 0) < int(deps.limits.split_depth),
+        and _can_split(deps, state),
     }
 
 
