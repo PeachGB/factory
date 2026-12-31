@@ -67,7 +67,7 @@ _LIMIT_KEYS = {
     "max_diff_chars", "crash_claims", "limit_waits",
     "subtickets_per_split", "split_depth",
 }
-_HARNESS_KEYS = {"max_handovers", "limit_cooldown_s", "max_turn_continuations"}
+_HARNESS_KEYS = {"max_handovers", "limit_cooldown_s", "max_turn_continuations", "watch_after_s"}
 _SERVICE_KEYS = {"max_parallel", "event_days", "notify"}
 _PIPELINE_KEYS = {"work", "research", "merge", "subdivide"}
 
@@ -118,6 +118,7 @@ class HarnessConfig:
     max_handovers: int = 2
     limit_cooldown_s: int = 600
     max_turn_continuations: int = 2
+    watch_after_s: int = 300
 
 
 @dataclass(frozen=True)
@@ -594,6 +595,9 @@ def _parse_harness(value: Any) -> HarnessConfig:
         max_handovers=max_handovers,
         limit_cooldown_s=cooldown,
         max_turn_continuations=max_turn_continuations,
+        watch_after_s=_expect_int(
+            _require_key(table, "watch_after_s", "harness"), "harness.watch_after_s", minimum=0,
+        ),
     )
 
 
@@ -1058,6 +1062,10 @@ def _prompt_text(name: str) -> str:
 
 def load_contract() -> str:
     return _prompt_text("contract")
+
+
+def advice_prompt() -> str:
+    return load_contract().rstrip() + "\n\n" + _prompt_text("advise").lstrip()
 
 
 def load_prompt(role: str) -> str:

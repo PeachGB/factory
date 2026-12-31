@@ -153,6 +153,11 @@ If waiting cannot help (no login, no key, unknown model) it asks at once: sign i
 restart the worker and answer. When a run reaches its turn limit, it continues in the same session with a handoff
 up to `harness.max_turn_continuations` times (2 by default); `0` asks on the first turn limit.
 
+An agent that writes is watched while it works. When one of its commands runs for more than 5 minutes, or it fills
+its context without changing a file, another agent looks at what happened and chooses: wait, end that command and
+tell the first agent what to do instead, or stop the ticket and ask you. It only reads, changes nothing, and looks at
+most twice per run. A command that keeps retrying downloads without network is ended without asking anyone.
+
 **Claude with an API key** is opt-in, so that a subscription limit never starts billing a key by surprise:
 
 ```toml
@@ -405,6 +410,7 @@ The main limits and turn settings:
 | `limits.subtickets_per_split` | 4 | subtickets one split may queue |
 | `limits.split_depth` | 2 | nested splits below the root (root 0 → children 1 → grandchildren 2) |
 | `harness.max_turn_continuations` | 2 | handoff continuations for a run that hits its turn limit; `0` asks at once |
+| `harness.watch_after_s` | 300 | seconds one command of an agent that writes may run before another agent, which only reads, looks at it; `0` turns this off |
 | `sandbox.agent_command_timeout_s` | 900 | seconds one command of an agent may take; the project's checks keep their own limit. Only in `config.toml` |
 | `providers.NAME.request_timeout_s` | 600 | seconds one request to a native provider may take, retries included, before the next model takes over. Only in `config.toml` |
 

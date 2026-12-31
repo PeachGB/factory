@@ -145,6 +145,7 @@ def test_defaults_shape_roles_providers_and_new_settings(tmp_path: Path) -> None
     assert cfg.harness.max_handovers == 2
     assert cfg.harness.limit_cooldown_s == 600
     assert cfg.harness.max_turn_continuations == 2
+    assert cfg.harness.watch_after_s == 300
     assert not hasattr(cfg.harness, "default")
 
     assert cfg.sandbox.mode == "required"
@@ -714,7 +715,7 @@ def test_owned_files_have_no_forbidden_references() -> None:
     }
     extra_agents = {"researcher", "resolver", "merge-tester", "merge-reviewer"}
     assert prompt_names == {
-        "contract.md", "diagnose.md", *[f"{role}.md" for role in ROLE_OUTPUTS], *[f"{name}.md" for name in extra_agents],
+        "contract.md", "diagnose.md", "advise.md", *[f"{role}.md" for role in ROLE_OUTPUTS], *[f"{name}.md" for name in extra_agents],
     }
 
 

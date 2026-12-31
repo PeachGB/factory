@@ -83,6 +83,7 @@ session_header = "x-opencode-session"   # required by OpenCode Go
 [harness]
 max_handovers = 2
 limit_cooldown_s = 600      # also how long a ticket waits when every provider is down
+watch_after_s = 300         # a command of a writing role that runs longer is looked at by a reading one; 0: never
 
 [harnesses]                 # name -> "module:factory"; a new harness is one module + one line
 native = "factory_graph.harness.native:create"

@@ -14,6 +14,7 @@ from typing import Any, Protocol
 
 from ..contracts import (
     Access,
+    Advice,
     Capabilities,
     HarnessDeps,
     ModelRef,
@@ -66,6 +67,7 @@ class ToolOutcome:
     is_error: bool = False
     finished: dict[str, Any] | None = None
     note: str | None = None
+    stop: str | None = None         # why the whole run has to end here; a person is asked
 
 
 class ToolBox(Protocol):
@@ -121,6 +123,14 @@ def _no_tree(cwd: Path) -> str | None:
     return None
 
 
+def _no_advice(request: RoleRequest, done: str) -> Advice | None:
+    return None
+
+
+def stopped_text(reason: str) -> str:
+    return f"stopped by the factory while it was working: {reason}"
+
+
 class _UnavailableClient:
     def __init__(self, reason: str, *, permanent: bool = True) -> None:
         self.reason = reason
@@ -155,6 +165,7 @@ class NativeHarness:
         progress: Callable[[Progress], None] | None = None,
         request_timeout_s: float = REQUEST_TIMEOUT_S,
         tree: Callable[[Path], str | None] = _no_tree,
+        advise: Callable[[RoleRequest, str], Advice | None] = _no_advice,
     ) -> None:
         self.client_for = client_for
         self.toolbox_for = toolbox_for
@@ -166,6 +177,7 @@ class NativeHarness:
         self.progress_hook: Callable[[Progress], None] = progress or _no_progress
         self.request_timeout_s = request_timeout_s
         self.tree = tree
+        self.advise = advise
 
     def capabilities(self) -> Capabilities:
         return Capabilities(
@@ -512,15 +524,21 @@ class NativeHarness:
                 error=f"no progress: the context filled up {idle} times and the agent has not changed any file; "
                       "it only read and searched",
             )
-        self._start_segment(state, request, reason, idle=idle)
+        advice = self.advise(request, "\n".join(self._already_seen(state))) if idle == 1 else None
+        if advice is not None and advice.decision == "ask":
+            return self._finish(path, state, request, Status.FAILED, error=stopped_text(advice.summary))
+        self._start_segment(
+            state, request, reason, idle=idle, guidance=advice.guidance if advice is not None else None,
+        )
         self._persist(path, state)
         return None
 
     def _start_segment(
         self, state: dict[str, Any], request: RoleRequest, reason: str, *, idle: int = 0,
+        guidance: str | None = None,
     ) -> None:
         state["pending"] = None
-        task = self._handoff_task(state, reason, idle)
+        task = self._handoff_task(state, reason, idle, guidance)
         state["segments"].append({
             "provider": request.model.provider,
             "model": request.model.model,
@@ -544,13 +562,9 @@ class NativeHarness:
         excerpts = [item for item in state.get("excerpts") or [] if item["what"] != what]
         state["excerpts"] = [*excerpts, {"what": what, "text": _excerpt(text)}][-MAX_EXCERPTS:]
 
-    def _handoff_task(self, state: dict[str, Any], reason: str, idle: int = 0) -> str:
-        lines = [
-            state["task"],
-            "",
-            f"New segment handoff ({self.redact(reason)}). Earlier history is not included.",
-            "Work already done:",
-        ]
+    @staticmethod
+    def _already_seen(state: Mapping[str, Any]) -> list[str]:
+        lines = ["Work already done:"]
         notes = state.get("notes") or []
         if notes:
             lines.extend(f"- {note}" for note in notes[-200:])
@@ -579,6 +593,17 @@ class NativeHarness:
             lines.append(
                 "Do not explore the project again. Read again only the part you need for your next step."
             )
+        return lines
+
+    def _handoff_task(
+        self, state: dict[str, Any], reason: str, idle: int = 0, guidance: str | None = None,
+    ) -> str:
+        lines = [
+            state["task"],
+            "",
+            f"New segment handoff ({self.redact(reason)}). Earlier history is not included.",
+            *self._already_seen(state),
+        ]
         if idle:
             lines.append(
                 "You have not changed any file yet, and your context is already used up"
@@ -588,6 +613,8 @@ class NativeHarness:
                 + (" If it fills up again without a changed file, the run is stopped."
                    if idle == MAX_IDLE_COMPACTIONS - 1 else "")
             )
+        if guidance:
+            lines.append(f"Another agent looked at your work so far and suggests: {self.redact(guidance)}")
         lines.append("check git_diff first; do not redo finished work")
         return "\n".join(lines)
 
@@ -666,6 +693,8 @@ class NativeHarness:
                 ),
             }
             self._persist(path, state)
+            if outcome.stop:
+                return self._finish(path, state, request, Status.FAILED, error=stopped_text(outcome.stop))
 
         tool_results: list[dict[str, Any]] = []
         finished_output: dict[str, Any] | None = None
@@ -951,4 +980,5 @@ def create(provider: str, settings: Mapping[str, Any], deps: HarnessDeps) -> Nat
         progress=deps.progress,
         request_timeout_s=request_timeout_s,
         tree=deps.tree,
+        advise=deps.watch.idle if deps.watch is not None else _no_advice,
     )

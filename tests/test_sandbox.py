@@ -283,7 +283,7 @@ def test_argv_matches_run_argv_in_both_modes(tmp_path, monkeypatch):
     seen: list[list[str]] = []
 
     def fake_run(argv, *, env, cwd=None, timeout_s, max_output=1_000_000,
-                 merge_stderr=False, stdin=None):
+                 merge_stderr=False, stdin=None, on_stdout=None):
         seen.append(list(argv))
         if "--help" in argv:
             return ProcResult(

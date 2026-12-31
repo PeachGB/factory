@@ -33,6 +33,7 @@ class Output(StrEnum):
     PREFLIGHT = "preflight"
     DIAGNOSIS = "diagnosis"
     SPLIT = "split"
+    ADVICE = "advice"
 
 
 class Status(StrEnum):
@@ -263,6 +264,13 @@ class Diagnosis(_Strict):
     already_done: bool = False                                     # nothing to change: the project has it
 
 
+class Advice(_Strict):
+    """What to do with an agent that seems stuck while it works. watch.py acts on it."""
+    decision: Literal["wait", "cut", "ask"]
+    summary: str = Field(min_length=1, max_length=600)
+    guidance: str | None = Field(default=None, max_length=2000)    # for the agent that seems stuck
+
+
 class SubticketSpec(_Strict):
     title: str = Field(min_length=1, max_length=200)
     details: str = Field(min_length=1)
@@ -281,6 +289,7 @@ OUTPUT_MODELS: dict[Output, type[_Strict]] = {
     Output.REPLY: Reply,
     Output.PREFLIGHT: Preflight,
     Output.DIAGNOSIS: Diagnosis,
+    Output.ADVICE: Advice,
     Output.SPLIT: Split,
 }
 
@@ -420,6 +429,7 @@ class CommandResult:
 
 class Checks(Protocol):
     def run(self, command: str, cwd: Path, access: Access, timeout_s: int) -> CommandResult: ...
+    # With HarnessDeps.watch, the one of HarnessDeps also takes `on_output`, a function that gets the output as it comes.
 
 
 class FollowUps(Protocol):
@@ -511,6 +521,15 @@ def _no_progress(event: Progress) -> None:
     return None
 
 
+class Watcher(Protocol):
+    """watch.py. For roles that may write; None as the advice means go on."""
+    def command(
+        self, request: RoleRequest, command: str, recent: Sequence[str],
+        run: Callable[[Callable[[bytes], None] | None], CommandResult],
+    ) -> tuple[CommandResult, Advice | None]: ...
+    def idle(self, request: RoleRequest, done: str) -> Advice | None: ...
+
+
 def _no_tree(cwd: Path) -> str | None:
     return None
 
@@ -526,6 +545,7 @@ class HarnessDeps:
     progress: Callable[[Progress], None] = _no_progress
     app_read: Callable[[Mapping[str, Any]], str] | None = None   # only the chat has it: reads the app, never writes
     tree: Callable[[Path], str | None] = _no_tree    # the worktree's content as one id; None when it cannot be told
+    watch: Watcher | None = None             # looks at a write role that seems stuck
 
 
 class HarnessFactory(Protocol):

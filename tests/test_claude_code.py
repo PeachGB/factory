@@ -1,3 +1,4 @@
+import dataclasses
 import json
 import os
 import re
@@ -2286,3 +2287,26 @@ def test_l4_notes_and_error_excerpt_redact_before_cut(tmp_path):
     assert failed.error
     assert secret[:10] not in failed.error
     assert "[REDACTED]" in failed.error
+
+
+def test_a_run_that_needs_a_person_is_stopped_while_claude_works(tmp_path):
+    from factory_graph.contracts import Advice, CommandResult
+
+    class Watch:
+        def command(self, request, command, recent, run):
+            return CommandResult(-9, ""), Advice(decision="ask", summary="Install the packages first")
+
+        def idle(self, request, done):
+            return None
+
+    spec = success_spec()
+    spec["mcp_calls"] = [{"name": "run_command", "arguments": {"command": "pnpm test"}}]
+    spec["sleep_after"] = 30
+    fake = FakeClaude(tmp_path, run=spec)
+    deps, _, _ = make_deps(tmp_path)
+    harness = make_harness(tmp_path, fake, dataclasses.replace(deps, watch=Watch()))
+    started = time.monotonic()
+    result = harness.run(make_request(tmp_path, session_id="stop", access=Access.WRITE, timeout_s=25))
+    assert time.monotonic() - started < 20
+    assert result.status is Status.FAILED
+    assert "Install the packages first" in result.error

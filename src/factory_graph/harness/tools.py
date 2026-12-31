@@ -3,6 +3,8 @@ from __future__ import annotations
 
 import json
 import time
+from collections import deque
+from dataclasses import replace
 from typing import Any, Callable, Literal
 
 from pydantic import BaseModel, ConfigDict, Field, ValidationError
@@ -14,6 +16,7 @@ from ..contracts import (
     HarnessDeps,
     Output,
     OUTPUT_MODELS,
+    Advice,
     Progress,
     RoleRequest,
 )
@@ -36,6 +39,7 @@ _FINISHING: dict[Output, tuple[str, type[BaseModel]]] = {
     Output.REPLY: ("submit_reply", OUTPUT_MODELS[Output.REPLY]),
     Output.PREFLIGHT: ("submit_preflight", OUTPUT_MODELS[Output.PREFLIGHT]),
     Output.DIAGNOSIS: ("submit_diagnosis", OUTPUT_MODELS[Output.DIAGNOSIS]),
+    Output.ADVICE: ("submit_advice", OUTPUT_MODELS[Output.ADVICE]),
     Output.SPLIT: ("submit_split", OUTPUT_MODELS[Output.SPLIT]),
 }
 
@@ -207,6 +211,7 @@ class _ToolBox:
         self._finishing_name, self._finishing_model = _FINISHING[request.output]
         self._changed = False
         self._recorded_at = float("-inf")
+        self._recent: deque[str] = deque(maxlen=15)
 
     def close(self) -> None:
         self._root.close()
@@ -279,6 +284,8 @@ class _ToolBox:
         started = time.monotonic()
         outcome = self._dispatch(name, arguments)
         self._report(name, arguments, outcome, started)
+        if outcome.note:
+            self._recent.append(outcome.note)
         if self._request.access is Access.WRITE and name in _EFFECTS:
             self._changed = True
             self._record_tree()
@@ -464,10 +471,12 @@ class _ToolBox:
         return self._result(f"{header}\n{chunk}", cap_mode="end")
 
     def _handle_run_command(self, args: RunCommandArgs) -> ToolOutcome:
-        result: CommandResult = self._deps.checks.run(
-            args.command, self._request.cwd, self._request.access, self._request.timeout_s,
-        )
+        result, advice = self._run(args.command)
         lines = [f"exit_code: {result.exit_code}"]
+        if advice is not None:
+            lines.append(f"The factory stopped this command before it ended. {advice.summary}")
+            if advice.guidance:
+                lines.append(f"What to do now: {advice.guidance}")
         if result.timed_out:
             lines.append("timed_out: true")
             lines.append(
@@ -487,13 +496,28 @@ class _ToolBox:
             if len(redacted_command) <= 200
             else redacted_command[:200] + "..."
         )
-        state = "timed out" if result.timed_out else f"exit {result.exit_code}"
+        state = (
+            "stopped by the factory" if advice is not None
+            else "timed out" if result.timed_out else f"exit {result.exit_code}"
+        )
         note = f"ran command ({state}): {short_command}"
-        return self._result(
+        outcome = self._result(
             "\n".join(lines),
-            is_error=bool(result.error) or result.timed_out,
+            is_error=bool(result.error) or result.timed_out or advice is not None,
             note=note,
         )
+        if advice is not None and advice.decision == "ask":
+            outcome = replace(outcome, stop=self._deps.redact(advice.summary))
+        return outcome
+
+    def _run(self, command: str) -> tuple[CommandResult, Advice | None]:
+        request, checks, watch = self._request, self._deps.checks, self._deps.watch
+        if watch is None or request.access is not Access.WRITE:
+            return checks.run(command, request.cwd, request.access, request.timeout_s), None
+        return watch.command(request, command, tuple(self._recent), lambda tap: (
+            checks.run(command, request.cwd, request.access, request.timeout_s) if tap is None
+            else checks.run(command, request.cwd, request.access, request.timeout_s, on_output=tap)
+        ))
 
     def _handle_write_file(self, args: WriteFileArgs) -> ToolOutcome:
         self._root.write_file(args.path, args.content)

@@ -198,6 +198,7 @@ class SandboxRunner:
 
     def _run_process(
         self, argv: list[str], *, env: dict[str, str], cwd: Path | None, timeout_s: float,
+        on_output: Callable[[bytes], None] | None = None,
     ) -> CommandResult:
         max_bytes = max(self.max_output_chars * 4, 4096)
         try:
@@ -208,6 +209,7 @@ class SandboxRunner:
                 timeout_s=timeout_s,
                 max_output=max_bytes,
                 merge_stderr=True,
+                on_stdout=on_output,
             )
         except OSError as exc:
             return CommandResult(exit_code=None, output="", error=self._finish_error(f"cannot start command: {exc}"))
@@ -422,8 +424,10 @@ class SandboxRunner:
         cwd: str | Path,
         access: Access,
         timeout_s: float | None = None,
+        on_output: Callable[[bytes], None] | None = None,
     ) -> CommandResult:
-        """Run `/bin/sh -c command` in `cwd`. Never falls back to running unsandboxed."""
+        """Run `/bin/sh -c command` in `cwd`. Never falls back to running unsandboxed. `on_output` gets the output
+        as it comes, not redacted."""
         if access is Access.READ:
             return CommandResult(
                 exit_code=None, output="",
@@ -453,8 +457,8 @@ class SandboxRunner:
             )
         if self.mode == "off":
             return self._run_process(
-                args, env=self._child_env(), cwd=cwd_path, timeout_s=timeout,
+                args, env=self._child_env(), cwd=cwd_path, timeout_s=timeout, on_output=on_output,
             )
         return self._run_process(
-            args, env={"PATH": _HOST_PATH}, cwd=None, timeout_s=timeout,
+            args, env={"PATH": _HOST_PATH}, cwd=None, timeout_s=timeout, on_output=on_output,
         )

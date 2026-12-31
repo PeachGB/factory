@@ -903,7 +903,7 @@ def test_the_diff_of_a_running_ticket_shows_what_its_first_builder_has_written(e
         limits: list[int] = []
         runner = app.checks_for(str(repo))
         real_run = runner.run
-        runner.run = lambda *a: limits.append(a[3]) or real_run(*a)      # type: ignore[method-assign]
+        runner.run = lambda *a, **k: limits.append(a[3]) or real_run(*a, **k)      # type: ignore[method-assign]
         diff = e("ticket.diff", id=ticket.id, offset=0, limit=1000)
         assert diff["files"] == []
         box = create_toolbox(request, app._harness_deps)
@@ -920,4 +920,57 @@ def test_the_diff_of_a_running_ticket_shows_what_its_first_builder_has_written(e
         box.call("write_file", {"path": "more.txt", "content": "x"})
         assert (fixture / ".git").is_dir()
         assert app._harness_tree(Path(ws.path)) is None
+        app.close()
+
+
+@pytest.mark.parametrize("decision", ["cut", "ask"])
+def test_an_agent_that_only_reads_can_end_a_command_that_goes_nowhere(e: Env, decision: str) -> None:
+    from factory_graph import watch
+    from factory_graph.app import App
+    from factory_graph.contracts import Access, ModelRef, Output, RoleRequest, RoleResult, Status
+    from factory_graph.harness.fake import FakeHarness
+    from factory_graph.harness.tools import create_toolbox
+
+    seen: list[tuple[RoleRequest, bool]] = []
+
+    def look(request: RoleRequest) -> RoleResult:
+        seen.append((request, request.cwd.is_dir() and not any(request.cwd.iterdir())))
+        advice = {"decision": decision, "summary": "It waits for a server.", "guidance": None}
+        return RoleResult(status=Status.OK, output=advice, session_id=request.session_id, model="m")
+
+    repo = _new_repo(e.tmp / "web")
+    pid = e.add(repo)["doc"]["id"]
+    ticket = e.q.add("x", repo=str(repo), project_id=pid, start="now")
+    path = e.tmp / "config" / "app.toml"
+    path.write_text('[sandbox]\nmode = "off"\n', encoding="utf-8")
+    config = dataclasses.replace(
+        config_module.load(path, e.env), git=config_module.GitConfig("factory/integration"),
+    )
+    with e.q.claim(ticket.id) as claim:
+        assert claim is not None
+        app = App(config, e.state, harness=FakeHarness({("lead", 0): look}), queue=e.q, env=e.env)
+        ws = app.prepare_workspace(ticket.id, "x", str(repo))
+        key = f"{ticket.id}-g0-build-1-0"
+        app.recorder.run_started(
+            key=key, ticket_id=ticket.id, generation=0, node="build", agent="build", role="build", round=0, tree=None,
+        )
+        request = RoleRequest(
+            ticket_id=ticket.id, role="build", instructions="", task="THE TASK", cwd=Path(ws.path),
+            access=Access.WRITE, output=Output.REPORT, session_id=key, model=ModelRef("p", "m"), timeout_s=60,
+        )
+        app._harness_deps.watch.after_s, app._harness_deps.watch._every_s = 0.5, 0.05
+        box = create_toolbox(request, app._harness_deps)
+        box.call("write_file", {"path": "new.txt", "content": "hello from the builder\n"})
+        outcome = box.call("run_command", {"command": "echo waiting for :3000; sleep 6"})
+        assert "It waits for a server." in outcome.text and "waiting for :3000" in outcome.text
+        assert outcome.stop == ("It waits for a server." if decision == "ask" else None)
+
+        (asked, empty), = seen
+        assert asked.access is Access.READ and asked.output is Output.ADVICE
+        assert empty and asked.cwd != Path(ws.path) and not asked.cwd.exists()
+        assert asked.timeout_s == watch.ADVICE_TIMEOUT_S and "submit_advice" in asked.instructions
+        assert "hello from the builder" in asked.task and "waiting for :3000" in asked.task
+        assert app.plain_dirs == set()
+        runs = [run for run in e("ticket.get", id=ticket.id)["runs"] if run["node"] == "diagnose"]
+        assert [(run["state"], run["output"]["decision"]) for run in runs] == [("ok", decision)]
         app.close()

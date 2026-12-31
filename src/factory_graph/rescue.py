@@ -144,7 +144,7 @@ def plan(root: Path) -> Plan | None:
 
 # --- causes ----------------------------------------------------------------------------------------------
 
-_NO_NETWORK = re.compile(
+NO_NETWORK = re.compile(
     r"temporary failure in name resolution|could not resolve host|name or service not known|getaddrinfo"
     r"|enotfound|eai_again|failed to lookup address|network is unreachable|dial tcp|no such host"
     r"|err_pnpm_no_offline|enotcached|unable to download|failed to download|network was disabled|--offline was specified|using offline mode",
@@ -470,7 +470,7 @@ class Rescue:
         if result.timed_out:
             found = [] if limit >= MAX_TIMEOUT_S else [_timeout(limit, min(limit * 3, MAX_TIMEOUT_S))]
             return {"cause": "timeout", "detail": str(limit), "changes": found}
-        if not settings.network and (line := _line(output, _NO_NETWORK)):
+        if not settings.network and (line := _line(output, NO_NETWORK)):
             return {"cause": "dependencies", "detail": line, "changes": deps}
         if (match := _NO_TOOL.search(output)) is not None:
             name = match.group(1)

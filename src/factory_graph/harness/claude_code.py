@@ -37,6 +37,7 @@ from ..contracts import (
 )
 from .errors import exception_text, scrub_host_paths
 from .mcp_server import McpServer
+from .native import stopped_text
 from .tools import create_toolbox
 
 SESSION_ID_RE = re.compile(r"[A-Za-z0-9._-]{1,120}")
@@ -467,11 +468,12 @@ def _effect_note(name: str, arguments: Any) -> str:
 class _NotingToolBox:
     """Delegate to the ToolBox, recording notes around effects for write runs."""
 
-    def __init__(self, inner, access: Access, before, after) -> None:
+    def __init__(self, inner, access: Access, before, after, stop) -> None:
         self._inner = inner
         self._access = access
         self._before = before
         self._after = after
+        self._stop = stop
 
     def specs(self, access: Access, output: Output):
         return self._inner.specs(access, output)
@@ -488,6 +490,8 @@ class _NotingToolBox:
         outcome = self._inner.call(name, arguments)
         if token is not None:
             self._after(token, outcome.note)
+        if outcome.stop:
+            self._stop(outcome.stop)
         return outcome
 
 
@@ -624,6 +628,7 @@ class ClaudeCodeHarness:
         server_thread = None
         server = None
         notes_open = True
+        stopped: list[str] = []
         try:
             try:
                 toolbox = create_toolbox(request, self._deps)
@@ -668,8 +673,14 @@ class ClaudeCodeHarness:
                             del notes[token]
                         persist_running()
 
+                    waiting = threading.current_thread()
+
+                    def stop_run(reason: str) -> None:
+                        stopped.append(reason)
+                        proc.kill_running(waiting)
+
                     server_box = _NotingToolBox(
-                        toolbox, request.access, before_effect, after_effect,
+                        toolbox, request.access, before_effect, after_effect, stop_run,
                     )
                 server = McpServer(
                     server_box, request.access, request.output, ready=ready,
@@ -750,7 +761,10 @@ class ClaudeCodeHarness:
                 shutil.rmtree(run_dir, ignore_errors=True)
             if toolbox is not None:
                 toolbox.close()
-        outcome = self._interpret(request, proc_result, parser, server)
+        if stopped:
+            outcome = _Outcome(self._failed(request, Status.FAILED, stopped_text(stopped[0])), True)
+        else:
+            outcome = self._interpret(request, proc_result, parser, server)
         if prior_usage != Usage():
             outcome = _Outcome(
                 replace(

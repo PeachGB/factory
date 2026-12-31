@@ -1414,3 +1414,45 @@ def test_create_refuses_a_bad_request_timeout(tmp_path: Path, value: Any) -> Non
     assert create("p", {**settings, "request_timeout_s": 90}, deps).request_timeout_s == 90
     with pytest.raises(ValueError):
         create("p", {**settings, "request_timeout_s": value}, deps)
+
+
+# --- the agent that looks at one that seems stuck ------------------------------
+
+def test_an_idle_run_gets_advice_once_and_the_next_segment_reads_it(tmp_path: Path) -> None:
+    from factory_graph.contracts import Advice
+
+    clients = ScriptedClients({"m1": [*_reads(2), _done()]})
+    harness = make_harness(tmp_path, clients, _read_box("RESULT"), compact_after_tokens=100)
+    harness.tree = lambda cwd: "same"
+    asked: list[str] = []
+
+    def advise(request: RoleRequest, done: str) -> Advice:
+        asked.append(done)
+        return Advice(decision="wait", summary="s", guidance="Begin with src/f0.py")
+
+    harness.advise = advise
+    assert harness.run(make_request(tmp_path)).status == Status.OK
+    assert len(asked) == 1 and "src/f0.py" in asked[0]
+    assert "suggests: Begin with src/f0.py" in _handoff(clients, 1)
+    assert "suggests" not in _handoff(clients, 2)
+
+
+def test_an_idle_run_that_needs_a_person_stops(tmp_path: Path) -> None:
+    from factory_graph.contracts import Advice
+
+    clients = ScriptedClients({"m1": _reads(1)})
+    harness = make_harness(tmp_path, clients, _read_box(), compact_after_tokens=100)
+    harness.tree = lambda cwd: "same"
+    harness.advise = lambda request, done: Advice(decision="ask", summary="It needs a decision")
+    result = harness.run(make_request(tmp_path))
+    assert result.status == Status.FAILED and "It needs a decision" in (result.error or "")
+    assert len(clients.calls) == 1
+
+
+def test_a_tool_can_stop_the_whole_run(tmp_path: Path) -> None:
+    clients = ScriptedClients({"m1": [tool_reply(ToolCall("a", "run_command", {"command": "pnpm test"}))]})
+    box = FakeBox(lambda name, arguments: ToolOutcome("ended", True, None, "ran it", stop="Install the packages"))
+    harness = make_harness(tmp_path, clients, box)
+    result = harness.run(make_request(tmp_path))
+    assert result.status == Status.FAILED and "Install the packages" in (result.error or "")
+    assert len(clients.calls) == 1

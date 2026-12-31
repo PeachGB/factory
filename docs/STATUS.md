@@ -66,6 +66,8 @@ reviewed how good its resolution was.
   no model called), the window only fakes. Claude's report is experimental and may break with an update of its command; then the app shows
   "No disponible para este proveedor".
 - The model shown under an agent when a real provider reaches its limit: only with the demo harness.
+- The agent that looks at a stuck one (`watch.py`), and the limits for commands, requests and runs that only read: no real model and no
+  independent review yet, only tests with fakes and real local processes.
 - The MCP server with a real model that calls its tools, with OpenCode as the client, and its cards in the native window.
 
 ## Known limits, deferred on purpose
@@ -189,6 +191,15 @@ App and service:
 - The test-suite speedup is parallel runs, not shorter waits: the 40 s waits in `tests/test_flow.py` are genuinely
   tight and stay unscaled. `FACTORY_TEST_WAIT_SCALE` is an opt-in (default 1.0) covering only five short waits and
   stays off for acceptance runs.
+
+Stuck agents:
+- The diff of a running ticket does not show what a command writes until that command ends, and is not refreshed while a repository
+  exists inside the worktree.
+- A look counts per worker: after a restart a run can be looked at twice more. An abandoned look ends alone, so it can cost up to 240 s of a
+  model after the command ended.
+- A claude role that only reads is not looked at or stopped by its context, which claude manages itself; only its commands are.
+- `request_timeout_s` counts the whole answer: a very long one from a slow model can pass 600 s. Raise it for that provider.
+- Changing a provider in the app rebuilds its entry without `request_timeout_s` or `max_output_tokens`.
 
 ## Next
 
