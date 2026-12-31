@@ -89,7 +89,9 @@ systemctl --user start factory-graph.service
 ```
 
 Bump `pkgver` or `pkgrel` in `PKGBUILD` for a distinguishable upgrade package; `-f` overwrites the
-archive when the version stays the same.
+archive when the version stays the same. `packaging/arch/update.sh` runs the upgrade steps above
+from the checkout: it rebuilds committed `HEAD`, installs the package, and restarts the service only
+if it was running.
 
 Removal:
 
