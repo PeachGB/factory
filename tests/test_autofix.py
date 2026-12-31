@@ -261,3 +261,17 @@ def test_an_answer_of_the_user_starts_the_count_again(tmp_path) -> None:
     queue.answer(ticket, "do it like this", interrupt_id="j")
     every, recent, _spent = queue.repairs(ticket)
     assert len(every) == 1 and recent == []
+
+
+def test_follow_ups_that_say_the_same_become_one_and_lose_nothing(tmp_path) -> None:
+    queue = TicketQueue(tmp_path)
+    one, two = (queue.add(name, repo=str(tmp_path), project_id="web").id for name in ("one", "two"))
+    first = queue.add_followup(one, "k", "Show the builder's explanation on the stop card, not only in its details block", "FIRST")
+    title = "Show the builder's no-changes explanation on the stop card, not only in the question details"
+    assert queue.add_followup(two, "k", title, "SECOND") == first == queue.add_followup(two, "k", title, "SECOND")
+    details = queue.get(first).details
+    assert details.startswith("FIRST") and details.count("SECOND") == 1 and two in details
+    assert queue.add_followup(two, "k2", "Harden the sigkill test in test_branch_engine.py", "") != first
+    with queue.claim(first) as claim:                           # somebody works on it: the new one stands alone
+        assert claim is not None
+        assert queue.add_followup(two, "k3", title, "THIRD") != first

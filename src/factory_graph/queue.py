@@ -4,6 +4,7 @@ from __future__ import annotations
 import fcntl
 import json
 import os
+import re
 import secrets
 import sqlite3
 from collections.abc import Callable, Iterable, Mapping, Sequence
@@ -17,6 +18,17 @@ from typing import Any, Iterator
 from .db import connect as _db_connect, now as _now, open as _db_open, state_init_lock
 
 PRIORITIES = ("high", "normal", "low")
+SAME_TITLE = 0.6            # how much of the words of two titles is the same, for one follow-up to stand for both
+_SMALL_WORDS = frozenset(
+    "a an and as at by for from in into is it its not of on only or that the to when where with "
+    "al con cuando de del donde el en es la las lo los no o para por que se si sin solo su un una y".split()
+)
+
+
+def _title_words(title: str) -> set[str]:
+    return set(re.findall(r"\w+", title.lower())) - _SMALL_WORDS
+
+
 STATES = ("queued", "running", "needs_you", "failed", "done", "cancelled", "split")
 KINDS = ("work", "research", "merge")
 TEMPLATES = ("free", "feature", "bug", "refactor", "research")
@@ -714,6 +726,16 @@ class TicketQueue:
                 raise ValueError(
                     f"follow-up depth {depth} exceeds limit {self.followup_depth}",
                 )
+            known = self._same_followup(conn, parent_row["project_id"], title)
+            if known is not None:
+                # One ticket for both, with what each one says: nothing that was reported is lost.
+                mark = f"Also reported by {parent} ({key}): {title}"
+                if mark not in known["details"]:
+                    conn.execute(
+                        "UPDATE tickets SET details = ?, updated_at = ? WHERE id = ?",
+                        (f"{known['details']}\n\n{mark}\n\n{details}".strip(), _now(), known["id"]),
+                    )
+                return known["id"]
             # Change tickets and subtickets share parent_id but are not follow-ups.
             count = conn.execute(
                 "SELECT COUNT(*) FROM tickets WHERE parent_id = ? "
@@ -748,6 +770,22 @@ class TicketQueue:
                 {"parent_id": parent, "key": key, "priority": "low"},
             )
             return ticket_id
+
+    @staticmethod
+    def _same_followup(conn: sqlite3.Connection, project_id: str | None, title: str) -> sqlite3.Row | None:
+        """A follow-up of the project that nobody has started and that says the same in almost the same words."""
+        words = _title_words(title)
+        if project_id is None or not words:
+            return None
+        for row in conn.execute(
+            "SELECT id, title, details FROM tickets WHERE project_id = ? AND state = 'queued' AND attempts = 0 "
+            "AND parent_id IS NOT NULL AND dedupe_key NOT LIKE 'change:%' AND dedupe_key NOT LIKE 'split:%' "
+            "ORDER BY created_at", (project_id,),
+        ):
+            other = _title_words(row["title"])
+            if other and len(words & other) / len(words | other) >= SAME_TITLE:
+                return row
+        return None
 
     def add_subticket(
         self, parent: str | Ticket, key: str, title: str, details: str,
