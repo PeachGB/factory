@@ -573,6 +573,12 @@ class Worker:
         if kind == "split":
             self._record_split(claim, ws, values)
             return
+        if kind == "split_requested":
+            try:
+                claim.request_split(self.app.redact(str(detail)))
+            except StateError:
+                pass
+            return
         if kind != "integrated":
             warning = self._secure_active(claim.ticket.id)
             reason = _safe_line(self.app.redact(str(detail)))

@@ -83,9 +83,18 @@ def _slugify(text: str, fallback: str) -> str:
 
 
 def _parse_title_and_tags(task: str) -> tuple[str, set[str]]:
-    tags = {match.group(1).lower() for match in _TAG_BRACKET_RE.finditer(task)}
     match = _TICKET_LINE_RE.search(task)
     raw = match.group(1) if match else (task.splitlines()[0] if task.splitlines() else "")
+    # Legacy markers may appear anywhere in the task (e.g. a check command in a diagnosis).
+    tags = {
+        item.group(1).lower()
+        for item in _TAG_BRACKET_RE.finditer(task)
+        if item.group(1).lower() != "split"
+    }
+    # [split] is a title marker: a child's origin line embeds the parent's [split] title,
+    # and scanning the whole task would make every demo child split again.
+    if any(item.group(1).lower() == "split" for item in _TAG_BRACKET_RE.finditer(raw)):
+        tags.add("split")
     title = _TAG_BRACKET_RE.sub("", raw).strip()
     title = re.sub(r"\s+", " ", title).strip()[:160]
     if not title:

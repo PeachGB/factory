@@ -2239,7 +2239,8 @@
             "warning",
             "run_model",
             "turn_continued",
-            "split"
+            "split",
+            "split_requested"
           ],
           "title": "Kind",
           "type": "string"
@@ -12114,6 +12115,9 @@
       "$ref": "#/$defs/SettingsEventData"
     },
     "split": {
+      "$ref": "#/$defs/TicketEventData"
+    },
+    "split_requested": {
       "$ref": "#/$defs/TicketEventData"
     },
     "stage": {

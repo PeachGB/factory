@@ -2472,3 +2472,70 @@ def test_cleanup_error_does_not_undo_split(tmp_path: Path) -> None:
     after = queue.get(ticket.id)
     assert after is not None and after.state == "split"
     assert "cleanup_error" in [event.kind for event in queue.events(ticket.id)]
+
+
+def test_worker_records_split_requested_by_queueing_the_subdivide_generation(
+    tmp_path: Path,
+) -> None:
+    config = _config(tmp_path)
+    state = tmp_path / "state"
+    workspace = FakeWorkspace()
+    queue = _queue(config, state)
+    worker = Worker(
+        config, state, harness=FakeHarness(), workspace=workspace, queue=queue,
+    )
+    ticket = queue.add(
+        "split request", repo=str(tmp_path / "repo"), start="now",
+    )
+    ws = workspace.prepare(ticket.id, ticket.title, tmp_path)
+    values = {
+        "split_requested": {"reason": "too big for one run"},
+        "result": {"status": "split_requested", "reason": "too big for one run"},
+    }
+    with queue.claim(ticket.id) as claim:
+        worker._record_finished(claim, ws, values)
+    after = queue.get(ticket.id)
+    assert after is not None
+    assert after.state == "queued"
+    assert after.phase == "subdivide"
+    assert after.generation == 1
+    assert after.pipeline_hash is None
+    assert after.result == {
+        "status": "split_requested", "reason": "too big for one run",
+    }
+    assert after.start == "now"
+    assert after.error is None
+    events = queue.events(ticket.id)
+    assert events[-1].kind == "split_requested"
+    assert events[-1].data == {"reason": "too big for one run", "generation": 1}
+    assert all(event.kind != "split" for event in events)
+
+
+def test_worker_initial_state_carries_the_subdivide_handoff(tmp_path: Path) -> None:
+    config = _config(tmp_path)
+    state_dir = tmp_path / "state"
+    workspace = FakeWorkspace()
+    queue = _queue(config, state_dir)
+    worker = Worker(
+        config, state_dir, harness=FakeHarness(), workspace=workspace, queue=queue,
+    )
+    work = queue.add("work", repo=str(tmp_path / "repo"))
+    work_state = worker._initial_state(work, work.generation)
+    assert work_state["phase"] == "work"
+    assert work_state["depth"] == 0
+    assert work_state["split_reason"] is None
+
+    parent = queue.add("parent", repo=str(tmp_path / "repo"))
+    with queue.transaction() as conn:
+        conn.execute(
+            "UPDATE tickets SET phase = 'subdivide', depth = 1, generation = 2, "
+            "result_json = ? WHERE id = ?",
+            (json.dumps({"status": "split_requested", "reason": "too big"}), parent.id),
+        )
+    queued = queue.get(parent.id)
+    assert queued is not None
+    state = worker._initial_state(queued, queued.generation)
+    assert state["phase"] == "subdivide"
+    assert state["depth"] == 1
+    assert state["split_reason"] == "too big"
+    assert state["generation"] == 2

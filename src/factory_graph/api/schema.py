@@ -110,6 +110,7 @@ EventKind = Literal[
     "usage", "checks", "change", "project", "document", "settings", "job",
     "chat", "merge", "try", "notice", "retried", "priority", "started",
     "interrupted", "warning", "run_model", "turn_continued", "split",
+    "split_requested",
 ]
 
 
@@ -1921,6 +1922,7 @@ EVENT_DATA: dict[str, type[BaseModel]] = {
     "failed": TicketEventData,
     "cancelled": TicketEventData,
     "split": TicketEventData,
+    "split_requested": TicketEventData,
     "cancel_requested": TicketEventData,
     "new_generation": TicketEventData,
     "secured": TicketEventData,

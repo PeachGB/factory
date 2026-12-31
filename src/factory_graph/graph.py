@@ -436,7 +436,7 @@ def _parse_output(result: RoleResult, output: Output) -> dict[str, Any] | None:
         parsed = model.model_validate(result.output).model_dump(mode="json")
     except ValueError:
         return None
-    if output is Output.PLAN:
+    if output is Output.PLAN and parsed.get("split") is None:
         message = parsed.get("commit_message")
         if (
             not isinstance(message, str)
@@ -821,6 +821,8 @@ def _route(deps: GraphDeps, flow: Flow, name: str, state: Mapping[str, Any]) -> 
         return "diagnose" if automatic and name != "diagnose" else "ask"
     if state.get("redirect"):
         return str(state["redirect"])
+    if state.get("split_requested"):
+        return "finish"
     if state.get("worktree_repair") and flow.fixer:
         return flow.fixer
     result = str(state.get("outcome") or "")
@@ -1193,6 +1195,41 @@ def _plan_node(deps: GraphDeps, flow: Flow, state: GraphState) -> dict[str, Any]
         }
     follow_ups = _add_followups(deps, state, session_id, plan)
     attempts = _bumped_attempts(state, "lead")
+    split = plan.get("split")
+    if isinstance(split, Mapping):
+        reason = str(split.get("reason") or "")
+        depth = int(state.get("depth") or 0)
+        limit = int(deps.limits.split_depth)
+        if depth + 1 > limit:
+            payload = _ask_payload(
+                "split_depth",
+                "The lead wants to split this ticket again, but the split depth "
+                f"limit ({limit}) is reached. Answer with guidance for the lead to "
+                "plan it as one ticket, or 'abandon'.",
+                {"depth": depth, "limit": limit},
+            )
+            return _ask_update(
+                flow.entry,
+                payload,
+                plan=plan,
+                attempts=attempts,
+                follow_ups=follow_ups,
+                runs=runs,
+                last={"role": "lead", "kind": "split_depth"},
+                **counter,
+            )
+        return {
+            "plan": plan,
+            "split_requested": {"reason": reason},
+            "attempts": attempts,
+            "follow_ups": follow_ups,
+            "runs": runs,
+            "ask": None,
+            "resume_to": None,
+            "outcome": "ok",
+            "last": {"role": "lead", "kind": "split"},
+            **counter,
+        }
     question = plan.get("question")
     if question:
         payload = _ask_payload(
@@ -2704,11 +2741,17 @@ def _finish_node(deps: GraphDeps, state: GraphState) -> dict[str, Any]:
     sha = state.get("integrated_sha")
     reason = state.get("failed_reason")
     split_children = state.get("split_children")
+    split_requested = state.get("split_requested")
     split_output = state.get("split_output")
     split_reason = (
         split_output.get("reason") if isinstance(split_output, Mapping) else None
     )
-    if not split_reason and split_children:
+    if not split_reason and split_requested:
+        requested = split_requested
+        split_reason = (
+            requested.get("reason") if isinstance(requested, Mapping) else requested
+        )
+    elif not split_reason and split_children:
         split_reason = state.get("split_reason")
     follow_ups = [dict(r) for r in (state.get("follow_ups") or [])]
     unqueued = [f"{r.get('title', '')}: {r.get('details', '')}" for r in follow_ups if not r.get("queued")]
@@ -2716,12 +2759,13 @@ def _finish_node(deps: GraphDeps, state: GraphState) -> dict[str, Any]:
     no_checks = not list(state.get("checks") or [])
     status = (
         "split" if split_children
+        else "split_requested" if split_requested
         else "integrated" if sha else "reported" if state.get("reported_tree") else "failed"
     )
     result = {
         "status": status,
         "reason": (
-            str(split_reason or "") if split_children
+            str(split_reason or "") if (split_children or split_requested)
             else reason if reason else None
         ),
         "no_checks": bool(no_checks),
