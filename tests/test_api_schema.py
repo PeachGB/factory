@@ -408,6 +408,7 @@ def test_project_and_ticket_models_are_strict() -> None:
         "changes": [],
         "generation": 0,
         "attempts": 0,
+        "repairs": [],
     }
     parsed = api_schema.Ticket.model_validate(ticket)
     assert parsed.id == "t-12345678"
