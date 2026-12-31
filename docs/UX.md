@@ -416,9 +416,13 @@ No hay breakpoint móvil — es una app de escritorio. Pero los paneles son redi
 - Botón de settings al fondo.
 
 **Barra de pestañas (36px):**
-- Pestañas horizontales con el nombre de cada proyecto abierto.
+- Pestañas horizontales con el nombre de cada proyecto abierto y un botón × visible para cerrarla. El botón tiene etiqueta accesible con el nombre del proyecto y funciona con teclado (Tab, Enter y Espacio).
 - La activa tiene borde inferior ámbar.
 - "+ agregar" al final como ghost button.
+- Si hay pestañas cerradas, junto al inbox aparece "Cerradas N": un menú con los proyectos cerrados para volver a abrirlos sin agregarlos de nuevo. Se cierra con Escape o con un click afuera.
+- Cerrar una pestaña no borra, pausa ni cambia el proyecto: solo la oculta. Las pestañas cerradas se recuerdan entre reinicios.
+- Si se cierra la última pestaña abierta estando activa, se muestra una pantalla con los proyectos cerrados para reabrir y el botón para agregar un proyecto. Si no hay proyectos, queda el welcome de siempre. Con proyectos pero todos cerrados, la pantalla inicial muestra esa misma lista en lugar de redirigir a un proyecto cerrado.
+- Ir a cualquier pantalla de un proyecto cerrado (el menú, un ticket del inbox o un link directo) vuelve a abrir su pestaña, en su lugar original de la lista.
 
 **Footer (32px, solo cuando hay algo):**
 - Barra "Te necesita: N" — link directo al inbox.
@@ -551,11 +555,13 @@ Las verificaciones se ejecutan al seleccionar la carpeta y se muestran en tiempo
 ### 5.4 Interacciones
 
 - **Click en proyecto de sidebar:** cambia a ese proyecto.
-- **Ctrl+1..9:** salta a la pestaña N.
+- **Ctrl+1..9:** salta a la pestaña N visible (nunca a una cerrada).
 - **Ctrl+Tab / Ctrl+Shift+Tab:** cicla pestañas.
 - **Click en 🔔 contador:** abre el inbox "te necesita".
 - **Click en ◑/◐:** toggle tema claro/oscuro.
 - **Middle-click en tab:** cierra la pestaña (el proyecto sigue agregado).
+- **Botón × en tab:** cierra la pestaña sin pedir confirmación. Si era la activa, va a la pestaña de la derecha o, si no hay, a la de la izquierda; si no queda ninguna, va a la pantalla de pestañas cerradas. Si no era la activa, no cambia la pantalla actual.
+- **Menú "Cerradas":** lista los proyectos cerrados; elegir uno lo abre de nuevo y va a su pantalla.
 
 ### 5.5 Inbox "Te necesita" (global)
 

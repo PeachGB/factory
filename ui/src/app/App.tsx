@@ -1,4 +1,4 @@
-import { Component, useCallback, useEffect, useRef, useState, type ReactNode } from "react";
+import { Component, useCallback, useEffect, useMemo, useRef, useState, type ReactNode } from "react";
 import { call, useBridge, useQuery } from "../api/client";
 import { useServiceStart } from "../api/serviceStart";
 import type { Project, TicketRow } from "../api/types.gen";
@@ -17,6 +17,7 @@ import { Button, Empty } from "../ui/kit";
 import { ErrorNote, Skeleton } from "../ui/kit-extra";
 import { Toasts, type Toast } from "./shared";
 import { format, go, recoverToStart, useRoute, type Route } from "./route";
+import { neighbourAfterClose, splitProjects, tabForShortcut, useClosedTabs, welcomeTarget } from "./tabs";
 import { toggleTheme } from "./theme";
 
 export function App() {
@@ -93,35 +94,51 @@ function Shell({ connected }: { connected: boolean }) {
   const [adding, setAdding] = useState(false);
   const list = projects.data?.projects;
   const reload = projects.reload;
+  const { closed, closeTab, openTab } = useClosedTabs();
+  const { open: openProjects, closed: closedProjects } = useMemo(() => splitProjects(list ?? [], closed), [list, closed]);
   useEffect(() => { if (connected) reload(); }, [connected, reload]);
+  // Navigating to any route of a closed project opens its tab again. Only a route change runs this, so closing
+  // the active tab (which navigates first) does not reopen it.
   useEffect(() => {
-    if (route.at === "welcome" && list?.length) go({ at: "project", project: list.find((p) => p.counts.needs_you || p.counts.running)?.doc.id ?? list[0]!.doc.id });
-  }, [route, list]);
+    if ("project" in route && closed.includes(route.project)) openTab(route.project);
+  }, [route]);
+  useEffect(() => {
+    if (route.at !== "welcome" || !list?.length) return;
+    const target = welcomeTarget(openProjects);
+    if (target) go({ at: "project", project: target });
+  }, [route, list, openProjects]);
+  const closeProject = useCallback((id: string) => {
+    if ("project" in route && route.project === id) {
+      const next = neighbourAfterClose(openProjects.map((p) => p.doc.id), id);
+      go(next ? { at: "project", project: next } : { at: "welcome" });
+    }
+    closeTab(id);
+  }, [route, openProjects, closeTab]);
   useEffect(() => {
     const keys = (e: KeyboardEvent) => {
       if (!e.ctrlKey || e.altKey || e.metaKey) return;
-      const at = Number(e.key) - 1;
-      if (list?.[at]) { e.preventDefault(); go({ at: "project", project: list[at].doc.id }); }
+      const target = tabForShortcut(openProjects, e.key);
+      if (target) { e.preventDefault(); go({ at: "project", project: target }); }
       if (e.key === "n" && "project" in route) { e.preventDefault(); go({ at: "new", project: route.project }); }
     };
     addEventListener("keydown", keys);
     return () => removeEventListener("keydown", keys);
-  }, [list, route]);
+  }, [openProjects, route]);
 
   const loading = projects.data === undefined && !projects.error;
   return (
     <div className="shell">
-      <TopBar route={route} projects={list ?? []} loading={loading} waiting={waiting.data?.tickets ?? []} onAdd={() => setAdding(true)} />
+      <TopBar route={route} open={openProjects} all={list ?? []} closed={closedProjects} loading={loading} waiting={waiting.data?.tickets ?? []} onAdd={() => setAdding(true)} onClose={closeProject} />
       {!connected && <div className="notice notice-bad offline" role="alert"><Icon name="warn" />{t("offline")}</div>}
       <main className="page" key={format(route)}>
-        <Screen route={route} projects={list} loading={loading} onAdd={() => setAdding(true)} error={<ErrorNote error={projects.error} retry={projects.reload} />} />
+        <Screen route={route} projects={list} closed={closedProjects} loading={loading} onAdd={() => setAdding(true)} error={<ErrorNote error={projects.error} retry={projects.reload} />} />
       </main>
       {adding && <AddProject onClose={() => setAdding(false)} />}
     </div>
   );
 }
 
-function Screen({ route, projects, loading, onAdd, error }: { route: Route; projects: Project[] | undefined; loading: boolean; onAdd: () => void; error: ReactNode }) {
+function Screen({ route, projects, closed, loading, onAdd, error }: { route: Route; projects: Project[] | undefined; closed: Project[]; loading: boolean; onAdd: () => void; error: ReactNode }) {
   const { t } = useText();
   switch (route.at) {
     case "pipelines": return <Pipelines id={route.pipeline} />;
@@ -132,11 +149,30 @@ function Screen({ route, projects, loading, onAdd, error }: { route: Route; proj
     case "welcome":
       if (loading) return <Skeleton lines={8} />;
       if (!projects) return error;
-      return projects.length ? null : (
+      if (!projects.length) return (
         <div className="gate">
           <span className="gate-icon"><Icon name="agents" size={44} /></span>
           <Empty title={t("welcomeTitle")} action={<Button kind="primary" icon="plus" onClick={onAdd}>{t("addProject")}</Button>}>
             <p>{t("welcomeBody")}</p>
+          </Empty>
+        </div>
+      );
+      if (closed.length < projects.length) return null;
+      return (
+        <div className="gate">
+          <span className="gate-icon"><Icon name="folder" size={44} /></span>
+          <Empty title={t("closedTabsTitle")} action={<Button kind="primary" icon="plus" onClick={onAdd}>{t("addProject")}</Button>}>
+            <p>{t("closedTabsBody")}</p>
+            <ul className="closed-links" aria-label={t("closedTabsAria")}>
+              {closed.map((p) => (
+                <li key={p.doc.id}>
+                  <a className="closed-link" href={format({ at: "project", project: p.doc.id })}>
+                    <span className="truncate grow">{p.doc.name}</span>
+                    <TabDot project={p} />
+                  </a>
+                </li>
+              ))}
+            </ul>
           </Empty>
         </div>
       );
@@ -154,23 +190,67 @@ function Screen({ route, projects, loading, onAdd, error }: { route: Route; proj
   }
 }
 
-function TopBar({ route, projects, loading, waiting, onAdd }: { route: Route; projects: Project[]; loading: boolean; waiting: TicketRow[]; onAdd: () => void }) {
+function TopBar({ route, open, all, closed, loading, waiting, onAdd, onClose }: {
+  route: Route; open: Project[]; all: Project[]; closed: Project[]; loading: boolean; waiting: TicketRow[]; onAdd: () => void; onClose: (id: string) => void;
+}) {
   const { t } = useText();
   const current = "project" in route ? route.project : null;
+  const header = useRef<HTMLElement>(null);
+  const links = useRef(new Map<string, HTMLAnchorElement>());
+  const focusNext = useRef<{ neighbour: string | null } | null>(null);
+  useEffect(() => {
+    const pending = focusNext.current;
+    if (!pending) return;
+    focusNext.current = null;
+    const neighbour = pending.neighbour ? links.current.get(pending.neighbour) : undefined;
+    if (neighbour) { neighbour.focus(); return; }
+    const fallback = header.current?.querySelector<HTMLButtonElement>(".closed-tabs-btn")
+      ?? header.current?.querySelector<HTMLButtonElement>(".add-project-btn");
+    fallback?.focus();
+  }, [open]);
+  const closeWithButton = (id: string) => {
+    focusNext.current = { neighbour: neighbourAfterClose(open.map((p) => p.doc.id), id) };
+    onClose(id);
+  };
   return (
-    <header className="topbar">
+    <header className="topbar" ref={header}>
       <nav className="tabs" aria-label={t("projectsAria")}>
         {loading ? <div className="skeleton" role="status" aria-label={t("loadingProjects")}><span /></div> : <>
-          {projects.map((p) => (
-            <a key={p.doc.id} className="tab" href={format({ at: "project", project: p.doc.id })} aria-current={p.doc.id === current ? "page" : undefined}>
-              <span className="truncate">{p.doc.name}</span>
-              {p.counts.needs_you + p.counts.requests > 0 ? <span className="dot dot-call" title={t("tabNeedsYou")} /> : p.counts.running > 0 ? <span className="dot dot-run" title={t("tabWorking")} /> : null}
-            </a>
-          ))}
-          <Button kind="quiet" small icon="plus" onClick={onAdd}>{projects.length ? t("projectTabAdd") : t("projectTabAddFirst")}</Button>
+          {open.map((p) => {
+            const active = p.doc.id === current;
+            return (
+              <div
+                key={p.doc.id}
+                className="tab"
+                onAuxClick={(e) => { if (e.button === 1) { e.preventDefault(); onClose(p.doc.id); } }}
+                onMouseDown={(e) => { if (e.button === 1) e.preventDefault(); }}
+              >
+                <a
+                  ref={(el) => { if (el) links.current.set(p.doc.id, el); else links.current.delete(p.doc.id); }}
+                  className="tab-link"
+                  href={format({ at: "project", project: p.doc.id })}
+                  aria-current={active ? "page" : undefined}
+                >
+                  <span className="truncate">{p.doc.name}</span>
+                  <TabDot project={p} />
+                </a>
+                <button
+                  type="button"
+                  className="tab-close"
+                  aria-label={t("tabClose", { name: p.doc.name })}
+                  title={t("tabClose", { name: p.doc.name })}
+                  onClick={() => closeWithButton(p.doc.id)}
+                >
+                  <Icon name="close" size={12} />
+                </button>
+              </div>
+            );
+          })}
+          <Button kind="quiet" small icon="plus" className="add-project-btn" onClick={onAdd}>{all.length ? t("projectTabAdd") : t("projectTabAddFirst")}</Button>
         </>}
       </nav>
-      <Inbox tickets={waiting} projects={projects} />
+      <ClosedTabs projects={closed} />
+      <Inbox tickets={waiting} projects={all} />
       <nav className="tools" aria-label={t("appName")}>
         <a className="tool" href="#/pipelines" aria-current={route.at === "pipelines" || route.at === "new-pipeline" ? "page" : undefined}><Icon name="pipe" />{t("navPipelines")}</a>
         <a className="tool" href="#/agentes" aria-current={route.at === "agents" || route.at === "new-agent" ? "page" : undefined}><Icon name="agents" />{t("navAgents")}</a>
@@ -181,18 +261,59 @@ function TopBar({ route, projects, loading, waiting, onAdd }: { route: Route; pr
   );
 }
 
+function TabDot({ project }: { project: Project }) {
+  const { t } = useText();
+  if (project.counts.needs_you + project.counts.requests > 0) return <span className="dot dot-call" title={t("tabNeedsYou")} />;
+  if (project.counts.running > 0) return <span className="dot dot-run" title={t("tabWorking")} />;
+  return null;
+}
+
+function usePopup(open: boolean, setOpen: (open: boolean) => void) {
+  const box = useRef<HTMLDivElement>(null);
+  useEffect(() => {
+    if (!open) return;
+    const away = (e: Event) => {
+      if (e instanceof KeyboardEvent ? e.key === "Escape" : !box.current?.contains(e.target as Node)) setOpen(false);
+    };
+    addEventListener("mousedown", away);
+    addEventListener("keydown", away);
+    return () => { removeEventListener("mousedown", away); removeEventListener("keydown", away); };
+  }, [open, setOpen]);
+  return box;
+}
+
+/** Closed project tabs, kept out of .tabs so the horizontal scroll cannot clip the menu. */
+function ClosedTabs({ projects }: { projects: Project[] }) {
+  const { t, plural } = useText();
+  const [open, setOpen] = useState(false);
+  const box = usePopup(open, setOpen);
+  useEffect(() => { if (!projects.length && open) setOpen(false); }, [projects.length, open]);
+  if (!projects.length) return null;
+  const label = plural(projects.length, "closedTabsOne", "closedTabsMany");
+  return (
+    <div className="inbox closed-tabs" ref={box}>
+      <Button kind="quiet" small className="closed-tabs-btn" icon="folder" aria-expanded={open} aria-label={label} onClick={() => setOpen(!open)}>
+        {t("closedTabs")} <span className="num">{projects.length}</span>
+      </Button>
+      {open && (
+        <div className="inbox-list closed-tabs-list" role="dialog" aria-label={label}>
+          {projects.map((p) => (
+            <a key={p.doc.id} href={format({ at: "project", project: p.doc.id })} onClick={() => setOpen(false)}>
+              <span className="grow truncate">{p.doc.name}</span>
+              <TabDot project={p} />
+            </a>
+          ))}
+        </div>
+      )}
+    </div>
+  );
+}
+
 /** Everything that waits for the user, from all projects. It is the only loud thing on the screen. */
 function Inbox({ tickets, projects }: { tickets: TicketRow[]; projects: Project[] }) {
   const { t, ticketState, plural, ago, ticketTitle } = useText();
   const [open, setOpen] = useState(false);
-  const box = useRef<HTMLDivElement>(null);
-  useEffect(() => {
-    if (!open) return;
-    const away = (e: Event) => { if (!box.current?.contains(e.target as Node) || (e as KeyboardEvent).key === "Escape") setOpen(false); };
-    addEventListener("mousedown", away);
-    addEventListener("keydown", away);
-    return () => { removeEventListener("mousedown", away); removeEventListener("keydown", away); };
-  }, [open]);
+  const box = usePopup(open, setOpen);
   const known = tickets.filter((ticket) => ticket.project_id && projects.some((p) => p.doc.id === ticket.project_id));
   if (!known.length) return null;
   const name = (id: string | null | undefined) => projects.find((p) => p.doc.id === id)?.doc.name ?? "";

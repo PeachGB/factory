@@ -1370,6 +1370,7 @@ LangGraph [graph API](https://docs.langchain.com/oss/python/langgraph/graph-api)
 A WebKitWebDriver and an Xvfb unpacked in `~/dev/worktrees/factory-graph/.tools` drive the **built Tauri app** headless
 (`TAURI_AUTOMATION=true`); `ui/e2e/` holds the script. Chromium covers the screens against the dev server. The Chromium
 checks are `ui/e2e/editor.mjs BASE OUTDIR` (pipeline editor; run it twice on the same service), `ui/e2e/chat.mjs BASE STATE_DIR REPO`
-(a decided proposal on an old chat message) and `ui/e2e/mount.mjs` (the built bundle mounts).
+(a decided proposal on an old chat message), `ui/e2e/mount.mjs` (the built bundle mounts) and `ui/e2e/tabs.mjs` (closing and
+reopening project tabs, against the built bundle).
 
 The security review of `gitflow.py` adds `Workspace.secure_ticket(ticket_id)` and `proc.host_path()`; see DESIGN.md.
