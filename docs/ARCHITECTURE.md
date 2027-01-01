@@ -783,6 +783,7 @@ Outputs: `Output.REPLY` = `{text, proposals:{kind, params_json:str}[0..5]}` with
 | `merge.status` | `{project_id}` | `MergeStatus` (recomputed from git) | |
 | `merge.prepare` | `{project_id}` | `Merge` | `MERGE`, `BAD_STATE` if one is being prepared |
 | `merge.apply` | `{ticket_id, merge_sha}` | `Merge` | `MERGE`, `BAD_STATE`, `CONFLICT` if the sha differs |
+| `merge.join` | `{ticket_id, merge_sha}` | `BranchMerge` (a new ticket) | `MERGE`, `BAD_STATE`, `CONFLICT` if the sha differs |
 | `merge.discard` | `{ticket_id}` | `{}` | `BAD_STATE` |
 
 Branch merges (6.4, 6.5) have their own methods, so `merge.*` results do not change. `merge.*` on a branch merge ticket behaves as if it had no `merges` row: `merge.apply` answers `NOT_FOUND` and `ticket.retry` refuses it, unless the branch merge row is `preparing`.
@@ -1272,7 +1273,7 @@ A create has 20 s in total, including any wait for the project lock; ref writes 
 
 1. `T` = target tip now. `merge_sha` is an ancestor of `T`: already merged, success. `T` is not an ancestor of `merge_sha`: state `stale`, reason `target_moved`; the UI offers `merge.prepare` again.
 2. Target not checked out in any worktree: `update-ref refs/heads/<target> <merge_sha> <T>` (compare-and-swap). Lost race: go to 1, at most 3 times.
-3. Target checked out at `P`: refuse with `in_progress` if `P` has a merge, rebase, cherry-pick or bisect in progress or an `index.lock`; refuse with `dirty` and the files if tracked files differ from HEAD or the index. Else
+3. Target checked out at `P`: refuse with `in_progress` if `P` has a merge, rebase, cherry-pick or bisect in progress or an `index.lock`, or files with unresolved conflicts. Tracked files with uncommitted changes stay uncommitted, on top of the result: if the merge touches none of them, git keeps them by itself; if it does, see below, and `dirty` with the files when the same lines changed. Else
    `git merge --ff-only <merge_sha>` in `P`. Git itself refuses to overwrite untracked files; that becomes `untracked` with the files.
 4. Read the ref again; only if it is `merge_sha`, state `merged`. Then fast-forward the integration branch to `merge_sha` if its tip is an ancestor, and `refresh`.
 
@@ -1283,10 +1284,16 @@ A create has 20 s in total, including any wait for the project lock; ref writes 
 | `target_rewritten` | | prepare again (`branch_merge.renew`); the old result would bring removed commits back |
 | `branches` | `branches: BranchRefusal[]` | fix the marked branches and try again |
 | `too_many` | | finish or discard one of the 5 open branch merges |
-| `dirty`, `untracked`, `in_progress` | `files`, `path`, `command` = `git -C <P> merge --ff-only <merge_sha>` | the user cleans up and clicks again, or runs the command; `merge.status` then sees it and sets `merged` |
-| `failed` | git's message, at most 2,000 characters | |
+| `dirty` | the same | `merge.join`: a ticket where DevOps joins both |
+| `untracked`, `in_progress` | `files`, `path`, `command` = `git -C <P> merge --ff-only <merge_sha>` | the user cleans up and clicks again, or runs the command; `merge.status` then sees it and sets `merged` |
+| `changes_gone` | `path` | bring the changes back, or accept the original merge |
+| `failed` | git's message, at most 2,000 characters; `saved` if files may be half written | |
 
-The checkout is never stashed, reset or forced. `blocked` in `MergeStatus` runs the checks of steps 1 and 3 without changing anything, so the UI can warn before the click.
+The checkout is never stashed, reset or forced. `blocked` in `MergeStatus` runs the checks of steps 1 and 3 without changing anything, so the UI can warn before the click; `kept` is how many files have uncommitted changes that would stay.
+
+**Uncommitted changes in files that the merge touches** (`carry.py`). With `index.lock` taken by the service: a commit of the tracked files as they are, in the shape of a stash, is kept under `refs/factory-graph/uncommitted/<merge>/<n>` (`git stash apply <ref>` brings it back); `git merge-tree` joins it with `merge_sha`, and the same for what is staged; then the index, the files (`read-tree -u -m`, which refuses before writing if a file is not what was read) and last the branch, compare-and-swap. If a write fails, the files and the index are put back; if not even that works, the error has `saved`, the ref with the changes. Killed in between, the branch has not moved and, once the `index.lock` that stayed is deleted, the next click ends it. The preview for `blocked` writes its objects in a temporary folder. Files with a `filter=` attribute give `failed`.
+
+**`merge.join {ticket_id, merge_sha}`**, for a ready merge of either kind that is `dirty`. A branch merge row whose only source is called `uncommitted changes` (no branch can have that name): `start_sha` = the ready `merge_sha`, the source = a commit of the files as they are. The ticket runs the merge pipeline with the check `true`, because the user's work can be half done and is not going to be committed. Its `apply` moves the branch to `start_sha` only, and puts its own result in the files, uncommitted. What the user edited since is joined again on top; if that clashes, `merge.join` on it starts another one. An ignored or untracked file where the result has one gives `untracked`. If the changes are not in the folder any more, or the branch is not checked out, the join gives `changes_gone` and does not land. If the destination moves, the join is `discarded`.
 
 **Branch merge apply, renew and discard.** `branch_merge.apply` holds the project lock and uses the same checkout rules and `_advance` as `merge.apply`, reading the destination directly as a branch (it never creates the integration branch):
 

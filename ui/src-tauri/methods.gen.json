@@ -35,6 +35,7 @@
   "language.set",
   "merge.apply",
   "merge.discard",
+  "merge.join",
   "merge.prepare",
   "merge.status",
   "pipeline.delete",

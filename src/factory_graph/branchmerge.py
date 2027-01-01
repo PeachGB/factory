@@ -37,6 +37,11 @@ _INVISIBLE = frozenset(map(chr, (
 )))
 
 
+# The source of a ticket that joins what the user has uncommitted with a merge that is ready. No branch can have
+# this name, because of the space.
+UNCOMMITTED = "uncommitted changes"
+
+
 # --- what the roles read ---------------------------------------------------------
 
 def plain(name: str, limit: int = 60) -> str:
@@ -52,6 +57,28 @@ def step_plan(
 ) -> dict[str, Any]:
     """What a lead would have written for this one branch. `inside`: later branches of the list that come with it."""
     into, total = json.dumps(merge.target_branch), len(merge.sources)
+    if kind == "source" and name == UNCOMMITTED:
+        return {
+            "summary": (
+                f"The user has uncommitted changes in their checkout of {into}, and a merge that is ready for it "
+                "changes the same lines. Join both."
+            ),
+            "acceptance_criteria": [
+                "Everything the merge brings is still there.",
+                "Everything the user was changing is still there, as unfinished as it was. They go on working on it: "
+                "a half written function or a failing test of theirs is not a defect, and nobody finishes or fixes it.",
+                "Nothing changes beyond what joining both sides needs.",
+            ],
+            "assumptions": ["The result goes back to the user's files without a commit."],
+            "roles": [],
+            "build_task": (
+                f"Resolve the conflicts. HEAD is the merge that is ready, and {sha[:12]} has the user's uncommitted "
+                "changes. Keep what both sides intended, and leave the user's work as unfinished as it is."
+            ),
+            "commit_message": "Join the uncommitted changes with the merge",
+            "question": None,
+            "follow_ups": [],
+        }
     if kind == "source":
         summary = (
             f"Step {index} of {total}: merge the branch {json.dumps(name)} (commit {sha[:12]}) into the work that "

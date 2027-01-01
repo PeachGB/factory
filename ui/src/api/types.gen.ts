@@ -105,6 +105,7 @@ export interface BranchListResult {
 export interface BranchMerge {
   blocked?: MergeBlocked | null;
   checked: boolean;
+  kept?: number;
   merge_sha?: string | null;
   sources: BranchMergeSource[];
   state: "preparing" | "ready" | "merged" | "stale" | "discarded";
@@ -122,6 +123,7 @@ export interface BranchMergeApplyParams {
 export interface BranchMergeApplyResult {
   blocked?: MergeBlocked | null;
   checked: boolean;
+  kept?: number;
   merge_sha?: string | null;
   sources: BranchMergeSource[];
   state: "preparing" | "ready" | "merged" | "stale" | "discarded";
@@ -141,6 +143,7 @@ export interface BranchMergeCreateParams {
 export interface BranchMergeCreateResult {
   blocked?: MergeBlocked | null;
   checked: boolean;
+  kept?: number;
   merge_sha?: string | null;
   sources: BranchMergeSource[];
   state: "preparing" | "ready" | "merged" | "stale" | "discarded";
@@ -180,6 +183,7 @@ export interface BranchMergeRenewParams {
 export interface BranchMergeRenewResult {
   blocked?: MergeBlocked | null;
   checked: boolean;
+  kept?: number;
   merge_sha?: string | null;
   sources: BranchMergeSource[];
   state: "preparing" | "ready" | "merged" | "stale" | "discarded";
@@ -736,6 +740,7 @@ export interface LimitErrorData {
 export interface Merge {
   blocked?: MergeBlocked | null;
   integration_sha: string;
+  kept?: number;
   merge_sha?: string | null;
   state: "preparing" | "ready" | "merged" | "stale" | "discarded";
   target_branch: string;
@@ -751,6 +756,7 @@ export interface MergeApplyParams {
 export interface MergeApplyResult {
   blocked?: MergeBlocked | null;
   integration_sha: string;
+  kept?: number;
   merge_sha?: string | null;
   state: "preparing" | "ready" | "merged" | "stale" | "discarded";
   target_branch: string;
@@ -777,12 +783,31 @@ export interface MergeErrorData {
   command?: string | null;
   files?: string[] | null;
   path?: string | null;
-  reason: "nothing" | "no_target" | "target_moved" | "dirty" | "untracked" | "in_progress" | "failed" | "branches" | "target_rewritten" | "too_many";
+  reason: "nothing" | "no_target" | "target_moved" | "dirty" | "untracked" | "in_progress" | "failed" | "branches" | "target_rewritten" | "too_many" | "changes_gone";
+  saved?: string | null;
 }
 
 export interface MergeEventData {
   state: "preparing" | "ready" | "merged" | "stale" | "discarded";
   ticket_id: string;
+}
+
+export interface MergeJoinParams {
+  merge_sha: string;
+  ticket_id: string;
+}
+
+export interface MergeJoinResult {
+  blocked?: MergeBlocked | null;
+  checked: boolean;
+  kept?: number;
+  merge_sha?: string | null;
+  sources: BranchMergeSource[];
+  state: "preparing" | "ready" | "merged" | "stale" | "discarded";
+  target_branch: string;
+  target_sha: string;
+  ticket_id: string;
+  ticket_state: "queued" | "running" | "needs_you" | "failed" | "done" | "cancelled" | "split";
 }
 
 export interface MergeNode {
@@ -797,6 +822,7 @@ export interface MergePrepareParams {
 export interface MergePrepareResult {
   blocked?: MergeBlocked | null;
   integration_sha: string;
+  kept?: number;
   merge_sha?: string | null;
   state: "preparing" | "ready" | "merged" | "stale" | "discarded";
   target_branch: string;
@@ -2046,6 +2072,7 @@ export interface Methods {
   "language.set": { params: LanguageSetParams; result: LanguageSetResult };
   "merge.apply": { params: MergeApplyParams; result: MergeApplyResult };
   "merge.discard": { params: MergeDiscardParams; result: MergeDiscardResult };
+  "merge.join": { params: MergeJoinParams; result: MergeJoinResult };
   "merge.prepare": { params: MergePrepareParams; result: MergePrepareResult };
   "merge.status": { params: MergeStatusParams; result: MergeStatusResult };
   "pipeline.delete": { params: PipelineDeleteParams; result: PipelineDeleteResult };

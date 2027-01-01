@@ -184,13 +184,10 @@ def test_manual_ticket_is_tried_rejected_approved_and_merged_by_the_user(flow: F
     assert ready["state"] == "ready" and ready["merge_sha"] == done["result"]["sha"]
     assert git(flow.repo, "rev-parse", "main") == before                      # still only prepared
     (flow.repo / "README.md").write_text("editando\n")
-    kind, data = flow.error("merge.apply", ticket_id=ready["ticket_id"], merge_sha=ready["merge_sha"])
-    assert kind == "MERGE" and data["reason"] == "dirty" and data["files"] == ["README.md"]
-    assert (flow.repo / "README.md").read_text() == "editando\n"
-    git(flow.repo, "checkout", "--", "README.md")
     applied = flow("merge.apply", ticket_id=ready["ticket_id"], merge_sha=ready["merge_sha"])
     assert applied["state"] == "merged" and git(flow.repo, "rev-parse", "main") == ready["merge_sha"]
-    assert list((flow.repo / "demo").glob("*.md")) and git(flow.repo, "status", "--porcelain") == ""
+    assert list((flow.repo / "demo").glob("*.md")) and git(flow.repo, "status", "--porcelain").strip() == "M README.md"
+    assert (flow.repo / "README.md").read_text() == "editando\n"                 # theirs, and still uncommitted
     assert flow("merge.status", project_id=pid)["ahead"] == 0
 
 

@@ -23,6 +23,13 @@ export function allSourceStatesUnknown(sources: readonly Pick<BranchMergeSource,
   return !checked || sources.every((source) => (source.state ?? null) === null);
 }
 
+/** The source of a ticket that joins the user's uncommitted changes. No branch can have this name. */
+export const UNCOMMITTED = "uncommitted changes";
+
+export function joinsChanges(sources: readonly Pick<BranchMergeSource, "name">[]): boolean {
+  return sources.length === 1 && sources[0]!.name === UNCOMMITTED;
+}
+
 export function currentSourceIndex(sources: readonly Pick<BranchMergeSource, "state">[], checked: boolean): number {
   if (!checked) return -1;
   return sources.findIndex((source) => (source.state ?? null) === "current");

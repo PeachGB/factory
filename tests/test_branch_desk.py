@@ -399,16 +399,15 @@ def test_apply_on_a_checkout(desk: Desk) -> None:
     git(desk.repo, "checkout", "-q", "main")
     ticket_id, sha = desk.ready("clean")
     (desk.repo / "f").write_text("mine\n")
-    assert desk.get(ticket_id)["blocked"]["reason"] == "dirty"
-    assert desk.apply_fails(ticket_id, sha, "dirty").data["files"] == ["f"]
-    assert (desk.repo / "f").read_text() == "mine\n"
-    git(desk.repo, "checkout", "-q", "--", "f")
+    view = desk.get(ticket_id)
+    assert view["blocked"] is None and view["kept"] == 1
     (desk.repo / "one").write_text("mine too\n")
     assert desk.apply_fails(ticket_id, sha, "untracked").data["files"] == ["one"]
     assert (desk.repo / "one").read_text() == "mine too\n"
     (desk.repo / "one").unlink()
     assert desk.apply(ticket_id, sha)["state"] == "merged"
-    assert (desk.repo / "one").read_text() == "1\n" and git(desk.repo, "status", "--porcelain") == ""
+    assert (desk.repo / "one").read_text() == "1\n" and (desk.repo / "f").read_text() == "mine\n"
+    assert git(desk.repo, "status", "--porcelain") == "M f"           # the helper strips it
 
 
 def test_apply_works_on_a_destination_that_is_not_the_one_of_the_project(desk: Desk) -> None:
@@ -1036,3 +1035,152 @@ def test_renew_reads_the_project_again_with_its_lock(desk: Desk) -> None:
         desk.desk.renew(desk.project, ticket_id, gone)
     assert len(desk.queue.list(project_id="p")) == 1
     assert desk.desk.renew(desk.project, ticket_id, lambda: desk.project)["state"] == "preparing"
+
+
+# --- the user's uncommitted changes in the same lines ----------------------------------------------------------
+
+def _clash(desk: Desk) -> tuple[str, str]:
+    """A merge that is ready and changes the line that the user is changing."""
+    git(desk.repo, "checkout", "-q", "-b", "lines", "main")
+    (desk.repo / "f").write_text("from the branch\n")
+    git(desk.repo, "commit", "-qam", "lines")
+    git(desk.repo, "checkout", "-q", "main")
+    desk.tips["lines"] = desk.tip("lines")
+    ticket_id, sha = desk.ready("lines")
+    (desk.repo / "f").write_text("mine\n")
+    assert desk.get(ticket_id)["blocked"]["reason"] == "dirty"
+    desk.apply_fails(ticket_id, sha, "dirty")
+    return ticket_id, sha
+
+
+def _joined(desk: Desk, ticket_id: str, text: str) -> str:
+    """What the resolver, the commit node and the worker do."""
+    row = desk.queue.get_branch_merge(ticket_id)
+    ticket = desk.queue.get(ticket_id)
+    assert row is not None and ticket is not None and ticket.checks == ["true"]
+    workspace = BranchMergeWorkspace(desk.state, row)
+    ws = workspace.prepare(ticket_id, "Join", desk.repo)
+    step = workspace.merge_step(ws)
+    assert step is not None and "uncommitted" in step.plan["summary"] and step.index == 1
+    assert workspace.merge_branch(ws, step).files == ("f",)
+    assert "mine" in (ws.path / "f").read_text() and "from the branch" in (ws.path / "f").read_text()
+    (ws.path / "f").write_text(text)
+    workspace.commit(ws, step.plan["commit_message"], workspace.snapshot(ws))
+    assert workspace.merge_step(ws) is None
+    done = workspace.integrate(ws)
+    assert done.status == "integrated" and done.sha is not None
+    claim = desk.queue.claim(ticket_id)
+    assert claim is not None
+    with claim:
+        claim.done({"status": "integrated", "sha": done.sha, "diff": {"base": done.base, "head": done.sha}})
+    ended = desk.queue.get(ticket_id)
+    assert ended is not None
+    desk.desk.finished(ended)
+    return done.sha
+
+
+def test_devops_joins_the_uncommitted_changes_and_they_stay_uncommitted(desk: Desk) -> None:
+    ticket_id, sha = _clash(desk)
+    join = desk.desk.join(desk.project, ticket_id, sha)
+    BranchMergeView.model_validate(join)
+    assert desk.desk.join(desk.project, ticket_id, sha)["ticket_id"] == join["ticket_id"]          # clicked twice
+    assert (desk.repo / "f").read_text() == "mine\n" and desk.tip("main") == desk.target            # nothing moved
+    result = _joined(desk, join["ticket_id"], "from the branch and mine\n")
+    view = desk.get(join["ticket_id"])
+    assert view["state"] == "ready" and view["blocked"] is None and view["kept"] == 1
+    assert view["sources"][0]["now"] == "same"
+    with pytest.raises(MergeConflict):
+        desk.apply(join["ticket_id"], sha)
+    assert desk.apply(join["ticket_id"], result)["state"] == "merged"
+    # The branch has the merge and not the user's changes, which are in the files with the merge.
+    assert desk.tip("main") == sha and git(desk.repo, "show", "main:f") == "from the branch"
+    assert (desk.repo / "f").read_text() == "from the branch and mine\n"
+    assert git(desk.repo, "status", "--porcelain") == "M f"
+    assert desk.get(ticket_id)["state"] == "merged"
+    assert desk.apply(join["ticket_id"], result)["state"] == "merged"
+    assert desk.pins() == set()
+
+
+def test_edits_after_devops_joined_are_kept_or_joined_again(desk: Desk) -> None:
+    ticket_id, sha = _clash(desk)
+    join = desk.desk.join(desk.project, ticket_id, sha)["ticket_id"]
+    result = _joined(desk, join, "from the branch and mine\n")
+    (desk.repo / "f").write_text("mine, changed again\n")
+    assert desk.get(join)["blocked"]["reason"] == "dirty"
+    desk.apply_fails(join, result, "dirty")
+    again = desk.desk.join(desk.project, join, result)["ticket_id"]
+    assert again != join and desk.get(join)["state"] == "discarded" and desk.tip("main") == desk.target
+    second = _joined(desk, again, "mine, changed again, and from the branch\n")
+    (desk.repo / "g").write_text("new\n")               # and something else meanwhile, which fits
+    git(desk.repo, "add", "g")
+    assert desk.get(again)["blocked"] is None
+    assert desk.apply(again, second)["state"] == "merged" and desk.tip("main") == sha
+    assert (desk.repo / "f").read_text() == "mine, changed again, and from the branch\n"
+    assert git(desk.repo, "status", "--porcelain").split("\n") == ["M f", "A  g"]
+
+
+def test_a_join_ends_when_the_branch_moves(desk: Desk) -> None:
+    ticket_id, sha = _clash(desk)
+    join = desk.desk.join(desk.project, ticket_id, sha)["ticket_id"]
+    _joined(desk, join, "both\n")
+    git(desk.repo, "commit", "-qam", "the user commits it")
+    assert desk.get(join)["state"] == "discarded" and desk.get(ticket_id)["state"] == "stale"
+    with pytest.raises(MergeError) as caught:
+        desk.desk.join(desk.project, ticket_id, sha)
+    assert caught.value.reason == "target_moved"
+
+
+def test_nothing_to_join(desk: Desk) -> None:
+    git(desk.repo, "checkout", "-q", "main")
+    ticket_id, sha = desk.ready("clean")
+    with pytest.raises(MergeError) as caught:
+        desk.desk.join(desk.project, ticket_id, sha)
+    assert caught.value.reason == "nothing"
+    with pytest.raises(LookupError):
+        desk.desk.join(desk.project, "t-00000000", sha)
+
+
+@pytest.mark.parametrize("how", ["stash", "branch"])
+def test_the_result_of_devops_is_not_thrown_away_when_the_changes_are_gone(desk: Desk, how: str) -> None:
+    ticket_id, sha = _clash(desk)
+    join = desk.desk.join(desk.project, ticket_id, sha)["ticket_id"]
+    result = _joined(desk, join, "both\n")
+    git(desk.repo, *(["stash", "-q"] if how == "stash" else ["checkout", "-q", "-b", "elsewhere"]))
+    assert desk.get(join)["blocked"]["reason"] == "changes_gone"
+    desk.apply_fails(join, result, "changes_gone")
+    assert desk.tip("main") == desk.target and desk.get(join)["state"] == "ready"
+    git(desk.repo, *(["stash", "pop", "-q"] if how == "stash" else ["checkout", "-q", "main"]))
+    assert desk.apply(join, result)["state"] == "merged" and (desk.repo / "f").read_text() == "both\n"
+
+
+def test_the_result_of_devops_does_not_replace_an_ignored_file(desk: Desk) -> None:
+    git(desk.repo, "checkout", "-q", "-b", "lines", "main")
+    (desk.repo / "f").write_text("from the branch\n")
+    git(desk.repo, "commit", "-qam", "lines")
+    git(desk.repo, "checkout", "-q", "main")
+    desk.tips["lines"] = desk.tip("lines")
+    ticket_id, sha = desk.ready("lines")
+    git(desk.repo, "rm", "-q", "--cached", "f")
+    (desk.repo / ".git/info/exclude").write_text("f\n")
+    (desk.repo / "f").write_text("a secret\n")
+    assert desk.get(ticket_id)["blocked"]["reason"] == "dirty"
+    join = desk.desk.join(desk.project, ticket_id, sha)["ticket_id"]
+    row = desk.queue.get_branch_merge(join)
+    assert row is not None
+    workspace = BranchMergeWorkspace(desk.state, row)
+    ws = workspace.prepare(join, "Join", desk.repo)
+    step = workspace.merge_step(ws)
+    assert step is not None
+    workspace.merge_branch(ws, step)
+    (ws.path / "f").write_text("from the branch\n")
+    workspace.commit(ws, step.plan["commit_message"], workspace.snapshot(ws))
+    done = workspace.integrate(ws)
+    assert done.sha is not None
+    claim = desk.queue.claim(join)
+    assert claim is not None
+    with claim:
+        claim.done({"status": "integrated", "sha": done.sha, "diff": {"base": done.base, "head": done.sha}})
+    blocked = desk.get(join)["blocked"]
+    assert blocked["reason"] == "untracked" and blocked["files"] == ["f"]
+    desk.apply_fails(join, done.sha, "untracked")
+    assert (desk.repo / "f").read_text() == "a secret\n" and desk.tip("main") == desk.target

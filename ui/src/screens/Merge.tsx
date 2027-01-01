@@ -65,14 +65,27 @@ function Current({ merge, project, busy, run }: { merge: MergeDoc; project: Proj
       <div className="grow stack">
         <h2>{t("mergeReadyTitle")}</h2>
         <p>{ticket ? t("mergeReadyJoined") : t("mergeReadySame")}{t("mergeReadyAcceptPre")}<code>{merge.target_branch}</code>{t("mergeReadyAcceptPost")}</p>
+        {!!merge.kept && <p>{t(merge.kept === 1 ? "mergeKeepsOne" : "mergeKeepsMany", { n: merge.kept })}</p>}
         {stop && <div className="stack">
           <p><strong>{stop.reason ? mergeReason(stop.reason) : t("mergeBlockedDefault")}</strong></p>
           {!!stop.files?.length && <ul className="bullets mono">{stop.files.slice(0, 20).map((f) => <li key={f}>{visible(f)}</li>)}</ul>}
-          {stop.command && <details><summary>{t("mergeDoManual")}</summary><pre className="well output">{visible(stop.command)}</pre></details>}
+          {stop.command && stop.reason !== "dirty" && <details><summary>{t("mergeDoManual")}</summary><pre className="well output">{visible(stop.command)}</pre></details>}
         </div>}
-        <div className="row"><Button kind="call" icon="merge" busy={busy} disabled={!merge.merge_sha} onClick={() => run(() => call("merge.apply", { ticket_id: merge.ticket_id, merge_sha: merge.merge_sha! }))}>{t("mergeApply", { branch: merge.target_branch })}</Button>
+        {stop?.reason === "dirty" && <p>{t("mergeJoinExplain")}</p>}
+        <div className="row">{stop?.reason === "dirty" && merge.merge_sha
+          ? <JoinButton project={id} ticket={merge.ticket_id} sha={merge.merge_sha} busy={busy} run={run} />
+          : <Button kind="call" icon="merge" busy={busy} disabled={!merge.merge_sha} onClick={() => run(() => call("merge.apply", { ticket_id: merge.ticket_id, merge_sha: merge.merge_sha! }))}>{t("mergeApply", { branch: merge.target_branch })}</Button>}
           {ticket && <Button onClick={() => go({ at: "ticket", project: id, ticket })}>{t("mergeSeeWhatDevopsDid")}</Button>}{discard}</div>
       </div>
     </section>
   );
+}
+
+/** The uncommitted changes and the merge touch the same lines: a ticket where DevOps joins them. */
+export function JoinButton({ project, ticket, sha, busy, run }: { project: string; ticket: string; sha: string; busy: boolean; run: (work: () => Promise<unknown>) => void }) {
+  const { t } = useText();
+  return <Button kind="call" icon="merge" className="btn-wrap" busy={busy} onClick={() => run(async () => {
+    const made = await call("merge.join", { ticket_id: ticket, merge_sha: sha });
+    go({ at: "ticket", project, ticket: made.ticket_id });
+  })}>{t("mergeJoin")}</Button>;
 }

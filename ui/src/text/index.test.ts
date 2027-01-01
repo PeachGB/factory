@@ -254,12 +254,13 @@ describe("branch merge copy", () => {
   it("maps MERGE and branch reasons in both languages", () => {
     const es = createText("es");
     const en = createText("en");
-    for (const reason of ["branches", "target_rewritten", "too_many"]) {
+    for (const reason of ["branches", "target_rewritten", "too_many", "changes_gone"]) {
       expect(es.mergeReason(reason)).toBe(es.errorText(new ApiError("MERGE", { reason }, "")));
       expect(en.mergeReason(reason)).toBe(en.errorText(new ApiError("MERGE", { reason }, "")));
     }
     expect(es.mergeReason("branches")).toBe("Algunas ramas ya no se pueden elegir. Revisá las marcadas.");
     expect(en.mergeReason("too_many")).toBe("There are already 5 open branch merges. Finish or discard one.");
+    expect(es.errorText(new ApiError("MERGE", { reason: "failed", saved: "refs/x/1" }, ""))).toContain("refs/x/1");
     const reasons = ["encoding", "name", "symbolic", "not_commit", "missing", "moved", "integration", "ticket", "destination", "duplicate", "contained", "unrelated", "filters"];
     for (const reason of reasons) {
       expect(es.branchReason(reason), reason).not.toBe("");

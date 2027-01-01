@@ -89,6 +89,7 @@ ConditionOp = Literal["in", "any_glob", "gt"]
 MergeReason = Literal[
     "nothing", "no_target", "target_moved", "dirty", "untracked",
     "in_progress", "failed", "branches", "target_rewritten", "too_many",
+    "changes_gone",
 ]
 BranchReason = Literal[
     "encoding", "name", "symbolic", "not_commit", "missing", "moved",
@@ -306,6 +307,7 @@ class Merge(_Strict):
     integration_sha: Sha
     merge_sha: Sha | None = None
     blocked: MergeBlocked | None = None
+    kept: int = 0                   # files with uncommitted changes that the merge leaves as they are
 
 
 class MergeStatus(_Strict):
@@ -361,6 +363,7 @@ class BranchMerge(_Strict):
     merge_sha: Sha | None = None
     sources: list[BranchMergeSource]
     blocked: MergeBlocked | None = None
+    kept: int = 0                   # files with uncommitted changes that the merge leaves as they are
     checked: bool                   # false: git was busy or slow, and this is only what was stored
 
 
@@ -1633,8 +1636,8 @@ class BranchMergeCreateParams(_Strict):
     @field_validator("client_key")
     @classmethod
     def _not_reserved(cls, value: str) -> str:
-        if value.startswith("renew:"):
-            raise ValueError("this prefix is reserved for branch_merge.renew")
+        if value.startswith(("renew:", "join:")):
+            raise ValueError("this prefix is reserved for branch_merge.renew and merge.join")
         return value
 
 
@@ -1647,6 +1650,15 @@ class BranchMergeRenewParams(_Strict):
 
 
 class BranchMergeRenewResult(BranchMerge):
+    pass
+
+
+class MergeJoinParams(_Strict):
+    ticket_id: Id
+    merge_sha: Sha
+
+
+class MergeJoinResult(BranchMerge):
     pass
 
 
@@ -1805,6 +1817,7 @@ class MergeErrorData(_Strict):
     files: list[str] | None = None
     path: str | None = None
     command: str | None = None
+    saved: str | None = None            # the ref with the uncommitted changes, when the files may be half written
     branches: list[BranchRefusal] | None = None
 
 
@@ -2196,6 +2209,9 @@ METHODS: dict[str, Method] = {
     "merge.apply": Method(
         MergeApplyParams, MergeApplyResult,
         ("MERGE", "BAD_STATE", "CONFLICT"), True,
+    ),
+    "merge.join": Method(
+        MergeJoinParams, MergeJoinResult, ("MERGE", "BAD_STATE", "CONFLICT"), True,
     ),
     "merge.discard": Method(
         MergeDiscardParams, MergeDiscardResult, ("BAD_STATE",), True,

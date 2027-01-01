@@ -429,17 +429,18 @@ def test_merge_apply_real_rebase_in_progress_refused_through_api(
         _git(repo, "rebase", "--abort", check=False)
 
 
-def test_merge_apply_dirty_reports_files_and_clean_apply_recovers(
+def test_merge_apply_keeps_uncommitted_changes_and_stops_on_the_same_lines(
     api: Api, tmp_path: Path,
 ) -> None:
     repo = _new_repo(tmp_path / "web")
-    pid, merge = api.ready(repo)
+    pid = api.add(repo)["doc"]["id"]
+    api.land(repo, lambda w: (w / "README.md").write_text("from the ticket\n", encoding="utf-8"))
+    merge = api.call("merge.prepare", project_id=pid)
     (repo / "README.md").write_text("uncommitted\n", encoding="utf-8")
     status = api.call("merge.status", project_id=pid)
     blocked = status["current"]["blocked"]
     assert blocked["reason"] == "dirty" and blocked["files"] == ["README.md"]
     assert blocked["path"] == str(repo)
-    assert blocked["command"] == f"git -C {repo} merge --ff-only {merge['merge_sha']}"
     kind, data = api.error(
         "merge.apply", ticket_id=merge["ticket_id"], merge_sha=merge["merge_sha"],
     )
@@ -447,10 +448,15 @@ def test_merge_apply_dirty_reports_files_and_clean_apply_recovers(
     assert data["files"] == ["README.md"] and data["path"] == str(repo)
     assert (repo / "README.md").read_text(encoding="utf-8") == "uncommitted\n"
     _git(repo, "checkout", "--", "README.md")
+    (repo / "user.txt").write_text("mine\n", encoding="utf-8")
+    _git(repo, "add", "user.txt")
+    current = api.call("merge.status", project_id=pid)["current"]
+    assert current["blocked"] is None and current["kept"] == 1
     applied = api.call(
         "merge.apply", ticket_id=merge["ticket_id"], merge_sha=merge["merge_sha"],
     )
     assert applied["state"] == "merged"
+    assert _git(repo, "status", "--porcelain").stdout == "A  user.txt\n"
 
 
 def test_merge_apply_untracked_reports_files_and_recovery(

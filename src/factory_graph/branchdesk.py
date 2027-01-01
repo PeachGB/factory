@@ -9,6 +9,7 @@ import json
 import os
 import threading
 import time
+import uuid
 from collections.abc import Callable, Iterable, Iterator, Mapping, Sequence
 from contextlib import contextmanager
 from dataclasses import dataclass, replace
@@ -16,13 +17,14 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Protocol
 
+from . import carry
 from .api.schema import ProjectDoc
-from .branchmerge import plain
+from .branchmerge import UNCOMMITTED, plain
 from .contracts import WorkspaceError, shown
 from .gitflow import _LIST_CAP, _Ctx, _decode
 from .integration import Integration, ProjectGit, Tips
 from .mergeflow import ACTIVE, MergeConflict, MergeDesk, MergeError, MergeStateError, proposal_ref
-from .queue import BranchMerge, ConflictError, Source, Ticket, TicketQueue
+from .queue import BranchMerge, ConflictError, Merge, Source, Ticket, TicketQueue
 
 MAX_SOURCES = 10
 MAX_OPEN = 5
@@ -388,7 +390,8 @@ class BranchDesk:
 
     def _add(
         self, project: ProjectDoc, git: ProjectGit, target: str, target_sha: str, start_sha: str,
-        sources: Sequence[Source], client_key: str, *, replaces: str | None = None,
+        sources: Sequence[Source], client_key: str, *, replaces: str | None = None, title: str | None = None,
+        checks: Sequence[str] | None = None,
     ) -> BranchMerge:
         # Before the row, which gives the id: a ticket never waits on commits that git may drop.
         shas = {target_sha, start_sha, *(source.sha for source in sources)}
@@ -396,9 +399,9 @@ class BranchDesk:
         self._move_refs(git, [f"update {_PINS}{_unborn(project.id)}/{sha} {sha}" for sha in shas])
         count = "1 rama" if len(sources) == 1 else f"{len(sources)} ramas"
         row = self.queue.add_branch_merge(
-            title=f"Merge de {count} en {plain(target)}", details=_details(target, target_sha, sources),
+            title=title or f"Merge de {count} en {plain(target)}", details=_details(target, target_sha, sources),
             repo=project.repo, project_id=project.id, target_branch=target, target_sha=target_sha,
-            start_sha=start_sha, sources=sources, client_key=client_key, replaces=replaces,
+            start_sha=start_sha, sources=sources, client_key=client_key, replaces=replaces, checks=checks,
         )
         try:
             self._sweep(git, project.id)
@@ -432,6 +435,58 @@ class BranchDesk:
         )
         self._event(replace(row, state="discarded"))
         return new
+
+    def join(
+        self, project: ProjectDoc, ticket_id: str, merge_sha: str, again: Callable[[], ProjectDoc] | None = None,
+    ) -> dict[str, Any]:
+        """A ticket where DevOps joins the user's uncommitted changes with a merge that changes the same lines.
+        Nothing of the user's moves: they accept the result like any other, and it stays uncommitted."""
+        with self.integration.locked(project.id):
+            project = self._same(project, again)
+            row = self._join(project, ticket_id, merge_sha)
+        return self._shown(project, row)
+
+    def _join(self, project: ProjectDoc, ticket_id: str, merge_sha: str) -> BranchMerge:
+        ready: Merge | BranchMerge | None = (
+            self.queue.get_branch_merge(ticket_id) or self.queue.get_merge(ticket_id)
+        )
+        if ready is None or ready.project_id != project.id:
+            raise LookupError(ticket_id)
+        if ready.merge_sha != merge_sha:
+            raise MergeConflict(str(ready.merge_sha))
+        if ready.state != "ready":
+            raise MergeStateError(ready.state, ("ready",))
+        git = self._git(project, ready.target_branch)
+        tip = git._tip(git.repo, str(git.target_ref))
+        if tip is None:
+            raise MergeError("no_target", "the destination does not exist any more")
+        landing, resolved = _way(ready)
+        if not git._is_ancestor(git.repo, tip, str(landing.merge_sha)):
+            raise MergeError("target_moved", "the destination has new commits")
+        try:
+            self._desk._check_checkout(git, landing, Tips("", tip), resolved)  # type: ignore[arg-type]
+        except MergeError as exc:
+            if exc.reason != "dirty":
+                raise
+            path = Path(exc.data["path"])
+        else:
+            raise MergeError("nothing", "the uncommitted changes fit")
+        git_dir = Path(git._one(
+            _Ctx(cwd=path, git_dir=None), ["rev-parse", "--path-format=absolute", "--absolute-git-dir"],  # type: ignore[arg-type]
+        ))
+        changes = carry.capture(git, _Ctx(cwd=path, git_dir=git_dir, work_tree=path), tip)
+        for row in self.queue.branch_merges(project.id):        # pressed twice
+            if (
+                row.state in ACTIVE and row.ticket_id != ticket_id and row.start_sha == landing.merge_sha and _joins(row)
+                and git._rev_tree(git.repo, row.sources[0].sha) == git._rev_tree(git.repo, changes)
+            ):
+                return row
+        return self._add(
+            project, git, ready.target_branch, tip, str(landing.merge_sha), [Source(UNCOMMITTED, changes)],
+            f"join:{uuid.uuid4().hex}", title=f"Unir tus cambios sin commitear con el merge en {plain(ready.target_branch)}",
+            # The user's work can be half done, and it is not going to be committed: no check decides about it.
+            checks=["true"], replaces=ticket_id if _joins(ready) else None,
+        )
 
     def finished(self, ticket: Ticket) -> None:
         """The ticket is done: its commit waits for the user, unless they discarded it meanwhile."""
@@ -524,7 +579,7 @@ class BranchDesk:
                 "name": item.name, "sha": item.sha, "state": None if row.merge_sha is None else "done",
                 "now": None, "inside": item.inside,
             } for item in row.sources],
-            "blocked": None, "checked": False,
+            "blocked": None, "kept": 0, "checked": False,
         }
 
     def _view(self, git: ProjectGit, row: BranchMerge, heads: dict[str, _Head] | None = None) -> dict[str, Any]:
@@ -538,13 +593,16 @@ class BranchDesk:
             return {
                 "name": item.name, "sha": item.sha,
                 "state": "done" if item.sha in done else "current" if item is current else "waiting",
-                "now": "gone" if head is None else "same" if head.sha == item.sha else "moved",
+                "now": (
+                    "same" if item.name == UNCOMMITTED
+                    else "gone" if head is None else "same" if head.sha == item.sha else "moved"
+                ),
                 "inside": item.inside,      # it came with that one: no step and no review of its own
             }
 
         return {
             **self._stored(row), "sources": [source(item) for item in row.sources],
-            "blocked": self._blocked(git, row), "checked": True,
+            **self._landing(git, row), "checked": True,
         }
 
     def _done(self, git: ProjectGit, row: BranchMerge) -> set[str]:
@@ -571,20 +629,21 @@ class BranchDesk:
             self._ancestry[newer, older] = known
         return known
 
-    def _blocked(self, git: ProjectGit, row: BranchMerge) -> dict[str, Any] | None:
+    def _landing(self, git: ProjectGit, row: BranchMerge) -> dict[str, Any]:
+        """What stops the merge, and how many files with uncommitted changes it leaves as they are."""
         if row.state not in ("ready", "stale"):
-            return None
+            return {"blocked": None}
         tip = git._tip(git.repo, str(git.target_ref))
         if tip is None or self._alias(git):
-            return {"reason": "no_target"}
+            return {"blocked": {"reason": "no_target"}}
         if row.state == "stale":
             kept = git._is_ancestor(git.repo, row.target_sha, tip)
-            return {"reason": "target_moved" if kept else "target_rewritten"}
+            return {"blocked": {"reason": "target_moved" if kept else "target_rewritten"}}
         try:
-            self._desk._check_checkout(git, row, Tips("", tip))  # type: ignore[arg-type]
+            landing, resolved = _way(row)
+            return {"blocked": None, "kept": self._desk.kept(git, landing, Tips("", tip), resolved)}  # type: ignore[arg-type]
         except MergeError as exc:
-            return {"reason": exc.reason, **exc.data}
-        return None
+            return {"blocked": {"reason": exc.reason, **exc.data}}
 
     # --- the user's click --------------------------------------------------------------
 
@@ -598,6 +657,8 @@ class BranchDesk:
                 raise MergeConflict(row.merge_sha)
             if row.merge_sha is None or row.state not in ("ready", "stale", "merged"):
                 raise MergeStateError(row.state, ("ready",))
+            landing, resolved = _way(row)
+            merge_sha = str(landing.merge_sha)
             for _attempt in range(3):
                 tip = self._destination(project, git, row)
                 if git._is_ancestor(git.repo, merge_sha, tip):
@@ -609,10 +670,12 @@ class BranchDesk:
                 if not git._is_ancestor(git.repo, tip, merge_sha):
                     self._set(row, state="stale")
                     raise MergeError("target_moved", "the destination has new commits")
-                self._desk._advance(git, row, Tips("", tip), deref=False)  # type: ignore[arg-type]
+                self._desk._advance(git, landing, Tips("", tip), deref=False, resolved=resolved)  # type: ignore[arg-type]
             else:
                 raise MergeError("failed", "the destination keeps moving")
             row = self._set(row, state="merged")
+            if resolved is not None:
+                self._settled(project, git)         # the merge that these changes were joined with landed too
             self._sweep(git, project.id)
             return self._view(git, row)
 
@@ -672,10 +735,12 @@ class BranchDesk:
         tip = git._tip(git.repo, str(git.target_ref))
         if tip is None:
             return replace(row, state="stale")
-        if git._is_ancestor(git.repo, row.merge_sha, tip):
+        lands = str(_way(row)[0].merge_sha)
+        if git._is_ancestor(git.repo, lands, tip):
             return replace(row, state="merged")
-        fits = git._is_ancestor(git.repo, row.target_sha, tip) and git._is_ancestor(git.repo, tip, row.merge_sha)
-        return replace(row, state="ready" if fits else "stale")
+        fits = git._is_ancestor(git.repo, row.target_sha, tip) and git._is_ancestor(git.repo, tip, lands)
+        # The merge it was for has to be prepared again, and then the changes may fit.
+        return replace(row, state="ready" if fits else "discarded" if _joins(row) else "stale")
 
     def _set(self, row: BranchMerge, **fields: Any) -> BranchMerge:
         if all(getattr(row, key) == value for key, value in fields.items()):
@@ -726,6 +791,18 @@ class BranchDesk:
             return owner == _unborn(project_id) or (owner in rows and rows[owner].state not in ACTIVE)
 
         self._move_refs(git, [f"delete {ref}" for ref in refs if ended(ref)], check=False)
+
+
+def _joins(row: Merge | BranchMerge) -> bool:
+    return isinstance(row, BranchMerge) and [source.name for source in row.sources] == [UNCOMMITTED]
+
+
+def _way(row: Merge | BranchMerge) -> tuple[Merge | BranchMerge, carry.Resolved | None]:
+    """What lands on the branch. Of a ticket that joined the user's changes that is only the merge they were joined
+    with: its own result goes to the files, uncommitted."""
+    if row.merge_sha is None or not isinstance(row, BranchMerge) or not _joins(row):
+        return row, None
+    return replace(row, merge_sha=row.start_sha), carry.Resolved(row.sources[0].sha, row.merge_sha)
 
 
 def _unborn(project_id: str) -> str:

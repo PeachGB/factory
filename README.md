@@ -326,8 +326,12 @@ checks and reviews each branch. The destination and the source branches are not 
 and nothing is pushed.
 
 When all branches are merged, the ticket shows **Merge to <destination>**. Clicking it moves the
-destination to that exact result, with the same rules as the project merge: fast-forward only, and it
-reports dirty files, untracked files or a git operation in progress if the destination is checked out. If
+destination to that exact result, with the same rules as the project merge: fast-forward only. Your
+uncommitted changes stay in your folder, uncommitted, on top of the result. If they touch the same lines as
+the merge, **Let DevOps join them** makes a ticket that joins both in a copy; your files change only when you
+accept it. Before changing files that you were editing, the app keeps a copy of your changes that
+`git stash apply` can read, under `refs/factory-graph/uncommitted/`. It stops if an untracked file of yours is in
+the way or a git operation is in progress there. If
 the destination moved in the meantime, the merge is stale and **Prepare again** starts a new ticket with
 the remaining commits; **Discard** cancels the ticket and deletes its result. The source branches are
 never modified. A project can have up to 5 open branch merges, and one merge can include up to 10

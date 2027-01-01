@@ -2,7 +2,8 @@
 
 A merge ticket builds and checks the merge commit in its own worktree and leaves it under
 refs/factory-graph/merge/<ticket>. The user's branch moves only in MergeDesk.apply, which is the user's
-click: always a fast-forward to exactly the commit they saw, never forced, stashed or pushed.
+click: always a fast-forward to exactly the commit they saw, never forced or pushed. What they have
+uncommitted in that checkout stays there, uncommitted, on top of the result (carry.py).
 """
 from __future__ import annotations
 
@@ -10,9 +11,11 @@ import json
 import os
 import secrets
 import shlex
+from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
+from . import carry
 from .api.schema import ProjectDoc
 from .contracts import IntegrationResult, WorkspaceError, WorkspaceInfo
 from .gitflow import GitWorkspace, _Ctx, _decode, _read_regular
@@ -23,6 +26,7 @@ ACTIVE = ("preparing", "ready", "stale")
 MAX_FILES = 50
 MAX_COMMITS = 20_000
 _BUSY = ("MERGE_HEAD", "CHERRY_PICK_HEAD", "REVERT_HEAD", "BISECT_LOG", "rebase-merge", "rebase-apply", "index.lock")
+_UNMERGED = (b"DD", b"AU", b"UD", b"UA", b"DU", b"AA", b"UU")
 
 
 class MergeError(Exception):
@@ -43,6 +47,14 @@ class MergeStateError(Exception):
 
 class MergeConflict(Exception):
     """The user confirmed a commit that is not the one prepared."""
+
+
+@dataclass(frozen=True)
+class Checkout:
+    """Where the user has the branch, and what they have there without a commit."""
+    ctx: _Ctx
+    changed: tuple[str, ...]            # tracked files only
+    both: tuple[str, ...]               # those that the merge changes too
 
 
 def proposal_ref(ticket_id: str) -> str:
@@ -176,19 +188,24 @@ class MergeDesk:
         return self._set(merge, state="ready" if fits else "stale")
 
     def _view(self, git: ProjectGit, tips: Tips, merge: Merge) -> dict[str, Any]:
-        blocked = None
+        blocked, kept = None, 0
         if merge.state == "stale":
             blocked = {"reason": "target_moved"}
         elif merge.state == "ready":
             try:
-                self._check_checkout(git, merge, tips)
+                kept = self.kept(git, merge, tips)
             except MergeError as exc:
                 blocked = {"reason": exc.reason, **exc.data}
         return {
             "ticket_id": merge.ticket_id, "state": merge.state, "target_branch": merge.target_branch,
             "target_sha": merge.target_sha, "integration_sha": merge.integration_sha, "merge_sha": merge.merge_sha,
-            "blocked": blocked,
+            "blocked": blocked, "kept": kept,
         }
+
+    def kept(self, git: ProjectGit, merge: Merge, tips: Tips, resolved: carry.Resolved | None = None) -> int:
+        """How many files with uncommitted changes the merge would leave as they are. Raises what stops it."""
+        place = self._check_checkout(git, merge, tips, resolved)
+        return 0 if place is None else len(place.changed)
 
     def _set(self, merge: Merge, **fields: Any) -> Merge:
         if all(getattr(merge, key) == value for key, value in fields.items()):
@@ -294,17 +311,37 @@ class MergeDesk:
         self.integration.refresh_after(project)
         return view
 
-    def _advance(self, git: ProjectGit, merge: Merge, tips: Tips, *, deref: bool = True) -> None:
+    def _advance(
+        self, git: ProjectGit, merge: Merge, tips: Tips, *, deref: bool = True, resolved: carry.Resolved | None = None,
+    ) -> None:
         assert tips.target is not None and merge.merge_sha is not None
         target_ref = str(git.target_ref)
-        checkout = self._check_checkout(git, merge, tips)
-        if checkout is None:
+        place = self._check_checkout(git, merge, tips, resolved)
+        if place is None:
             git._update_ref(git.repo, target_ref, merge.merge_sha, tips.target, deref=deref)   # lost race: look again
             return
+        checkout = place.ctx
         where = {"path": str(checkout.cwd), "command": _command(checkout.cwd, merge.merge_sha)}
         # git merge moves whatever is checked out, and the user can switch branch while the checks above run.
         if _checked_out(git, checkout) != target_ref:
             raise MergeError("in_progress", "that checkout is on another branch now", **where)
+        if place.both:
+            try:
+                carry.land(
+                    git, checkout, tips.target, merge.merge_sha, place.both, merge.ticket_id,
+                    lambda: _checked_out(git, checkout) == target_ref, resolved,
+                )
+            except carry.Clash as exc:
+                raise MergeError("dirty", "the same lines changed", files=list(exc.files[:MAX_FILES]), **where) from exc
+            except FileExistsError as exc:
+                raise MergeError("in_progress", "another git operation is in progress there", **where) from exc
+            except carry.InTheWay as exc:
+                raise MergeError("untracked", str(exc), files=list(exc.files[:MAX_FILES]), path=where["path"]) from exc
+            except carry.Half as exc:
+                raise MergeError("failed", str(exc), saved=exc.saved, path=where["path"]) from exc
+            except (WorkspaceError, OSError) as exc:
+                raise MergeError("failed", str(exc), path=where["path"]) from exc
+            return
         result = git._run(
             checkout, ["merge", "--ff-only", "--no-autostash", "--no-stat", merge.merge_sha],
             conf=("merge.autoStash=false", "submodule.recurse=false"), check=False,
@@ -321,7 +358,9 @@ class MergeDesk:
                 f"advancing. Look at it: it may have moved to {merge.merge_sha}", **where,
             )
 
-    def _check_checkout(self, git: ProjectGit, merge: Merge, tips: Tips) -> _Ctx | None:
+    def _check_checkout(
+        self, git: ProjectGit, merge: Merge, tips: Tips, resolved: carry.Resolved | None = None,
+    ) -> Checkout | None:
         """Where the user has the branch checked out, or None. Raises when it cannot advance there now."""
         assert merge.merge_sha is not None and tips.target is not None
         target_ref = str(git.target_ref)
@@ -351,11 +390,11 @@ class MergeDesk:
                         path=str(path), command=_command(path, merge.merge_sha),
                     )
         entry, _ = git._find_checked_out(git.repo, target_ref)
-        if entry is None:
+        if entry is None or not Path(entry["worktree"]).is_dir():
+            if resolved is not None:
+                raise MergeError("changes_gone", "the uncommitted changes are not there any more")
             return None
         path = Path(entry["worktree"])
-        if not path.is_dir():
-            return None
         git_dir = Path(git._one(
             _Ctx(cwd=path, git_dir=None), ["rev-parse", "--path-format=absolute", "--absolute-git-dir"],  # type: ignore[arg-type]
         ))
@@ -371,9 +410,32 @@ class MergeDesk:
             ],
             env_extra={"GIT_OPTIONAL_LOCKS": "0"}, allow_truncated=True,
         )
-        dirty = [_decode(item[3:]) for item in status.stdout.split(b"\0") if item]
-        if dirty:
-            raise MergeError("dirty", "there are changes without a commit", files=dirty[:MAX_FILES], **where)
+        entries = [item for item in status.stdout.split(b"\0") if item]
+        unfinished = [_decode(item[3:]) for item in entries if item[:2] in _UNMERGED]
+        if unfinished:                  # after `git stash apply`, for one: git keeps no other trace of it
+            raise MergeError("in_progress", "there are conflicts to resolve there", files=unfinished[:MAX_FILES], **where)
+        changed = tuple(_decode(item[3:]) for item in entries)
+        both: tuple[str, ...] = ()
+        if changed:
+            landing = git._run(
+                git.repo, ["diff", "--no-renames", "--name-only", "-z", tips.target, merge.merge_sha],
+                max_output=20_000_000,
+            )
+            touched = {_decode(item) for item in landing.stdout.split(b"\0") if item}
+            both = tuple(name for name in changed if name in touched)
+        if resolved is not None and not both:       # landing now would throw away what DevOps joined
+            raise MergeError("changes_gone", "the uncommitted changes are not there any more", path=str(path))
+        if both:
+            try:
+                carry.check(git, checkout, tips.target, merge.merge_sha, both, resolved)
+            except carry.Clash as exc:
+                raise MergeError("dirty", "the same lines changed", files=list(exc.files[:MAX_FILES]), **where) from exc
+            except carry.InTheWay as exc:
+                raise MergeError("untracked", str(exc), files=list(exc.files[:MAX_FILES]), path=str(path)) from exc
+            except (WorkspaceError, OSError) as exc:
+                if git._expired():
+                    raise
+                raise MergeError("failed", str(exc), files=list(both[:MAX_FILES]), path=str(path)) from exc
         added = git._run(
             git.repo, ["diff", "--no-renames", "--name-only", "--diff-filter=A", "-z", tips.target, merge.merge_sha],
             max_output=20_000_000,
@@ -386,55 +448,20 @@ class MergeDesk:
             )
             tracked = {
                 _decode(item) for item in tracked_res.stdout.split(b"\0") if item
-            }
+            } | set(both)               # new files of the user that git already knows were joined above
             in_the_way = [
                 name for item in added.stdout.split(b"\0")
-                if item and _in_the_way(path, name := _decode(item), tracked)
+                if item and carry.in_the_way(path, name := _decode(item), tracked)
             ]
         if in_the_way:
-            raise MergeError("untracked", "new files are already there", files=in_the_way[:MAX_FILES], **where)
-        return checkout
+            raise MergeError("untracked", "new files are already there", files=in_the_way[:MAX_FILES], **({"path": str(path)} if both else where))
+        return Checkout(checkout, changed, both)
 
 
 def _checked_out(git: ProjectGit, checkout: _Ctx) -> str | None:
     """The branch that HEAD of this worktree ends in, or None when it is detached."""
     head = git._run(checkout, ["symbolic-ref", "--quiet", "HEAD"], check=False)
     return _decode(head.stdout).rstrip("\n") if head.exit_code == 0 else None
-
-
-def _in_the_way(root: Path, name: str, tracked: set[str]) -> bool:
-    """A file of the user's that git does not track, where a new one goes."""
-    path = root / name
-    # Outermost first: below a symlink, `is_symlink` answers for the other side.
-    for parent in reversed(path.relative_to(root).parents[:-1]):
-        if (root / parent).is_symlink():
-            return parent.as_posix() not in tracked
-    if os.path.lexists(path):
-        if path.is_dir() and not path.is_symlink():
-            prefix = name + "/"
-            if not any(item.startswith(prefix) for item in tracked):
-                return True
-            for dirpath, dirnames, filenames in os.walk(path, followlinks=False):
-                for filename in filenames:
-                    full = Path(dirpath) / filename
-                    rel = full.relative_to(root).as_posix()
-                    if rel not in tracked:
-                        return True
-                for dirname in dirnames:
-                    full = Path(dirpath) / dirname
-                    if full.is_symlink():
-                        rel = full.relative_to(root).as_posix()
-                        if rel not in tracked:
-                            return True
-            return False
-        return name not in tracked
-    for parent in path.parents:
-        if parent == root:
-            break
-        if parent.is_file():
-            rel = parent.relative_to(root).as_posix()
-            return rel not in tracked
-    return False
 
 
 def _command(path: Path, sha: str) -> str:

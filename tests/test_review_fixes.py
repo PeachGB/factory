@@ -532,11 +532,10 @@ def test_apply_with_a_symlink_checkout_keeps_uncommitted_work_safe(e: Env) -> No
     repo = _new_repo(e.tmp / "web")
     _pid, merge, wt = _symlink_checkout(e, repo)
     (wt / "README.md").write_text("uncommitted\n", encoding="utf-8")
-    before = _git(repo, "rev-parse", "main").stdout.strip()
-    with pytest.raises(server.RpcError) as caught:
-        e("merge.apply", ticket_id=merge["ticket_id"], merge_sha=merge["merge_sha"])
-    assert caught.value.kind == "MERGE" and caught.value.data["reason"] == "dirty"
-    assert _git(repo, "rev-parse", "main").stdout.strip() == before
+    assert e("merge.apply", ticket_id=merge["ticket_id"], merge_sha=merge["merge_sha"])["state"] == "merged"
+    assert _git(repo, "rev-parse", "main").stdout.strip() == merge["merge_sha"]
+    assert (wt / "README.md").read_text(encoding="utf-8") == "uncommitted\n"
+    assert _git(wt, "status", "--porcelain").stdout == " M README.md\n"
 
 
 @pytest.mark.parametrize("where", ["assign", "secure"])

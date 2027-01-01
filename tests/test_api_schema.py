@@ -33,7 +33,7 @@ EXPECTED_METHODS = {
     "provider.list", "provider.models", "provider.usage", "provider.save", "provider.remove", "key.set", "key.clear",
     "chat.threads", "chat.create", "chat.archive", "chat.set_model", "chat.messages", "chat.send",
     "job.get", "job.cancel", "proposal.confirm", "proposal.dismiss",
-    "merge.status", "merge.prepare", "merge.apply", "merge.discard",
+    "merge.status", "merge.prepare", "merge.apply", "merge.join", "merge.discard",
     "branch.list", "branch_merge.list", "branch_merge.get",
     "branch_merge.create", "branch_merge.renew", "branch_merge.apply",
     "branch_merge.discard",

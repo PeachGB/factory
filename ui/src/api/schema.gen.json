@@ -558,6 +558,11 @@
           "title": "Checked",
           "type": "boolean"
         },
+        "kept": {
+          "default": 0,
+          "title": "Kept",
+          "type": "integer"
+        },
         "merge_sha": {
           "anyOf": [
             {
@@ -667,6 +672,11 @@
         "checked": {
           "title": "Checked",
           "type": "boolean"
+        },
+        "kept": {
+          "default": 0,
+          "title": "Kept",
+          "type": "integer"
         },
         "merge_sha": {
           "anyOf": [
@@ -791,6 +801,11 @@
         "checked": {
           "title": "Checked",
           "type": "boolean"
+        },
+        "kept": {
+          "default": 0,
+          "title": "Kept",
+          "type": "integer"
         },
         "merge_sha": {
           "anyOf": [
@@ -981,6 +996,11 @@
         "checked": {
           "title": "Checked",
           "type": "boolean"
+        },
+        "kept": {
+          "default": 0,
+          "title": "Kept",
+          "type": "integer"
         },
         "merge_sha": {
           "anyOf": [
@@ -4350,6 +4370,11 @@
           "title": "Integration Sha",
           "type": "string"
         },
+        "kept": {
+          "default": 0,
+          "title": "Kept",
+          "type": "integer"
+        },
         "merge_sha": {
           "anyOf": [
             {
@@ -4438,6 +4463,11 @@
           "pattern": "^[0-9a-f]{40}(?:[0-9a-f]{24})?$",
           "title": "Integration Sha",
           "type": "string"
+        },
+        "kept": {
+          "default": 0,
+          "title": "Kept",
+          "type": "integer"
         },
         "merge_sha": {
           "anyOf": [
@@ -4630,10 +4660,23 @@
             "failed",
             "branches",
             "target_rewritten",
-            "too_many"
+            "too_many",
+            "changes_gone"
           ],
           "title": "Reason",
           "type": "string"
+        },
+        "saved": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Saved"
         }
       },
       "required": [
@@ -4667,6 +4710,121 @@
         "state"
       ],
       "title": "MergeEventData",
+      "type": "object"
+    },
+    "MergeJoinParams": {
+      "additionalProperties": false,
+      "properties": {
+        "merge_sha": {
+          "pattern": "^[0-9a-f]{40}(?:[0-9a-f]{24})?$",
+          "title": "Merge Sha",
+          "type": "string"
+        },
+        "ticket_id": {
+          "pattern": "^[a-z][a-z0-9-]{0,31}$",
+          "title": "Ticket Id",
+          "type": "string"
+        }
+      },
+      "required": [
+        "ticket_id",
+        "merge_sha"
+      ],
+      "title": "MergeJoinParams",
+      "type": "object"
+    },
+    "MergeJoinResult": {
+      "additionalProperties": false,
+      "properties": {
+        "blocked": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/MergeBlocked"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null
+        },
+        "checked": {
+          "title": "Checked",
+          "type": "boolean"
+        },
+        "kept": {
+          "default": 0,
+          "title": "Kept",
+          "type": "integer"
+        },
+        "merge_sha": {
+          "anyOf": [
+            {
+              "pattern": "^[0-9a-f]{40}(?:[0-9a-f]{24})?$",
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Merge Sha"
+        },
+        "sources": {
+          "items": {
+            "$ref": "#/$defs/BranchMergeSource"
+          },
+          "title": "Sources",
+          "type": "array"
+        },
+        "state": {
+          "enum": [
+            "preparing",
+            "ready",
+            "merged",
+            "stale",
+            "discarded"
+          ],
+          "title": "State",
+          "type": "string"
+        },
+        "target_branch": {
+          "title": "Target Branch",
+          "type": "string"
+        },
+        "target_sha": {
+          "pattern": "^[0-9a-f]{40}(?:[0-9a-f]{24})?$",
+          "title": "Target Sha",
+          "type": "string"
+        },
+        "ticket_id": {
+          "pattern": "^[a-z][a-z0-9-]{0,31}$",
+          "title": "Ticket Id",
+          "type": "string"
+        },
+        "ticket_state": {
+          "enum": [
+            "queued",
+            "running",
+            "needs_you",
+            "failed",
+            "done",
+            "cancelled",
+            "split"
+          ],
+          "title": "Ticket State",
+          "type": "string"
+        }
+      },
+      "required": [
+        "ticket_id",
+        "state",
+        "ticket_state",
+        "target_branch",
+        "target_sha",
+        "sources",
+        "checked"
+      ],
+      "title": "MergeJoinResult",
       "type": "object"
     },
     "MergeNode": {
@@ -4723,6 +4881,11 @@
           "pattern": "^[0-9a-f]{40}(?:[0-9a-f]{24})?$",
           "title": "Integration Sha",
           "type": "string"
+        },
+        "kept": {
+          "default": 0,
+          "title": "Kept",
+          "type": "integer"
         },
         "merge_sha": {
           "anyOf": [
@@ -13044,6 +13207,20 @@
       },
       "result": {
         "$ref": "#/$defs/MergeDiscardResult"
+      }
+    },
+    "merge.join": {
+      "errors": [
+        "MERGE",
+        "BAD_STATE",
+        "CONFLICT"
+      ],
+      "mutates": true,
+      "params": {
+        "$ref": "#/$defs/MergeJoinParams"
+      },
+      "result": {
+        "$ref": "#/$defs/MergeJoinResult"
       }
     },
     "merge.prepare": {

@@ -606,6 +606,13 @@ const es = {
   mergeReadySame: "Tu rama no tiene nada nuevo, así que no hay conflictos: es lo mismo que ya pasó los checks y las revisiones.",
   mergeReadyAcceptPre: " Al aceptar, ",
   mergeReadyAcceptPost: " avanza a este resultado. No se hace push.",
+  mergeKeepsOne: "Tenés {n} archivo con cambios sin commitear. Esos cambios se quedan en tu carpeta, sin commitear, arriba del resultado.",
+  mergeKeepsMany: "Tenés {n} archivos con cambios sin commitear. Esos cambios se quedan en tu carpeta, sin commitear, arriba del resultado.",
+  mergeJoin: "Que DevOps los una",
+  mergeJoinExplain: "DevOps une tus cambios con el merge en una copia. Tus archivos no se tocan hasta que aceptes el resultado, y tus cambios quedan sin commitear. Los modelos ven todos tus cambios en archivos que git sigue, no solo los de la lista.",
+  mergeJoinReady: "DevOps unió tus cambios sin commitear con el merge y revisó el resultado. Los checks del proyecto no corrieron, porque tus cambios pueden estar a medio hacer.",
+  mergeJoinTitle: "Unir tus cambios sin commitear con el merge en {target}",
+  mergeYourChanges: "tus cambios sin commitear",
   mergeBlockedDefault: "Ahora no se puede mergear.",
   mergeDoManual: "Hacerlo a mano",
   mergeApply: "Mergear a {branch}",
@@ -1044,10 +1051,12 @@ const es = {
   mergeErrNothing: "No hay trabajo nuevo para mergear.",
   mergeErrNoTarget: "El proyecto no tiene una rama de destino. Elegila en los ajustes del proyecto.",
   mergeErrTargetMoved: "Tu rama avanzó desde que se preparó este merge. Preparalo de nuevo.",
-  mergeErrDirty: "Tenés cambios sin commitear en tu rama. Commitealos o guardalos y volvé a intentar.",
+  mergeErrDirty: "Tus cambios sin commitear tocan las mismas líneas que el merge en estos archivos.",
   mergeErrUntracked: "El merge pisaría archivos tuyos que git no conoce. Movelos y volvé a intentar.",
   mergeErrInProgress: "Tu repositorio tiene un merge, rebase o parecido a medio hacer. Terminalo y volvé a intentar.",
   mergeErrFailed: "Git no pudo hacer el merge.",
+  mergeErrHalf: "El merge se cortó mientras escribía y algunos archivos pueden haber quedado a medias. No vuelvas a apretar el botón sin revisarlos. Tus cambios están guardados en {ref}. Para recuperar un archivo: git restore --source={ref} -- archivo",
+  mergeErrChangesGone: "Los cambios sin commitear que unió DevOps ya no están en tu carpeta. Traelos de vuelta para usar este resultado, o descartalo y aceptá el merge original.",
   relativeNow: "recién",
   relativeSeconds: "en segundos",
   tokensMil: "{n} mil",
@@ -1837,6 +1846,13 @@ const en: Record<MessageKey, string> = {
   mergeReadySame: "Your branch has nothing new, so there are no conflicts: it is the same thing that already passed checks and reviews.",
   mergeReadyAcceptPre: " When you accept, ",
   mergeReadyAcceptPost: " moves to this result. Nothing is pushed.",
+  mergeKeepsOne: "You have {n} file with uncommitted changes. Those changes stay in your folder, uncommitted, on top of the result.",
+  mergeKeepsMany: "You have {n} files with uncommitted changes. Those changes stay in your folder, uncommitted, on top of the result.",
+  mergeJoin: "Let DevOps join them",
+  mergeJoinExplain: "DevOps joins your changes with the merge in a copy. Your files are not touched until you accept the result, and your changes stay uncommitted. The models see all your changes in files that git tracks, not only the ones listed.",
+  mergeJoinReady: "DevOps joined your uncommitted changes with the merge and reviewed the result. The project's checks did not run, because your changes may be half done.",
+  mergeJoinTitle: "Join your uncommitted changes with the merge into {target}",
+  mergeYourChanges: "your uncommitted changes",
   mergeBlockedDefault: "It can't be merged right now.",
   mergeDoManual: "Do it by hand",
   mergeApply: "Merge to {branch}",
@@ -2267,10 +2283,12 @@ const en: Record<MessageKey, string> = {
   mergeErrNothing: "There is no new work to merge.",
   mergeErrNoTarget: "The project has no target branch. Choose one in the project settings.",
   mergeErrTargetMoved: "Your branch moved since this merge was prepared. Prepare it again.",
-  mergeErrDirty: "You have uncommitted changes on your branch. Commit or stash them and try again.",
+  mergeErrDirty: "Your uncommitted changes touch the same lines as the merge in these files.",
   mergeErrUntracked: "The merge would overwrite files of yours that git doesn't know. Move them and try again.",
   mergeErrInProgress: "Your repository has a merge, rebase or similar half done. Finish it and try again.",
   mergeErrFailed: "Git could not do the merge.",
+  mergeErrHalf: "The merge stopped while it was writing, and some files may be half written. Check them before you press the button again. Your changes are kept in {ref}. To bring back a file: git restore --source={ref} -- file",
+  mergeErrChangesGone: "The uncommitted changes that DevOps joined are not in your folder any more. Bring them back to use this result, or discard it and accept the original merge.",
   relativeNow: "just now",
   relativeSeconds: "in seconds",
   tokensMil: "{n}k",
@@ -2843,6 +2861,8 @@ export function createText(lang: Lang) {
       const key = Number(n) === 1 ? "ticketTitleMergeBranchesOne" : "ticketTitleMergeBranchesMany";
       return t(key, { n, target: branches[2]! });
     }
+    const join = /^Unir tus cambios sin commitear con el merge en (.+)$/.exec(title);
+    if (join) return t("mergeJoinTitle", { target: join[1]! });
     const factory = /^Merge de (.+) con (.+)$/.exec(title);
     if (factory) return t("ticketTitleMergeFactory", { left: factory[1]!, right: factory[2]! });
     return title;
@@ -2955,7 +2975,7 @@ export function createText(lang: Lang) {
   };
   const agentDescription = (doc: Pick<AgentDoc, "id" | "description">, builtin = false) => builtinDescription(doc, builtin);
   const issueText = (issue: IssueLike): string => translateIssue(lang, issue);
-  const mergeReason = (reason: string): string => t(`mergeErr${{ nothing: "Nothing", no_target: "NoTarget", target_moved: "TargetMoved", target_rewritten: "TargetRewritten", dirty: "Dirty", untracked: "Untracked", in_progress: "InProgress", failed: "Failed", branches: "Branches", too_many: "TooMany" }[reason] ?? "Failed"}` as MessageKey);
+  const mergeReason = (reason: string): string => t(`mergeErr${{ nothing: "Nothing", no_target: "NoTarget", target_moved: "TargetMoved", target_rewritten: "TargetRewritten", dirty: "Dirty", untracked: "Untracked", in_progress: "InProgress", failed: "Failed", branches: "Branches", too_many: "TooMany", changes_gone: "ChangesGone" }[reason] ?? "Failed"}` as MessageKey);
   const branchReason = (reason: string): string => {
     const names = { encoding: "Encoding", name: "Name", symbolic: "Symbolic", not_commit: "NotCommit", missing: "Missing", moved: "Moved", integration: "Integration", ticket: "Ticket", destination: "Destination", duplicate: "Duplicate", contained: "Contained", unrelated: "Unrelated", filters: "Filters" } as const;
     const key = names[reason as keyof typeof names];
@@ -2972,7 +2992,7 @@ export function createText(lang: Lang) {
       case "INVALID_DOCUMENT": return t("errorInvalidData", { issues: issues(error).join("; ") });
       case "IN_USE": return t("errorInUse", { by: ((error.data.by as string[]) ?? []).join(", ") });
       case "REPO": return t(`repo${({ not_git: "NotGit", no_commits: "NoCommits", lfs: "Lfs", bare: "Bare", duplicate: "Duplicate", branch: "Branch", not_empty: "NotEmpty", is_repo: "IsRepo", location: "Location", folder_name: "FolderName", create_failed: "CreateFailed" } as Record<string, string>)[reason] ?? "NotGit"}` as MessageKey, { detail: String(error.data.detail ?? "") }) || t("errorRepoDefault");
-      case "MERGE": return mergeReason(reason);
+      case "MERGE": return error.data.saved ? t("mergeErrHalf", { ref: String(error.data.saved) }) : mergeReason(reason);
       case "KEYS": return reason === "bad_value" ? t("errorKeyBad") : t("errorKeyStore");
       case "READ": return t("errorRead");
       case "WRITE": return t("errorWrite");

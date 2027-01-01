@@ -1719,6 +1719,7 @@ class TicketQueue:
         sources: Sequence[Source],
         client_key: str,
         replaces: str | None = None,
+        checks: Iterable[str] | None = None,
     ) -> BranchMerge:
         project_id = str(project_id)
         repo = str(repo)
@@ -1747,7 +1748,7 @@ class TicketQueue:
                 details=details,
                 repo=repo,
                 priority="high",
-                checks=None,
+                checks=None if checks is None else list(checks),
                 project_id=project_id,
                 kind="merge",
                 template="free",

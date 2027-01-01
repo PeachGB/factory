@@ -1646,29 +1646,9 @@ El campo nombre muestra: "Ya existe un agente con ese nombre."
 
 #### Working copy con cambios
 
-Si el usuario tiene cambios en su working copy de la rama de integración:
+Si el usuario tiene cambios sin commitear, el botón hace el merge igual y los cambios quedan en su carpeta, sin commitear, arriba del resultado. La tarjeta lo dice antes ("Tenés N archivos con cambios sin commitear…").
 
-```
-┌──────────────────────────────────────────────────────────────┐
-│  ⚠ No se puede mergear automáticamente                       │
-│                                                              │
-│  Tu rama dev tiene cambios sin commitear en tu checkout.     │
-│  La factory no va a mover la rama debajo tuyo.              │
-│                                                              │
-│  Para mergear, ejecutá en tu terminal:                       │
-│                                                              │
-│  ┌──────────────────────────────────────────────────────┐    │
-│  │ cd /home/arian/code/mi-app                            │    │
-│  │ git stash  # o commiteá tus cambios                   │    │
-│  │ git merge --ff-only factory/t-a1b2                    │    │
-│  └──────────────────────────────────────────────────────┘    │
-│                                                              │
-│  [ 📋 Copiar comando ]                                       │
-│                                                              │
-│  Cuando termines, la factory lo detecta y marca el ticket   │
-│  como integrado.                                             │
-└──────────────────────────────────────────────────────────────┘
-```
+Solo si tocan las mismas líneas, la tarjeta muestra los archivos y cambia el botón por **Que DevOps los una**: abre un ticket que une las dos cosas en una copia. Los archivos del usuario no se tocan hasta que acepta ese resultado.
 
 #### Rama movida
 

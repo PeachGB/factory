@@ -31,6 +31,20 @@ def apply(ctx: RequestContext, params: s.MergeApplyParams) -> Any:
     return ctx.context.merges.apply(_project_of(ctx, params.ticket_id), params.ticket_id, params.merge_sha)
 
 
+@handler("merge.join")
+def join(ctx: RequestContext, params: s.MergeJoinParams) -> Any:
+    """DevOps joins the user's uncommitted changes with a merge of either kind that changes the same lines."""
+    row = ctx.context.queue.get_branch_merge(params.ticket_id) or ctx.context.queue.get_merge(params.ticket_id)
+    if row is None:
+        raise RpcError("NOT_FOUND", f"merge not found: {params.ticket_id}", what="merge", id=params.ticket_id)
+    project = ctx.context.projects.get(row.project_id).doc
+    merge = ctx.context.branches.join(
+        project, params.ticket_id, params.merge_sha, lambda: ctx.context.projects.get(row.project_id).doc,
+    )
+    ctx.context.scheduler.kick()
+    return merge
+
+
 @handler("merge.discard")
 def discard(ctx: RequestContext, params: s.MergeDiscardParams) -> Any:
     project = _project_of(ctx, params.ticket_id)

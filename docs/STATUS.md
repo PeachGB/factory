@@ -88,8 +88,25 @@ Git:
   each retry fail. Nothing was lost in either case.
 
 Merges, and merging the user's own branches. Nothing here loses work without notice, except where it says so:
-- A destination branch with a file stored with CRLF and marked as text: the ticket gets ready, but apply says that there are changes
-  without a commit, because git itself shows the file as changed. With such a file in HEAD, a ticket that changed nothing may be refused.
+- Uncommitted changes in files that the merge touches are joined with it. If the machine loses power in the instant between the index and
+  the files, and the merge renames or deletes files, the next click can say that the same lines changed, or leave a deleted file behind as
+  untracked; a file that was being written in that instant can be left cut, and the next click takes that for a change of the user's. The
+  changes are under `refs/factory-graph/uncommitted/`; nothing deletes those refs, and `git push --mirror` would publish them. Files with
+  a `filter=` attribute, such as Git LFS, are not joined: the merge says that git could not do it.
+- If a write fails in the same instant in which an editor has emptied a file to save it, that save can be lost. If the merge had written a
+  file of more than 64 MB, nothing is put back: the error names the ref with the changes. Putting back takes one git call for each file:
+  1,000 new files took 66 s, with the index locked.
+- If git is killed by its 120 s limit right after it wrote its index, the files are not put back and the error does not say it. The changes
+  are in the ref. After a failed write, a submodule that the merge adds leaves an empty folder that the next click calls the user's, a file
+  marked assume-unchanged stays as git left it, and an empty folder of the user's where the merge adds files is removed.
+- Killed in the middle, the service leaves `.git/index.lock`, and the next click says that a git operation is half done: delete that file.
+- With a sparse checkout, new files of the merge outside it show as deleted until `git sparse-checkout reapply`. A file added with
+  `git add -N` that the merge adds too, or one marked assume-unchanged or skip-worktree that it changes, stops the click and not the card.
+- Edits after DevOps started joining open another ticket, without the limit of 5, and the earlier one stays open. When one of them lands,
+  the others say merged too, though their result was not used. With `autocrlf=input` a joined file ends with LF.
+- When DevOps joined the changes and what was staged does not fit by itself, nothing stays staged. Changes joined by DevOps with a real
+  model were never tried.
+- With a file stored with CRLF and marked as text in HEAD, a ticket that changed nothing may be refused.
 - When a binary file marked as text stops a merge, the message names the file but does not say that `-text` in `.gitattributes`
   solves it. A repository that already has a binary file with CRLF under an explicit `* text` cannot merge until it gets `-text`.
 - A binary file without any NUL byte, marked `text` by name, can be stored with its line endings changed, without notice.
