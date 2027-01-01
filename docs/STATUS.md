@@ -232,7 +232,8 @@ Stuck agents:
 
 ## Notes
 
-- Suite: `uv run --frozen pytest -q`; parallel: add `-n 7` (about 16.5 min against about 59 min serial). The
+- Suite: `make test`, or `uv run --frozen pytest -n 10`: about 8 min on 12 threads (1 Jan 2027). `--dist worksteal` is the default
+  in `pyproject.toml`: without it one process keeps a queue of slow tests while the others wait (18 min with the same 10). The
   package runs on the system Python 3.14, so run it there too:
   `uv run --frozen --no-managed-python --python /usr/bin/python3.14 pytest -q`, with its own `UV_PROJECT_ENVIRONMENT`.
 - `tests/test_flow.py` waits 40 s for each step, which is genuinely tight and stays unscaled; `FACTORY_TEST_WAIT_SCALE`

@@ -15,9 +15,7 @@ import time
 from dataclasses import dataclass, field
 from typing import Any, Literal, Protocol, Sequence
 
-import anthropic
 import httpx2
-import openai
 
 from factory_graph import __version__
 from factory_graph.contracts import ModelRef, Usage
@@ -149,6 +147,8 @@ def classify_exception(exc: BaseException, provider: str) -> ModelError:
     """Map a provider SDK exception to the harness's error classes."""
     if isinstance(exc, (ModelUnavailable, ModelRejected, ContextTooLong)):
         return exc
+    import anthropic
+    import openai
     if isinstance(exc, (
         anthropic.APIConnectionError,
         anthropic.APITimeoutError,
@@ -247,6 +247,8 @@ def _retryable_exception(exc: BaseException) -> bool:
     status = getattr(exc, "status_code", None)
     if isinstance(status, int) and not isinstance(status, bool):
         return status in (408, 409, 429) or status >= 500
+    import anthropic
+    import openai
     return isinstance(exc, (
         anthropic.APIConnectionError,
         anthropic.APITimeoutError,
@@ -393,6 +395,7 @@ class AnthropicClient:
             kwargs["base_url"] = base_url
         if http_client is not None:
             kwargs["http_client"] = http_client
+        import anthropic
         self._client = anthropic.Anthropic(**kwargs)
 
     def complete(
@@ -543,6 +546,7 @@ class OpenAICompatibleClient:
             kwargs["base_url"] = base_url
         if http_client is not None:
             kwargs["http_client"] = http_client
+        import openai
         self._client = openai.OpenAI(**kwargs)
 
     def complete(
