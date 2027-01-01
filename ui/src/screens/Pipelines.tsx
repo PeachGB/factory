@@ -288,7 +288,7 @@ function General({ doc, agents, setDoc, builtin }: { doc: PipelineDoc; agents: R
   return <>
     <p className="muted">{t("generalHint")}</p>
     <TextField label={t("nameLabel")} maxLength={60} value={builtin ? pipelineName({ id: doc.id, name: doc.name, builtin: true }) : doc.name} onChange={(e) => setDoc({ ...doc, name: e.target.value })} />
-    {doc.kind !== "research" && doc.kind !== "subdivide" && <>
+    {doc.kind !== "research" && doc.kind !== "subdivide" && doc.kind !== "plan" && <>
       <Select label={t("fixerLabel")} hint={t("fixerHint")} value={doc.fixer ?? ""} onChange={(e) => setDoc({ ...doc, fixer: e.target.value || null })}>{!doc.fixer && <option value="">{t("choose")}</option>}{writers.map((n) => <option key={n.id} value={n.id}>{nodeName(n, agents, pieceName, pipelineNodeLabel)}</option>)}</Select>
       <TextField label={t("buildRoundsLabel")} type="number" min={1} max={10} hint={t("buildRoundsHint")} value={doc.limits.build_rounds} onChange={(e) => setDoc({ ...doc, limits: { ...doc.limits, build_rounds: Number(e.target.value) } })} />
       <TextField label={t("conflictRoundsLabel")} type="number" min={0} max={5} value={doc.limits.conflict_rounds} onChange={(e) => setDoc({ ...doc, limits: { ...doc.limits, conflict_rounds: Number(e.target.value) } })} />
