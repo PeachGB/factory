@@ -25,6 +25,7 @@ from factory_graph.contracts import (
     RoleRequest,
     Status,
     Usage,
+    WorktreeRepairable,
 )
 from factory_graph.fake_workspace import FakeWorkspace
 from factory_graph.harness import claude_code as claude_code_module
@@ -1382,6 +1383,25 @@ def test_prepare_input_exception_includes_redacted_message_without_host_paths(
     assert leaked not in result.error
     assert str(tmp_path) not in result.error
     assert fake.run_events() == []
+
+
+@pytest.mark.parametrize("access", [Access.WRITE, Access.READ])
+def test_a_worktree_to_repair_does_not_stop_the_agent_that_repairs_it(tmp_path, access):
+    """The resolver of a merge starts with the conflict, and so does the agent that looks for a reason."""
+    secret = "TOP-SECRET-MARKER"
+
+    def conflicted(cwd, path=None):
+        raise WorktreeRepairable(f'unresolved: conflict markers remain in "tests/{secret}.py".')
+
+    fake = FakeClaude(tmp_path)
+    deps, _, _ = make_deps(tmp_path, redact=lambda text: text.replace(secret, "[REDACTED]"))
+    harness = make_harness(tmp_path, fake, replace(deps, diff=conflicted))
+    result = harness.run(make_request(tmp_path, access=access, session_id="conflict"))
+    assert result.status is Status.OK, result.error
+    prompt = fake.run_events()[0]["stdin"]
+    assert "TASK_MARKER" in prompt
+    assert "conflict markers remain in" in prompt and "tests/[REDACTED].py" in prompt
+    assert "(no changed files)" not in prompt and secret not in prompt
 
 
 def test_long_state_dir_uses_runtime_dir_or_tempfile_for_private_temp_dir(

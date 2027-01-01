@@ -1321,7 +1321,7 @@ argv: `claude -p --output-format stream-json --verbose --model M [--effort E] --
 --no-chrome --no-session-persistence --max-turns N --append-system-prompt-file F --json-schema S`; prompt on stdin.
 Environment: the existing allowlist, plus `ENABLE_TOOL_SEARCH=false`, `MAX_MCP_OUTPUT_TOKENS=60000` and `CLAUDE_CODE_MCP_AUTO_BACKGROUND_MS=0`, set by us.
 
-The model finishes with `StructuredOutput` as today; `submit_*` tools are not offered here, and pydantic validates the result again. `git_diff` is a tool now, so the diff is no longer pasted into the prompt. `_ENVIRONMENT_NOTE` changes accordingly.
+The model finishes with `StructuredOutput` as today; `submit_*` tools are not offered here, and pydantic validates the result again. `git_diff` is a tool now, so the diff is no longer pasted into the prompt. `_ENVIRONMENT_NOTE` changes accordingly. The prompt lists the changed files. When the worktree has something for the agent to repair (`WorktreeRepairable`, such as the conflict of a merge), there is no list yet: the prompt says why and the run starts anyway.
 `capabilities()`: `max_access=WRITE`, `sandboxed=True`. `config.py` drops its "claude-code requires read access" rule.
 
 ### 7.2 Protocol subset
