@@ -3,6 +3,8 @@ from __future__ import annotations
 
 import json
 import time
+from collections import deque
+from dataclasses import replace
 from typing import Any, Callable, Literal
 
 from pydantic import BaseModel, ConfigDict, Field, ValidationError
@@ -14,6 +16,7 @@ from ..contracts import (
     HarnessDeps,
     Output,
     OUTPUT_MODELS,
+    Advice,
     Progress,
     RoleRequest,
 )
@@ -24,6 +27,8 @@ from .native import ToolBox, ToolOutcome, ToolSpec
 MAX_RESULT_CHARS = 30_000
 MAX_PAGE_CHARS = 28_000
 MAX_NOTE_CHARS = 500
+RECORD_TREE_EVERY_S = 5.0
+_EFFECTS = frozenset({"run_command", "write_file", "edit_file", "delete_file"})
 _TRUNCATION_MARK = "\n[... truncated ...]\n"
 
 _ACCESS_RANK = {Access.READ: 0, Access.VERIFY: 1, Access.WRITE: 2}
@@ -34,6 +39,8 @@ _FINISHING: dict[Output, tuple[str, type[BaseModel]]] = {
     Output.REPLY: ("submit_reply", OUTPUT_MODELS[Output.REPLY]),
     Output.PREFLIGHT: ("submit_preflight", OUTPUT_MODELS[Output.PREFLIGHT]),
     Output.DIAGNOSIS: ("submit_diagnosis", OUTPUT_MODELS[Output.DIAGNOSIS]),
+    Output.ADVICE: ("submit_advice", OUTPUT_MODELS[Output.ADVICE]),
+    Output.SPLIT: ("submit_split", OUTPUT_MODELS[Output.SPLIT]),
 }
 
 
@@ -171,7 +178,8 @@ _DESCRIPTIONS: dict[str, tuple[str, type[BaseModel]]] = {
     ),
     "run_command": (
         "Run a command with /bin/sh -c in the worktree under the sandbox. The environment is "
-        "limited to PATH, HOME, LANG, TERM, CI and PYTHONDONTWRITEBYTECODE. git does not work "
+        "limited to PATH, HOME, LANG, TERM, CI and PYTHONDONTWRITEBYTECODE. A command has a time "
+        "limit, so run the tests you need and not a whole slow suite. git does not work "
         "inside commands because the host repository is hidden; use git_diff instead. With "
         "verify access each command starts fresh and all writes are discarded, so do not "
         "rely on files written by an earlier command.",
@@ -201,6 +209,9 @@ class _ToolBox:
         self._deps = deps
         self._root = Root(request.cwd)
         self._finishing_name, self._finishing_model = _FINISHING[request.output]
+        self._changed = False
+        self._recorded_at = float("-inf")
+        self._recent: deque[str] = deque(maxlen=15)
 
     def close(self) -> None:
         self._root.close()
@@ -269,10 +280,31 @@ class _ToolBox:
             return exc
 
     def call(self, name: str, arguments: dict[str, Any]) -> ToolOutcome:
+        self._record_tree()         # a long command must not hide what was written before it
         started = time.monotonic()
         outcome = self._dispatch(name, arguments)
         self._report(name, arguments, outcome, started)
+        if outcome.note:
+            self._recent.append(outcome.note)
+        if self._request.access is Access.WRITE and name in _EFFECTS:
+            self._changed = True
+            self._record_tree()
         return outcome
+
+    def _record_tree(self) -> None:
+        """Only between calls: git never looks at the worktree while a command writes in it."""
+        if not self._changed or time.monotonic() - self._recorded_at < RECORD_TREE_EVERY_S:
+            return
+        self._changed = False
+        try:
+            tree = self._deps.tree(self._request.cwd)
+            if tree is not None:
+                self._deps.progress(Progress(
+                    session_id=self._request.session_id, kind="tree", data={"tree": tree},
+                ))
+        except Exception:
+            pass
+        self._recorded_at = time.monotonic()
 
     def _dispatch(self, name: str, arguments: dict[str, Any]) -> ToolOutcome:
         try:
@@ -439,12 +471,18 @@ class _ToolBox:
         return self._result(f"{header}\n{chunk}", cap_mode="end")
 
     def _handle_run_command(self, args: RunCommandArgs) -> ToolOutcome:
-        result: CommandResult = self._deps.checks.run(
-            args.command, self._request.cwd, self._request.access, self._request.timeout_s,
-        )
+        result, advice = self._run(args.command)
         lines = [f"exit_code: {result.exit_code}"]
+        if advice is not None:
+            lines.append(f"The factory stopped this command before it ended. {advice.summary}")
+            if advice.guidance:
+                lines.append(f"What to do now: {advice.guidance}")
         if result.timed_out:
             lines.append("timed_out: true")
+            lines.append(
+                "The command was stopped at the time limit for one command. Do not run it again as it is: run a "
+                "smaller part, such as the tests of the files you changed."
+            )
         if result.error:
             lines.append(f"error: {result.error}")
         if result.output:
@@ -458,13 +496,28 @@ class _ToolBox:
             if len(redacted_command) <= 200
             else redacted_command[:200] + "..."
         )
-        state = "timed out" if result.timed_out else f"exit {result.exit_code}"
+        state = (
+            "stopped by the factory" if advice is not None
+            else "timed out" if result.timed_out else f"exit {result.exit_code}"
+        )
         note = f"ran command ({state}): {short_command}"
-        return self._result(
+        outcome = self._result(
             "\n".join(lines),
-            is_error=bool(result.error) or result.timed_out,
+            is_error=bool(result.error) or result.timed_out or advice is not None,
             note=note,
         )
+        if advice is not None and advice.decision == "ask":
+            outcome = replace(outcome, stop=self._deps.redact(advice.summary))
+        return outcome
+
+    def _run(self, command: str) -> tuple[CommandResult, Advice | None]:
+        request, checks, watch = self._request, self._deps.checks, self._deps.watch
+        if watch is None or request.access is not Access.WRITE:
+            return checks.run(command, request.cwd, request.access, request.timeout_s), None
+        return watch.command(request, command, tuple(self._recent), lambda tap: (
+            checks.run(command, request.cwd, request.access, request.timeout_s) if tap is None
+            else checks.run(command, request.cwd, request.access, request.timeout_s, on_output=tap)
+        ))
 
     def _handle_write_file(self, args: WriteFileArgs) -> ToolOutcome:
         self._root.write_file(args.path, args.content)

@@ -34,11 +34,13 @@ from .contracts import (
     ModelRef,
     NullChanges,
     NullRecorder,
+    NullSubtickets,
     Output,
     RecorderPort,
     RoleRequest,
     RoleResult,
     Status,
+    Subtickets,
     Verdict,
     Workspace,
     WorkspaceError,
@@ -95,6 +97,8 @@ class LimitsLike(Protocol):
     build_rounds: int
     conflict_rounds: int
     max_diff_chars: int
+    split_depth: int
+    subtickets_per_split: int
 
 
 def _identity_redact(text: str) -> str:
@@ -121,6 +125,8 @@ class GraphDeps:
     escalated_harness_for: Callable[[str], Harness | None] = lambda key: None
     # Tells why the checks cannot run and what would fix it (rescue.py). None: every stop is a plain question.
     rescue: Rescue | None = None
+    max_turn_continuations: int = 2
+    subtickets: Subtickets = NullSubtickets()
 
 
 class Flow:
@@ -213,6 +219,7 @@ class GraphState(TypedDict, total=False):
     builder_report: dict[str, Any] | None   # the report of the last finished build round
     verdicts: dict[str, dict[str, Any]]
     attempts: dict[str, int]
+    continuations: dict[str, int]
     invalid: dict[str, int]
     checks_mode: str | None
     checks_result: dict[str, Any] | None
@@ -248,6 +255,14 @@ class GraphState(TypedDict, total=False):
     integrated_base: str | None
     merge_step: dict[str, Any] | None
     checks_proposed: bool               # an agent proposed the checks: they have to pass on the untouched code
+    depth: int
+    phase: str
+    split_reason: str | None
+    split_requested: dict[str, Any] | None
+    split_output: dict[str, Any] | None
+    split_children: list[dict[str, Any]] | None
+    too_big: dict[str, Any] | None      # why an agent that writes code sent the ticket back to the lead; once
+    stronger: bool                      # autofix.py: the writers go on with their stronger model
 
 
 def initial_state(
@@ -263,6 +278,9 @@ def initial_state(
     priority: str = "normal",
     assumptions: Sequence[str] = (),
     plan: Mapping[str, Any] | None = None,
+    depth: int = 0,
+    phase: str = "work",
+    split_reason: str | None = None,
 ) -> dict[str, Any]:
     """`plan` is for kinds without a lead: a merge ticket knows its task from the start."""
     return {
@@ -291,6 +309,7 @@ def initial_state(
         "builder_report": None,
         "verdicts": {},
         "attempts": {},
+        "continuations": {},
         "invalid": {},
         "checks_mode": None,
         "checks_result": None,
@@ -323,6 +342,12 @@ def initial_state(
         "approval": None,
         "reported_tree": None,
         "integrated_base": None,
+        "depth": int(depth),
+        "phase": str(phase),
+        "split_reason": None if split_reason is None else str(split_reason),
+        "split_requested": None,
+        "split_output": None,
+        "split_children": None,
     }
 
 
@@ -355,6 +380,12 @@ def outcome(state: Mapping[str, Any] | None) -> tuple[str, str] | None:
         return ("integrated", str(sha))
     if state.get("reported_tree"):
         return ("reported", str(state["reported_tree"]))
+    if state.get("split_children"):
+        return ("split", None)
+    if state.get("split_requested"):
+        requested = state["split_requested"]
+        reason = requested.get("reason") if isinstance(requested, Mapping) else requested
+        return ("split_requested", str(reason or ""))
     reason = state.get("failed_reason")
     if reason:
         return ("failed", str(reason))
@@ -407,7 +438,7 @@ def _parse_output(result: RoleResult, output: Output) -> dict[str, Any] | None:
         parsed = model.model_validate(result.output).model_dump(mode="json")
     except ValueError:
         return None
-    if output is Output.PLAN:
+    if output is Output.PLAN and parsed.get("split") is None:
         message = parsed.get("commit_message")
         if (
             not isinstance(message, str)
@@ -792,13 +823,15 @@ def _route(deps: GraphDeps, flow: Flow, name: str, state: Mapping[str, Any]) -> 
         return "diagnose" if automatic and name != "diagnose" else "ask"
     if state.get("redirect"):
         return str(state["redirect"])
+    if state.get("split_requested"):
+        return "finish"
     if state.get("worktree_repair") and flow.fixer:
         return flow.fixer
     result = str(state.get("outcome") or "")
     if result == "again":
         return name
     engine = {
-        ("prepare", "ok"): "precheck",
+        ("prepare", "ok"): flow.entry if flow.kind in ("subdivide", "plan") else "precheck",
         ("precheck", "ok"): flow.entry,
         (GATE, "approved"): "commit",
         ("commit", "ok"): "sync",
@@ -808,6 +841,7 @@ def _route(deps: GraphDeps, flow: Flow, name: str, state: Mapping[str, Any]) -> 
         ("integrate", "moved"): "sync",
         ("integrate", "integrated"): "finish",
         (flow.terminal, "reported"): "finish",
+        (flow.terminal, "split"): "finish",
     }.get((name, result))
     if engine is not None:
         return engine
@@ -885,25 +919,68 @@ def _harness(deps: GraphDeps, state: Mapping[str, Any], key: str) -> Harness:
     settings = deps.roles[key]
     if settings.access is Access.WRITE:
         after = int(getattr(settings, "escalate_after", 2))
-        if int(state.get("rejections") or 0) >= after:
+        if int(state.get("rejections") or 0) >= after or state.get("stronger"):
             stronger = deps.escalated_harness_for(key)
             if stronger is not None:
                 return stronger
     return deps.harness_for(key)
 
 
-_RUN_STATE = {Status.OK: "ok", Status.LIMIT: "limit", Status.TIMEOUT: "timeout"}
+_RUN_STATE = {
+    Status.OK: "ok",
+    Status.LIMIT: "limit",
+    Status.TIMEOUT: "timeout",
+    Status.TURNS: "failed",
+}
 
 
-def _execute(deps: GraphDeps, flow: Flow, state: Mapping[str, Any], request: RoleRequest) -> RoleResult:
-    """One role run with its record. Safe in a thread of a group."""
-    deps.recorder.run_started(
-        key=request.session_id, ticket_id=request.ticket_id, generation=int(state["generation"]),
-        node=flow.node(request.role), agent=flow.agent(request.role), role=flow.role(request.role),
-        round=int(state.get("round") or 0), tree=state.get("tree"),
+def _continuations_update(
+    state: Mapping[str, Any], session_id: str, count: int,
+) -> dict[str, Any]:
+    continuations = {
+        str(key): int(value)
+        for key, value in (state.get("continuations") or {}).items()
+    }
+    continuations[str(session_id)] = int(count)
+    return {"continuations": continuations}
+
+
+def _turn_limit_text(role: str, turns: int, continuations: int) -> str:
+    return (
+        f"{role} hit the turn limit: max turns exceeded "
+        f"({int(turns)} turns, {int(continuations)} continuations)."
     )
+
+
+def _execute(
+    deps: GraphDeps, flow: Flow, state: Mapping[str, Any], request: RoleRequest,
+) -> tuple[RoleResult, int]:
+    """One role run with its record and turn-limit continuations. Safe in a thread of a group."""
+    def start() -> None:
+        deps.recorder.run_started(
+            key=request.session_id, ticket_id=request.ticket_id, generation=int(state["generation"]),
+            node=flow.node(request.role), agent=flow.agent(request.role), role=flow.role(request.role),
+            round=int(state.get("round") or 0), tree=state.get("tree"),
+        )
+
+    start()
     result = _redact_result(deps, _harness(deps, state, request.role).run(request))
     output = _parse_output(result, request.output)
+    count = int((state.get("continuations") or {}).get(request.session_id, 0))
+    while (
+        result.status is Status.TURNS
+        and output is None
+        and count < int(deps.max_turn_continuations)
+    ):
+        count += 1
+        deps.recorder.event(
+            "turn_continued",
+            {"role": request.role, "session_id": request.session_id, "continuation": count},
+            ticket_id=request.ticket_id,
+        )
+        start()
+        result = _redact_result(deps, _harness(deps, state, request.role).run(request))
+        output = _parse_output(result, request.output)
     run_state = _RUN_STATE.get(result.status, "failed")
     error = result.error
     if run_state == "ok" and output is None:
@@ -912,7 +989,7 @@ def _execute(deps: GraphDeps, flow: Flow, state: Mapping[str, Any], request: Rol
         request.session_id, state=run_state, model=result.model, handovers=result.handovers,
         output=output, error=error, usage=result.usage,
     )
-    return result
+    return result, count
 
 
 def _run_role(
@@ -922,13 +999,13 @@ def _run_role(
     role: str,
     key: str,
     task: str,
-) -> tuple[RoleRequest, RoleResult, str | None, str | None, str]:
+) -> tuple[RoleRequest, RoleResult, str | None, str | None, str, int]:
     request = _request(deps, state, role, key, task)
     ws = _ws(state)
     before: str | None = None
     if request.access is not Access.WRITE:
         before = deps.workspace.snapshot(ws)
-    result = _execute(deps, flow, state, request)
+    result, count = _execute(deps, flow, state, request)
     after: str | None = None
     if before is not None:
         after = deps.workspace.snapshot(ws)
@@ -936,10 +1013,12 @@ def _run_role(
         raise ProvidersUnavailable(
             _limit_reason(deps, role, result), permanent=bool(getattr(result, "permanent", False)),
         )
-    return request, result, before, after, request.session_id
+    return request, result, before, after, request.session_id, count
 
 
-def _run_entry(request: RoleRequest, result: RoleResult) -> dict[str, Any]:
+def _run_entry(
+    request: RoleRequest, result: RoleResult, continuations: int = 0,
+) -> dict[str, Any]:
     usage = result.usage
     return {
         "role": request.role,
@@ -952,16 +1031,27 @@ def _run_entry(request: RoleRequest, result: RoleResult) -> dict[str, Any]:
             "output_tokens": int(getattr(usage, "output_tokens", 0) or 0),
             "cache_read_tokens": int(getattr(usage, "cache_read_tokens", 0) or 0),
         },
+        "continuations": int(continuations),
     }
 
 
 def _append_run(state: Mapping[str, Any], run: dict[str, Any]) -> list[dict[str, Any]]:
     runs = [dict(r) for r in (state.get("runs") or [])]
     session_id = run.get("session_id")
-    if any(r.get("session_id") == session_id for r in runs):
-        return runs
+    for index, existing in enumerate(runs):
+        if existing.get("session_id") == session_id:
+            runs[index] = dict(run)
+            return runs
     runs.append(dict(run))
     return runs
+
+
+def _failure_status(result: RoleResult) -> str:
+    if result.status is Status.TURNS:
+        return "TURNS"
+    if result.status is Status.TIMEOUT:
+        return "TIMEOUT"
+    return "FAILED"
 
 
 def _role_failed_updates(
@@ -973,14 +1063,23 @@ def _role_failed_updates(
     *,
     run: dict[str, Any] | None = None,
     runs: list[dict[str, Any]] | None = None,
+    continuations: int = 0,
+    turns: int | None = None,
 ) -> dict[str, Any]:
     attempts = _bumped_attempts(state, role)
-    status = "TIMEOUT" if result.status is Status.TIMEOUT else "FAILED"
-    error = message or result.error or result.text or "no result"
-    question = (
-        f"{role} {status}: {error[:1000]}. Suggested answer: retry "
-        "(runs again in a fresh session) or abandon."
-    )
+    status = _failure_status(result)
+    if result.status is Status.TURNS:
+        error = message or result.error or result.text or "max turns exceeded"
+        question = (
+            f"{_turn_limit_text(role, int(turns or 0), continuations)} "
+            "Suggested answer: retry or abandon."
+        )
+    else:
+        error = message or result.error or result.text or "no result"
+        question = (
+            f"{role} {status}: {error[:1000]}. Suggested answer: retry "
+            "(runs again in a fresh session) or abandon."
+        )
     context: dict[str, Any] = {"role": role, "status": status, "error": error[:2000]}
     if run is not None:
         context["run"] = run
@@ -1062,31 +1161,78 @@ def _plan_node(deps: GraphDeps, flow: Flow, state: GraphState) -> dict[str, Any]
         _ticket_text(state)
         + "\n\n"
         + guidance_block
+        + _too_big_text(deps, state)
         + _join_notes(state, "lead", "Notes")
         + "Produce a plan. Ask a question only when a human decision is required first."
     )
-    request, result, before, after, session_id = _run_role(
+    request, result, before, after, session_id, continuations = _run_role(
         deps, flow, state, "lead", str(state.get("round") or 0), task
     )
-    run = _run_entry(request, result)
+    run = _run_entry(request, result, continuations)
     runs = _append_run(state, run)
+    counter = _continuations_update(state, session_id, continuations)
     if _tree_changed(before, after):
         return _tree_changed_updates(
             flow,
             "lead",
-            {"attempts": _bumped_attempts(state, "lead"), "runs": runs},
+            {"attempts": _bumped_attempts(state, "lead"), "runs": runs, **counter},
             before,
             after,
         )
     if result.status is not Status.OK:
-        return _role_failed_updates(flow, state, "lead", result, run=run, runs=runs)
+        return {
+            **_role_failed_updates(
+                flow, state, "lead", result, run=run, runs=runs,
+                continuations=continuations, turns=request.max_turns,
+            ),
+            **counter,
+        }
     plan = _parse_output(result, Output.PLAN)
     if plan is None:
-        return _role_failed_updates(
-            flow, state, "lead", result, "lead returned an invalid or missing plan", run=run, runs=runs
-        )
+        return {
+            **_role_failed_updates(
+                flow, state, "lead", result, "lead returned an invalid or missing plan",
+                run=run, runs=runs, continuations=continuations, turns=request.max_turns,
+            ),
+            **counter,
+        }
     follow_ups = _add_followups(deps, state, session_id, plan)
     attempts = _bumped_attempts(state, "lead")
+    split = plan.get("split")
+    if isinstance(split, Mapping):
+        reason = str(split.get("reason") or "")
+        depth = int(state.get("depth") or 0)
+        limit = int(deps.limits.split_depth)
+        if depth + 1 > limit:
+            payload = _ask_payload(
+                "split_depth",
+                "The lead wants to split this ticket again, but the split depth "
+                f"limit ({limit}) is reached. Answer with guidance for the lead to "
+                "plan it as one ticket, or 'abandon'.",
+                {"depth": depth, "limit": limit},
+            )
+            return _ask_update(
+                flow.entry,
+                payload,
+                plan=plan,
+                attempts=attempts,
+                follow_ups=follow_ups,
+                runs=runs,
+                last={"role": "lead", "kind": "split_depth"},
+                **counter,
+            )
+        return {
+            "plan": plan,
+            "split_requested": {"reason": reason},
+            "attempts": attempts,
+            "follow_ups": follow_ups,
+            "runs": runs,
+            "ask": None,
+            "resume_to": None,
+            "outcome": "ok",
+            "last": {"role": "lead", "kind": "split"},
+            **counter,
+        }
     question = plan.get("question")
     if question:
         payload = _ask_payload(
@@ -1102,6 +1248,7 @@ def _plan_node(deps: GraphDeps, flow: Flow, state: GraphState) -> dict[str, Any]
             follow_ups=follow_ups,
             runs=runs,
             last={"role": "lead", "kind": "question"},
+            **counter,
         )
     return {
         "plan": plan,
@@ -1112,6 +1259,7 @@ def _plan_node(deps: GraphDeps, flow: Flow, state: GraphState) -> dict[str, Any]
         "resume_to": None,
         "outcome": "ok",
         "last": {"role": "lead", "kind": "ok"},
+        **counter,
     }
 
 
@@ -1120,13 +1268,190 @@ def _report_node(deps: GraphDeps, flow: Flow, state: GraphState, role: str) -> d
     task = (
         _ticket_text(state)
         + "\n\n"
-        + (f"Plan:\n{_plan_text(state.get('plan'))}\n\n" if flow.kind != "research" else "")
-        + (_reports_text(state, flow.pre_reports) if flow.kind == "research" else "")
+        + (f"Plan:\n{_plan_text(state.get('plan'))}\n\n" if flow.kind not in ("research", "plan") else "")
+        + (_reports_text(state, flow.pre_reports) if flow.kind in ("research", "plan") else "")
         + _feedback_text(state)
         + _join_notes(state, role, "Notes")
+        + (_PLAN_REPORTS.get(flow.role(role), "") if flow.kind == "plan" else "")
         + "Produce your report."
     )
     return _run_report(deps, flow, state, role, str(state.get("round") or 0), task)
+
+
+# What product and architect do for a whole app, on top of their usual instructions.
+_PLAN_REPORTS = {
+    "product": (
+        "This is the description of a whole app, or of a large addition to the one in the repository, not of one change. "
+        "In `summary` say who it is for, what the first version has to do, what stays for later, and what you assumed "
+        "where the description is silent. Keep the first version small enough to be useful soon. "
+    ),
+    "architect": (
+        "This is the architecture of that first version. In `summary` decide the technology, the structure of the "
+        "folders, the data, the main parts and how they talk to each other, and how the app is run and tested. Use what the "
+        "user asked for and what the repository already has; where nothing says it, take common, well-known pieces and "
+        "as few as possible. Give each decision with its reason. "
+    ),
+}
+
+
+def _split_limit(deps: GraphDeps, flow: Flow) -> int:
+    return int(deps.limits.tickets_per_plan if flow.kind == "plan" else deps.limits.subtickets_per_split)
+
+
+def _planner_task(deps: GraphDeps, flow: Flow, state: GraphState, name: str) -> str:
+    before, feedback = state.get("split_output"), _feedback_text(state)
+    return (
+        _ticket_text(state)
+        + "\n\n"
+        + _reports_text(state, flow.pre_reports, "Scope and architecture")
+        + (f"The list you made before:\n{json.dumps(before, ensure_ascii=False)}\n\n" if before and feedback else "")
+        + feedback
+        + _join_notes(state, name, "Notes")
+        + ("The project has its own checks: leave `checks` empty.\n" if state.get("checks") else
+           "The project has no checks yet: give them in `checks`.\n")
+        + f"Produce the list of tickets that builds this, {_split_limit(deps, flow)} at most, in the order in which they run."
+    )
+
+
+def _splitter_task(deps: GraphDeps, state: GraphState) -> str:
+    return (
+        _ticket_text(state)
+        + "\n\n"
+        + "Why this is being split:\n"
+        + str(state.get("split_reason") or "")
+        + "\n\n"
+        + f"Produce a split of this ticket into at most {int(deps.limits.subtickets_per_split)} subtickets.\n"
+        + f"This ticket is at split depth {int(state.get('depth') or 0)} of {int(deps.limits.split_depth)}. "
+        + "The subtickets run in the order you list them, one after another, each from the previous one's result."
+    )
+
+
+def _splitter_node(deps: GraphDeps, flow: Flow, state: GraphState, name: str) -> dict[str, Any]:
+    """A read-only splitter turns a ticket the lead could not plan into subticket specs."""
+    task = _planner_task(deps, flow, state, name) if flow.kind == "plan" else _splitter_task(deps, state)
+    request, result, before, after, session_id, continuations = _run_role(
+        deps, flow, state, name, str(state.get("round") or 0), task
+    )
+    run = _run_entry(request, result, continuations)
+    runs = _append_run(state, run)
+    counter = _continuations_update(state, session_id, continuations)
+    if _tree_changed(before, after):
+        return _tree_changed_updates(
+            flow, name, {"attempts": _bumped_attempts(state, name), "runs": runs, **counter},
+            before, after,
+        )
+    split = _parse_output(result, Output.SPLIT)
+    if result.status is not Status.OK or split is None:
+        message = None if result.status is not Status.OK else f"{name} returned an invalid or missing split"
+        return {
+            **_role_failed_updates(
+                flow, state, name, result, message, run=run, runs=runs,
+                continuations=continuations, turns=request.max_turns,
+            ),
+            **counter,
+        }
+    limit = _split_limit(deps, flow)
+    subtickets = split.get("subtickets") or []
+    if len(subtickets) > limit:
+        message = f"{name} returned {len(subtickets)} subtickets, over the limit of {limit}"
+        return {
+            **_role_failed_updates(
+                flow, state, name, result, message, run=run, runs=runs,
+                continuations=continuations, turns=request.max_turns,
+            ),
+            **counter,
+        }
+    return {
+        "split_output": split,
+        "attempts": _bumped_attempts(state, name),
+        "runs": runs,
+        "ask": None,
+        "resume_to": None,
+        "outcome": "ok",
+        "last": {"role": name, "kind": "ok"},
+        **counter,
+    }
+
+
+def _splitter_session(flow: Flow, state: Mapping[str, Any]) -> str:
+    for run in reversed(state.get("runs") or []):
+        if isinstance(run, Mapping) and run.get("role") == flow.entry and run.get("session_id"):
+            return str(run["session_id"])
+    return _session_id(state, flow.entry, str(state.get("round") or 0))
+
+
+def _child_details(
+    parent_id: str, parent_title: str, reason: str,
+    subticket: Mapping[str, Any], index: int, total: int, plan: bool = False,
+) -> str:
+    acceptance = "\n".join(f"- {item}" for item in (subticket.get("acceptance") or []))
+    return (
+        f"{subticket.get('details') or ''}\n\n"
+        "## Acceptance criteria\n\n"
+        f"{acceptance}\n\n"
+        "--\n"
+        + (f"Ticket {index} of {total} of the plan {parent_id} ({parent_title}). The whole plan:\n" if plan else
+           f"Subticket {index} of {total} of ticket {parent_id} ({parent_title}), split because:\n") +
+        f"{str(reason)[:1500]}"
+    )
+
+
+def _split_retry_updates(flow: Flow, message: str, error: str) -> dict[str, Any]:
+    payload = _ask_payload(
+        "retry",
+        f"{message} Suggested answer: retry or abandon.",
+        {"node": flow.terminal, "role": flow.entry, "status": "FAILED", "error": error[:2000]},
+    )
+    return _ask_update(flow.entry, payload, last={"node": flow.terminal, "kind": "failed"})
+
+
+def _split_node(deps: GraphDeps, flow: Flow, state: GraphState) -> dict[str, Any]:
+    """The terminal: queue the validated subtickets once, through the port, before anything else."""
+    children = state.get("split_children")
+    if children:
+        return {
+            "split_children": [dict(c) for c in children],
+            "outcome": "split",
+            "ask": None,
+            "resume_to": None,
+            "last": {"node": flow.terminal, "kind": "ok"},
+        }
+    split_output = state.get("split_output")
+    if not isinstance(split_output, Mapping):
+        return _split_retry_updates(
+            flow,
+            "The splitter did not leave a split to queue.",
+            "missing split output",
+        )
+    reason = str(split_output.get("reason") or "")
+    subtickets = list(split_output.get("subtickets") or [])
+    total = len(subtickets)
+    parent_id = str(state["ticket_id"])
+    parent_title = str(state.get("title") or "")
+    session_id = _splitter_session(flow, state)
+    queued: list[dict[str, str]] = []
+    for index, subticket in enumerate(subtickets, start=1):
+        key = f"split:{session_id}#{index - 1}"
+        details = _child_details(parent_id, parent_title, reason, subticket, index, total, flow.kind == "plan")
+        try:
+            ticket = deps.subtickets.add(
+                parent_id, key, str(subticket.get("title") or ""), details,
+            )
+        except ValueError as exc:
+            error = deps.redact(str(exc))
+            return _split_retry_updates(
+                flow,
+                f"Could not queue subticket {index} of {total}: {error}.",
+                error,
+            )
+        queued.append({"id": str(ticket), "title": str(subticket.get("title") or "")})
+    return {
+        "split_children": queued,
+        "outcome": "split",
+        "ask": None,
+        "resume_to": None,
+        "last": {"node": flow.terminal, "kind": "ok"},
+    }
 
 
 def _release_node(deps: GraphDeps, flow: Flow, state: GraphState, role: str) -> dict[str, Any]:
@@ -1158,17 +1483,25 @@ def _run_report(
     deps: GraphDeps, flow: Flow, state: GraphState, role: str, key: str, task: str,
     *, expected_tree: str | None = None,
 ) -> dict[str, Any]:
-    request, result, before, after, session_id = _run_role(deps, flow, state, role, key, task)
-    run = _run_entry(request, result)
+    request, result, before, after, session_id, continuations = _run_role(deps, flow, state, role, key, task)
+    run = _run_entry(request, result, continuations)
     runs = _append_run(state, run)
+    counter = _continuations_update(state, session_id, continuations)
     if _tree_changed(before, after) or (expected_tree is not None and before != expected_tree):
         return _tree_changed_updates(
-            flow, role, {"attempts": _bumped_attempts(state, role), "runs": runs}, before, after,
+            flow, role, {"attempts": _bumped_attempts(state, role), "runs": runs, **counter},
+            before, after,
         )
     report = _parse_output(result, deps.roles[role].output)
     if result.status is not Status.OK or report is None:
         message = None if result.status is not Status.OK else f"{role} returned an invalid or missing report"
-        return _role_failed_updates(flow, state, role, result, message, run=run, runs=runs)
+        return {
+            **_role_failed_updates(
+                flow, state, role, result, message, run=run, runs=runs,
+                continuations=continuations, turns=request.max_turns,
+            ),
+            **counter,
+        }
     reports = {k: dict(v) for k, v in (state.get("reports") or {}).items()}
     reports[role] = {"tree": before, "report": report}
     return {
@@ -1180,7 +1513,38 @@ def _run_report(
         "resume_to": None,
         "outcome": "ok",
         "last": {"role": role, "kind": "ok"},
+        **counter,
     }
+
+
+def _can_split(deps: GraphDeps, state: Mapping[str, Any]) -> bool:
+    return int(state.get("depth") or 0) < int(deps.limits.split_depth)
+
+
+def _too_big_text(deps: GraphDeps, state: Mapping[str, Any]) -> str:
+    said = state.get("too_big")
+    if not said:
+        return ""
+    parts = "".join(f"\n- {part}" for part in said.get("parts") or [])
+    return (
+        "The agent that writes the code read the repository with your earlier plan and says that the ticket is too big "
+        f"for one agent. No file was changed. It is its opinion; you decide.\nWhy: {said.get('why')}\n"
+        + (f"Parts it sees:{parts}\n" if parts else "")
+        + ("Set `split` if you agree. If you do not, plan it as one ticket and say in `build_task` where to start; it "
+           "cannot send the ticket back again.\n\n" if _can_split(deps, state) else
+           "This ticket cannot be split any further: plan it as one ticket and say in `build_task` in which order to "
+           "do it.\n\n")
+    )
+
+
+def _sent_back(deps: GraphDeps, flow: Flow, state: Mapping[str, Any], report: Mapping[str, Any]) -> bool:
+    """Whether the lead has to look again at a ticket that is too big. Subtickets start from the integration branch,
+    so never when something is already written."""
+    return bool(
+        report.get("too_big") and not state.get("too_big")
+        and flow.kind == "work" and flow.roles.get(flow.entry) == "lead"
+        and not deps.workspace.diff(_ws(state), max_chars=1000).files
+    )
 
 
 def _build_task(deps: GraphDeps, flow: Flow, state: GraphState, key: str) -> str:
@@ -1194,6 +1558,8 @@ def _build_task(deps: GraphDeps, flow: Flow, state: GraphState, key: str) -> str
         + _reports_text(state, flow.pre_reports, "Reports from product, architect and design")
         + _feedback_text(state, "Feedback from earlier rounds")
         + _join_notes(state, key, "Notes")
+        + ("The lead knows that you found this ticket too big, and decided that it is done as one: do not set `too_big` "
+           "again.\n\n" if state.get("too_big") else "")
         + "Check git_diff first; the worktree may hold partial work. Do not redo finished work. "
         "Do not commit; make the changes in the worktree."
     )
@@ -1230,18 +1596,29 @@ def _build_node(
         **_back_to_checks(),
     }
     task = _build_task(deps, flow, state, key)
-    request, result, _before, _after, session_id = _run_role(
+    request, result, _before, _after, session_id, continuations = _run_role(
         deps, flow, state, key, str(new_round), task
     )
-    run = _run_entry(request, result)
+    run = _run_entry(request, result, continuations)
     runs = _append_run(state, run)
+    counter = _continuations_update(state, session_id, continuations)
     report = _parse_output(result, Output.REPORT)
     if result.status is not Status.OK or report is None:
         message = None if result.status is not Status.OK else f"{key} returned an invalid or missing report"
-        return {**_role_failed_updates(flow, state, key, result, message, run=run, runs=runs), **base_updates}
+        return {
+            **_role_failed_updates(
+                flow, state, key, result, message, run=run, runs=runs,
+                continuations=continuations, turns=request.max_turns,
+            ),
+            **base_updates,
+            **counter,
+        }
     if _stepwise(deps):
         # Whoever judges the merge has to know what was dropped, and why.
         base_updates["reports"] = {**base_updates["reports"], key: {"tree": None, "report": report}}
+    if _sent_back(deps, flow, state, report):
+        # Nothing was built: the round is not spent.
+        base_updates.update(too_big=dict(report["too_big"]), redirect=flow.entry, round=new_round - 1)
     return {
         **base_updates,
         "builder_report": report,
@@ -1252,6 +1629,7 @@ def _build_node(
         "resume_to": None,
         "outcome": "ok",
         "last": {"role": key, "kind": "ok"},
+        **counter,
     }
 
 
@@ -1370,6 +1748,25 @@ DIAGNOSIS_TURNS = 24
 DIAGNOSIS_TIMEOUT_S = 600
 
 
+def _ways_on(deps: GraphDeps, state: Mapping[str, Any], flow: Flow, kind: str, resume_to: str) -> dict[str, Any]:
+    """For autofix.py: the tree, to tell whether a repair moved the ticket, and which other ways of working are left."""
+    try:
+        ws = _ws(state)
+        tree, empty = deps.workspace.snapshot(ws), not deps.workspace.diff(ws, max_chars=1000).files
+    except WorkspaceError:
+        return {}
+    stuck = resume_to in flow.writers and kind not in ("checks_blocked", "check_unavailable")
+    after = int(getattr(deps.roles[resume_to], "escalate_after", 2)) if stuck else 0
+    return {
+        "tree": tree,
+        "stronger": stuck and not state.get("stronger") and int(state.get("rejections") or 0) < after
+        and deps.escalated_harness_for(resume_to) is not None,
+        # Subtickets start from the integration branch: what is already written would stay behind.
+        "split": stuck and empty and flow.kind == "work" and flow.roles.get(flow.entry) == "lead"
+        and _can_split(deps, state),
+    }
+
+
 def _diagnose_node(deps: GraphDeps, state: GraphState, flow: Flow) -> dict[str, Any]:
     """An agent that only reads says why the ticket stopped. Once per stop; it never applies anything."""
     ask = dict(state.get("ask") or {})
@@ -1380,7 +1777,9 @@ def _diagnose_node(deps: GraphDeps, state: GraphState, flow: Flow) -> dict[str, 
 
     def end(**found: Any) -> dict[str, Any]:
         return {
-            "ask": {**ask, "context": {**context, "given": given, "changes": given, **found}},
+            "ask": {**ask, "context": {
+                **context, "given": given, "changes": given, "auto": _ways_on(deps, state, flow, kind, resume_to), **found,
+            }},
             "resume_to": state.get("resume_to"), "last": {"node": "diagnose", "kind": kind},
         }
 
@@ -1662,20 +2061,31 @@ def _verdict_node(deps: GraphDeps, flow: Flow, state: GraphState, role: str) -> 
         )
         return _ask_update(role, payload, last={"role": role, "kind": "invalid"})
     task = _verifier_task(deps, flow, state, role)
-    request, result, before, after, session_id = _run_role(
+    request, result, before, after, session_id, continuations = _run_role(
         deps, flow, state, role, expected_tree[:12], task
     )
-    run = _run_entry(request, result)
+    run = _run_entry(request, result, continuations)
     runs = _append_run(state, run)
+    counter = _continuations_update(state, session_id, continuations)
     if before != expected_tree or _tree_changed(before, after):
         return _tree_changed_updates(
-            flow, role, {"attempts": _bumped_attempts(state, role), "runs": runs}, before, after,
+            flow, role, {"attempts": _bumped_attempts(state, role), "runs": runs, **counter},
+            before, after,
         )
     if result.status is not Status.OK:
-        return _role_failed_updates(flow, state, role, result, run=run, runs=runs)
+        return {
+            **_role_failed_updates(
+                flow, state, role, result, run=run, runs=runs,
+                continuations=continuations, turns=request.max_turns,
+            ),
+            **counter,
+        }
     verdict, problem = _read_verdict(result)
     if verdict is None:
-        return _invalid_verdict_updates(deps, state, role, problem, run=run, runs=runs)
+        return {
+            **_invalid_verdict_updates(deps, state, role, problem, run=run, runs=runs),
+            **counter,
+        }
     verdicts = {k: dict(v) for k, v in (state.get("verdicts") or {}).items()}
     verdicts[role] = {"tree": expected_tree, "verdict": verdict}
     accepted = _is_accept(verdict)
@@ -1689,6 +2099,7 @@ def _verdict_node(deps: GraphDeps, flow: Flow, state: GraphState, role: str) -> 
         "resume_to": None,
         "outcome": "accept" if accepted else "reject",
         "last": {"role": role, "kind": "accept" if accepted else "reject"},
+        **counter,
     }
     if not accepted:
         updates["feedback"] = [*(state.get("feedback") or []), _format_findings(role, verdict)]
@@ -1717,7 +2128,7 @@ def _group_node(deps: GraphDeps, flow: Flow, state: GraphState, group: str) -> d
         task = _verifier_task(deps, flow, state, m) if verdict_role else _result_report_task(deps, flow, state, m)
         requests[m] = _request(deps, state, m, tree[:12], task)
 
-    done: queue.Queue[tuple[str, RoleResult | BaseException]] = queue.Queue()
+    done: queue.Queue[tuple[str, tuple[RoleResult, int] | BaseException]] = queue.Queue()
 
     def run(member: str) -> None:
         try:
@@ -1729,19 +2140,29 @@ def _group_node(deps: GraphDeps, flow: Flow, state: GraphState, group: str) -> d
     for m in members:
         threading.Thread(target=run, args=(m,), name=f"member-{m}", daemon=True).start()
     ended = dict(done.get() for _ in members)
-    for value in ended.values():
+    results: dict[str, RoleResult] = {}
+    counts: dict[str, int] = {}
+    for m in members:
+        value = ended[m]
         if isinstance(value, BaseException):
             raise value
-    results: dict[str, RoleResult] = {m: ended[m] for m in members}  # type: ignore[misc]
+        results[m], counts[m] = value
 
     after = deps.workspace.snapshot(ws)
     runs = [dict(r) for r in state.get("runs") or []]
+    continuation_updates: dict[str, Any] = {}
     for m in members:
-        runs = _append_run({"runs": runs}, _run_entry(requests[m], results[m]))
+        runs = _append_run(
+            {"runs": runs}, _run_entry(requests[m], results[m], counts[m]),
+        )
+        continuation_updates = _continuations_update(
+            {**state, **continuation_updates}, requests[m].session_id, counts[m],
+        )
     if after != before:
         return _tree_changed_updates(
-            flow, group, {"attempts": _bumped_attempts(state, *members), "runs": runs}, before, after,
-            roles=members,
+            flow, group,
+            {"attempts": _bumped_attempts(state, *members), "runs": runs, **continuation_updates},
+            before, after, roles=members,
         )
 
     verdicts = {k: dict(v) for k, v in (state.get("verdicts") or {}).items()}
@@ -1751,12 +2172,17 @@ def _group_node(deps: GraphDeps, flow: Flow, state: GraphState, group: str) -> d
     rejected: list[str] = []
     problems: dict[str, str] = {}
     failed: dict[str, str] = {}
+    failed_status: dict[str, str] = {}
     for m in members:
         result = results[m]
         if result.status is Status.LIMIT:
             continue
         if result.status is not Status.OK:
-            failed[m] = str(result.error or result.text or "no result")
+            failed_status[m] = _failure_status(result)
+            if result.status is Status.TURNS:
+                failed[m] = _turn_limit_text(m, requests[m].max_turns, counts[m])
+            else:
+                failed[m] = str(result.error or result.text or "no result")
             continue
         if flow.output(m) is Output.VERDICT:
             output, problem = _read_verdict(result)
@@ -1789,6 +2215,7 @@ def _group_node(deps: GraphDeps, flow: Flow, state: GraphState, group: str) -> d
         "attempts": _bumped_attempts(state, *members),
         "runs": runs,
         **follow_ups,
+        **continuation_updates,
     }
     if rejected:
         # One reject is enough. What the others could not say, they say about the next tree.
@@ -1802,11 +2229,17 @@ def _group_node(deps: GraphDeps, flow: Flow, state: GraphState, group: str) -> d
             "last": {"role": group, "kind": "reject"},
         }
     if failed:
-        lines = "; ".join(f"{m} {results[m].status.value.upper()}: {text[:500]}" for m, text in failed.items())
+        lines = "; ".join(
+            text[:500] if results[m].status is Status.TURNS
+            else f"{m} {results[m].status.value.upper()}: {text[:500]}"
+            for m, text in failed.items()
+        )
+        member_status = [failed_status.get(m, _failure_status(results[m])) for m in failed]
+        status = member_status[0] if len(set(member_status)) == 1 else "/".join(dict.fromkeys(member_status))
         payload = _ask_payload(
             "retry",
             f"{lines}. Suggested answer: retry (only these run again) or abandon.",
-            {"role": next(iter(failed)), "roles": list(failed), "node": group, "status": "FAILED",
+            {"role": next(iter(failed)), "roles": list(failed), "node": group, "status": status,
              "error": lines[:2000]},
         )
         return _ask_update(group, payload, **updates, last={"role": group, "kind": "failed"})
@@ -1859,8 +2292,26 @@ def _question_node(deps: GraphDeps, flow: Flow, state: GraphState, name: str) ->
     return _ask_update(name, payload, last={"node": name, "kind": "question"})
 
 
+def _plan_approval(deps: GraphDeps, flow: Flow, state: GraphState, name: str) -> dict[str, Any]:
+    """The user reads the list of tickets once, before any of them exists."""
+    tree = deps.workspace.snapshot(_ws(state))
+    if _approved(state, tree):
+        return {"outcome": "approved", "ask": None, "resume_to": None, "last": {"node": name, "kind": "ok"}}
+    split = state.get("split_output") or {}
+    payload = _ask_payload(
+        "approval", "The plan is ready. Accept it to queue its tickets, or say what to change.",
+        {"tree": tree, "node": name, "files": [], "plan": {
+            "reason": split.get("reason"), "checks": [] if state.get("checks") else list(split.get("checks") or []),
+            "tickets": [dict(t) for t in split.get("subtickets") or []],
+        }},
+    )
+    return _ask_update(name, payload, last={"node": name, "kind": "approval"})
+
+
 def _approval_node(deps: GraphDeps, flow: Flow, state: GraphState, name: str) -> dict[str, Any]:
     """The user's decision, bound to one tree. The answer comes back here and the tree is read again."""
+    if flow.kind == "plan":
+        return _plan_approval(deps, flow, state, name)
     ws = _ws(state)
     tree = state.get("tree")
     if not tree or deps.workspace.snapshot(ws) != tree:
@@ -2252,7 +2703,16 @@ def _ask_node(deps: GraphDeps, state: GraphState, flow: Flow) -> dict[str, Any]:
         changes = {str(c["kind"]): c for c in context.get("changes") or [] if str(c["kind"]) not in (skip or ())}
         if "close" in changes:
             return _already_done(deps, state, context)
+        how = answer.get("how") if isinstance(answer, Mapping) else None
+        if how == "split":
+            return {
+                "ask": None, "resume_to": flow.entry, "last": {"node": "ask", "kind": "fixed"},
+                "plan_guidance": [*(state.get("plan_guidance") or []), _TOO_BIG],
+                "round_limit": int(state.get("round") or 0) + _rounds(deps, flow),
+            }
         fixed, resume_to, text = _fixed(flow, state, kind, changes, context, resume_to, refreshed=skip is not None)
+        if how == "stronger":
+            fixed = {**fixed, "stronger": True}
         ours = deps.rescue.checks if deps.rescue is not None else None
         if skip is not None and "checks" not in changes and ours is not None and ours != list(state.get("checks") or []):
             fixed = {**fixed, "checks": list(ours), "checks_proposed": True}
@@ -2326,6 +2786,12 @@ def _ask_node(deps: GraphDeps, state: GraphState, flow: Flow) -> dict[str, Any]:
         updates["notes"] = notes
         updates["invalid"] = invalid
     return updates
+
+
+_TOO_BIG = (
+    "The agent that writes the code stopped several times on this ticket and left no file changed. It is too much for "
+    "one agent: split it into smaller tickets."
+)
 
 
 def _told_at_the_start(flow: Flow, state: Mapping[str, Any], text: str) -> dict[str, Any]:
@@ -2403,13 +2869,34 @@ def _decided(
 def _finish_node(deps: GraphDeps, state: GraphState) -> dict[str, Any]:
     sha = state.get("integrated_sha")
     reason = state.get("failed_reason")
+    split_children = state.get("split_children")
+    split_requested = state.get("split_requested")
+    split_output = state.get("split_output")
+    split_reason = (
+        split_output.get("reason") if isinstance(split_output, Mapping) else None
+    )
+    if not split_reason and split_requested:
+        requested = split_requested
+        split_reason = (
+            requested.get("reason") if isinstance(requested, Mapping) else requested
+        )
+    elif not split_reason and split_children:
+        split_reason = state.get("split_reason")
     follow_ups = [dict(r) for r in (state.get("follow_ups") or [])]
     unqueued = [f"{r.get('title', '')}: {r.get('details', '')}" for r in follow_ups if not r.get("queued")]
     checks_result = state.get("checks_result") or {}
     no_checks = not list(state.get("checks") or [])
+    status = (
+        "split" if split_children
+        else "split_requested" if split_requested
+        else "integrated" if sha else "reported" if state.get("reported_tree") else "failed"
+    )
     result = {
-        "status": "integrated" if sha else "reported" if state.get("reported_tree") else "failed",
-        "reason": reason if reason else None,
+        "status": status,
+        "reason": (
+            str(split_reason or "") if (split_children or split_requested)
+            else reason if reason else None
+        ),
         "no_checks": bool(no_checks),
         "checks_note": "no checks configured" if no_checks else "",
         "checks": checks_result,
@@ -2423,6 +2910,8 @@ def _finish_node(deps: GraphDeps, state: GraphState) -> dict[str, Any]:
         result["diff"] = {"base": state["integrated_base"], "head": sha} if state.get("integrated_base") else None
     if state.get("reported_tree"):
         result["reports"] = {k: dict(v)["report"] for k, v in (state.get("reports") or {}).items()}
+    if split_children:
+        result["children"] = [dict(c) for c in split_children]
     return {"finished": True, "result": result, "last": {"node": "finish", "kind": "done"}}
 
 
@@ -2535,6 +3024,8 @@ def build_graph(deps: GraphDeps, checkpointer: Any, pipeline: Compiled | None = 
     def agent(name: str) -> Callable[[GraphState], dict[str, Any]]:
         if flow.roles[name] == "lead":
             return lambda s: _plan_node(deps, flow, s)
+        if flow.output(name) is Output.SPLIT:
+            return lambda s: _splitter_node(deps, flow, s, name)
         if name in flow.writers:
             return lambda s: _build_node(deps, s, name, flow)
         if flow.output(name) is Output.VERDICT:
@@ -2546,7 +3037,8 @@ def build_graph(deps: GraphDeps, checkpointer: Any, pipeline: Compiled | None = 
         return lambda s: fn(deps, flow, s, name)
 
     add("prepare", lambda s: _prepare(deps, s, flow), stage="prepare")
-    add("precheck", lambda s: _precheck_node(deps, s, flow))
+    if flow.kind not in ("subdivide", "plan"):
+        add("precheck", lambda s: _precheck_node(deps, s, flow))
     add("diagnose", lambda s: _diagnose_node(deps, s, flow))
     for name, item in flow.nodes.items():
         if item.type == "integrate" or (item.type == "agent" and item.group):
@@ -2555,13 +3047,15 @@ def build_graph(deps: GraphDeps, checkpointer: Any, pipeline: Compiled | None = 
             add(name, agent(name), stage=name)
         elif item.type == "checks":
             add(name, lambda s: _checks_node(deps, s, flow), stage=name, record=True)
+        elif item.type == "split":
+            add(name, lambda s: _split_node(deps, flow, s), stage=name)
         else:
             fn = {
                 "group": _group_node, "condition": _condition_node, "question": _question_node,
                 "approval": _approval_node, "merge": _merge_node, "report": _report_end_node,
             }[item.type]
             add(name, drawn(fn, name), stage=name, record=item.type == "merge")
-    if flow.kind != "research":
+    if flow.kind in ("work", "merge"):
         add(GATE, drawn(_approval_node, GATE), stage=GATE)
         # The drawing shows these three as one piece.
         add("commit", lambda s: _commit_node(deps, s, flow), stage="integrate")

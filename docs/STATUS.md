@@ -26,6 +26,7 @@ Every part below ended with an independent ACCEPT. Most were rejected at least o
 | More actions in the project's chat: cards with facts and warnings, and buttons that open a screen | `chat-all/sec-1.md`, `chat-all/sec-2.md`, `chat-all/rev-1.md` | General and security reviews; `ui/e2e/chat.mjs`; every kind went from a real proposal to its effect in Chromium with the demo service |
 | Remaining usage of the account in the Usage tab (OpenCode Go and Claude) | `quota/sec-1.md`, `quota/rev-1.md` | General and security reviews with a fake server and a fake `claude`; `ui/e2e/quota.mjs`; one real read of each report by the service |
 | Stops that explain themselves, with one button that applies the fix | `auto-fix/sec-2.md`, `auto-fix/rev-2.md` | General and security reviews; `tests/test_rescue.py` with the real sandbox and git; `ui/e2e/stops.mjs`; this repository with `make test` in an isolated service, diagnosed by glm-5.3 |
+| Subdivision of complex tickets, turn-limit continuations, and the intake complexity estimate | Final review ACCEPT (`rev-final`, finding F1 — the split-depth guard never fired for real children — fixed in `a838f81` and re-accepted; one LOW and two INFO findings closed as no-action) | Demo-harness e2e (`tests/test_graph_split.py`), the full suite, `ui/e2e/split.mjs` in Chromium, the milestone runs incl. system Python 3.14, and the reviewer's through-the-queue reproduction |
 
 QA clicked these for real in the native window: add project, "Probar", merge apply, import apply, save an agent, and more than 20
 desktop notifications (dunst). Its report is `~/.cache/factory-graph-qa/report.md`. Screens changed after c21b9ec (chat proposals,
@@ -43,6 +44,11 @@ reviewed how good its resolution was.
 
 - A work ticket with real models on the current engine, service and app: they all ran with the demo harness. Start with a small ticket
   in a throwaway repository.
+- A work ticket with real models through a real split end to end: pending the smoke; the split flow has run with
+  the demo harness, the suite and Chromium, not with real models.
+- The exact `error_max_turns` subtype observed live from Claude Code: the string was verified against the
+  installed 2.1.358 binary and pinned in the test, but no real turn-limit transcript was observed (the probe hit
+  the account's weekly limit).
 - The release build of the app beyond the welcome screen, connecting and the start button.
 - `pacman` install, upgrade, removal and rollback.
 - The unit under a live systemd user manager: enable, start with the session, the restart limit, a masked unit.
@@ -60,6 +66,10 @@ reviewed how good its resolution was.
   no model called), the window only fakes. Claude's report is experimental and may break with an update of its command; then the app shows
   "No disponible para este proveedor".
 - The model shown under an agent when a real provider reaches its limit: only with the demo harness.
+- The agent that looks at a stuck one (`watch.py`) ran with real models on 31 Dec 2026, in a throwaway project with the wait lowered to 20 s:
+  Opus chose cut, wait and ask as expected, once each, and two Sonnet builders went on after a cut and reported the check as not passed.
+  Not tested: a native builder (OpenCode Go was at its monthly limit), a look at a full context, the question that follows an `ask`, and
+  the limits for requests and for runs that only read, which only have tests with fakes. No independent review yet.
 - The MCP server with a real model that calls its tools, with OpenCode as the client, and its cards in the native window.
 
 ## Known limits, deferred on purpose
@@ -78,8 +88,25 @@ Git:
   each retry fail. Nothing was lost in either case.
 
 Merges, and merging the user's own branches. Nothing here loses work without notice, except where it says so:
-- A destination branch with a file stored with CRLF and marked as text: the ticket gets ready, but apply says that there are changes
-  without a commit, because git itself shows the file as changed. With such a file in HEAD, a ticket that changed nothing may be refused.
+- Uncommitted changes in files that the merge touches are joined with it. If the machine loses power in the instant between the index and
+  the files, and the merge renames or deletes files, the next click can say that the same lines changed, or leave a deleted file behind as
+  untracked; a file that was being written in that instant can be left cut, and the next click takes that for a change of the user's. The
+  changes are under `refs/factory-graph/uncommitted/`; nothing deletes those refs, and `git push --mirror` would publish them. Files with
+  a `filter=` attribute, such as Git LFS, are not joined: the merge says that git could not do it.
+- If a write fails in the same instant in which an editor has emptied a file to save it, that save can be lost. If the merge had written a
+  file of more than 64 MB, nothing is put back: the error names the ref with the changes. Putting back takes one git call for each file:
+  1,000 new files took 66 s, with the index locked.
+- If git is killed by its 120 s limit right after it wrote its index, the files are not put back and the error does not say it. The changes
+  are in the ref. After a failed write, a submodule that the merge adds leaves an empty folder that the next click calls the user's, a file
+  marked assume-unchanged stays as git left it, and an empty folder of the user's where the merge adds files is removed.
+- Killed in the middle, the service leaves `.git/index.lock`, and the next click says that a git operation is half done: delete that file.
+- With a sparse checkout, new files of the merge outside it show as deleted until `git sparse-checkout reapply`. A file added with
+  `git add -N` that the merge adds too, or one marked assume-unchanged or skip-worktree that it changes, stops the click and not the card.
+- Edits after DevOps started joining open another ticket, without the limit of 5, and the earlier one stays open. When one of them lands,
+  the others say merged too, though their result was not used. With `autocrlf=input` a joined file ends with LF.
+- When DevOps joined the changes and what was staged does not fit by itself, nothing stays staged. Changes joined by DevOps with a real
+  model were never tried.
+- With a file stored with CRLF and marked as text in HEAD, a ticket that changed nothing may be refused.
 - When a binary file marked as text stops a merge, the message names the file but does not say that `-text` in `.gitattributes`
   solves it. A repository that already has a binary file with CRLF under an explicit `* text` cannot merge until it gets `-text`.
 - A binary file without any NUL byte, marked `text` by name, can be stored with its line endings changed, without notice.
@@ -179,7 +206,40 @@ App and service:
 - If a change confirmed in the chat ends up in a new ticket, the chat still names the old one; the new one is in its ticket list.
 - The chat reads every change that a ticket has waiting, with no limit on how many.
 - Some texts from the service are still in English ("abandoned by user").
-- Every command of the installed package takes about 4.5 s to start.
+- Every command takes about 1 s to start (2.6 s before the AI libraries waited for their first use, 1 Jan 2027, measured here).
+- The test-suite speedup is parallel runs, not shorter waits: the 40 s waits in `tests/test_flow.py` are genuinely
+  tight and stay unscaled. `FACTORY_TEST_WAIT_SCALE` is an opt-in (default 1.0) covering only five short waits and
+  stays off for acceptance runs.
+
+Checks of this repository inside the factory's sandbox:
+- Tests that start a sandbox of their own cannot run there, and `test_cancel_job_kills_the_child_model_process` fails one time in
+  four there and never outside (36 runs each); the reason is not known. The checks of the project leave them out: run `make test` outside.
+
+Plans of an app:
+- The chat cannot create a project; the window can.
+- Outside agents (MCP) cannot ask for a plan.
+- A project cannot choose another pipeline for its plans; the agents of the built-in one can be edited.
+- The tickets run strictly one after another, also those that do not need each other.
+- An accepted list cannot be edited as a whole: its tickets are changed or cancelled one by one.
+
+A ticket that is too big:
+- A builder that notices it with much already written goes on: nothing hands written code over to subtickets.
+
+Repairs without a press (`autofix.py`):
+- The token limit is looked at when a ticket stops, not while an agent works, and counts `input_tokens` as each harness reports them:
+  the native one includes what came from the cache, Claude's does not.
+- A ticket that adds a package always asks, even for a well-known one.
+- The chat cannot change `on_stop`.
+- `workspace_error`, `merge_stuck` and `integrate_error` get one look and one new try; no agent can repair a repository.
+
+Stuck agents:
+- The diff of a running ticket does not show what a command writes until that command ends, and is not refreshed while a repository
+  exists inside the worktree.
+- A look counts per worker: after a restart a run can be looked at twice more. An abandoned look ends alone, so it can cost up to 240 s of a
+  model after the command ended.
+- A claude role that only reads is not looked at or stopped by its context, which claude manages itself; only its commands are.
+- `request_timeout_s` counts the whole answer: a very long one from a slow model can pass 600 s. Raise it for that provider.
+- Changing a provider in the app rebuilds its entry without `request_timeout_s` or `max_output_tokens`.
 
 ## Next
 
@@ -189,10 +249,12 @@ App and service:
 
 ## Notes
 
-- Suite: `uv run --frozen pytest -q`. The package runs on the system Python 3.14, so run it there too:
+- Suite: `make test`, or `uv run --frozen pytest -n 10`: about 8 min on 12 threads (1 Jan 2027). `--dist worksteal` is the default
+  in `pyproject.toml`: without it one process keeps a queue of slow tests while the others wait (18 min with the same 10). The
+  package runs on the system Python 3.14, so run it there too:
   `uv run --frozen --no-managed-python --python /usr/bin/python3.14 pytest -q`, with its own `UV_PROJECT_ENVIRONMENT`.
-- `tests/test_flow.py` waits 40 s for each step, which is tight when several suites run at once: one of its tests timed out that way and passed
-  in three runs after it.
+- `tests/test_flow.py` waits 40 s for each step, which is genuinely tight and stays unscaled; `FACTORY_TEST_WAIT_SCALE`
+  (default 1.0) is an opt-in for five short waits only, off for acceptance runs.
 - UI checks: `tsc`, `vitest`, `vite build`, and the scripts in `ui/e2e` (see ARCHITECTURE). `chat.mjs` is the only check that notices
   if a decided chat proposal gets its buttons back, and nothing runs it automatically.
 - After a schema change: `python -m factory_graph.api.schema --gen ui`.

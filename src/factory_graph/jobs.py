@@ -227,7 +227,12 @@ def run_job(
     if config.sandbox.mode == "off":
         print("factory-graph: a supervised job needs the sandbox; sandbox.mode is off", file=sys.stderr)
         return FAILED
-    queue = TicketQueue(state_dir, config.limits.followups_per_ticket, config.limits.followup_depth)
+    queue = TicketQueue(
+        state_dir, config.limits.followups_per_ticket, config.limits.followup_depth,
+        subtickets_per_split=config.limits.subtickets_per_split,
+        tickets_per_plan=config.limits.tickets_per_plan,
+        split_depth=config.limits.split_depth,
+    )
     store = ChatStore(queue)
     lock_fd = _job_lock(Path(state_dir), job_id)
     if lock_fd is None:

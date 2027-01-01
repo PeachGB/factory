@@ -15,6 +15,7 @@ from factory_graph.contracts import (
     ModelRef,
     NullChanges,
     NullRecorder,
+    NullSubtickets,
     Output,
     Plan,
     Preflight,
@@ -22,6 +23,8 @@ from factory_graph.contracts import (
     RecorderPort,
     Reply,
     RoleRequest,
+    Split,
+    Subtickets,
     Workspace,
     WorkspaceError,
 )
@@ -92,6 +95,87 @@ def test_plan_assumptions_default_and_strict() -> None:
         )
 
 
+def test_plan_serialization_stays_byte_identical_for_normal_plans() -> None:
+    import json
+
+    plan = Plan.model_validate(
+        {
+            "summary": "s",
+            "acceptance_criteria": ["a"],
+            "roles": [],
+            "build_task": "b",
+            "commit_message": "c",
+        },
+    )
+    assert json.dumps(plan.model_dump(mode="json"), separators=(",", ":")) == (
+        '{"summary":"s","acceptance_criteria":["a"],"roles":[],"build_task":"b",'
+        '"commit_message":"c","question":null,"follow_ups":[]}'
+    )
+
+
+def test_plan_is_either_a_full_plan_or_a_split_request() -> None:
+    old = {
+        "summary": "s",
+        "acceptance_criteria": ["a"],
+        "roles": [],
+        "build_task": "b",
+        "commit_message": "c",
+    }
+    assert Plan.model_validate(old).split is None
+
+    split = Plan.model_validate({"summary": "too big", "split": {"reason": "many areas"}})
+    assert split.split is not None and split.split.reason == "many areas"
+    assert split.acceptance_criteria is None
+    assert split.build_task is None
+    assert split.commit_message is None
+    assert split.model_dump(mode="json") == {
+        "summary": "too big", "split": {"reason": "many areas"},
+    }
+
+    base = {"summary": "too big", "split": {"reason": "many areas"}}
+    for extra in (
+        {"build_task": "b"},
+        {"acceptance_criteria": ["a"]},
+        {"commit_message": "c"},
+        {"question": "Which?"},
+        {"follow_ups": [{"title": "t", "details": "d"}]},
+    ):
+        with pytest.raises(ValidationError):
+            Plan.model_validate({**base, **extra})
+
+    for missing in ("acceptance_criteria", "build_task", "commit_message"):
+        payload = {key: value for key, value in old.items() if key != missing}
+        with pytest.raises(ValidationError):
+            Plan.model_validate(payload)
+
+
+def test_split_model_is_strict_and_bounded() -> None:
+    assert OUTPUT_MODELS[Output.SPLIT] is Split
+    piece = {"title": "piece", "details": "standalone", "acceptance": ["works"]}
+    split = Split.model_validate({"reason": "big", "subtickets": [piece]})
+    assert split.subtickets[0].title == "piece"
+
+    for payload in (
+        {"reason": "big", "subtickets": []},
+        {"reason": "big", "subtickets": [piece] * 41},
+        {"reason": "big", "subtickets": [piece], "checks": [""]},
+        {"reason": "", "subtickets": [piece]},
+        {"reason": "big", "subtickets": [{**piece, "acceptance": []}]},
+        {"reason": "big", "subtickets": [{k: v for k, v in piece.items() if k != "acceptance"}]},
+        {"reason": "big", "subtickets": [{**piece, "title": ""}]},
+        {"reason": "big", "subtickets": [{**piece, "details": ""}]},
+        {"reason": "big", "subtickets": [piece], "extra": 1},
+    ):
+        with pytest.raises(ValidationError):
+            Split.model_validate(payload)
+
+
+def test_null_subtickets_port_raises() -> None:
+    assert callable(getattr(Subtickets, "add"))
+    with pytest.raises(ValueError, match="subtickets are not configured"):
+        NullSubtickets().add("t-1", "split:s#0", "title", "details")
+
+
 def test_integration_result_base_defaults_to_none() -> None:
     result = IntegrationResult(status="integrated", sha="abc")
     assert result.base is None
@@ -140,6 +224,33 @@ def test_preflight_model_is_strict_and_bounded() -> None:
                 "assumptions": [],
                 "questions": [{"question": "q", "why": "w"}],
             },
+        )
+
+
+def test_preflight_complexity_is_optional_and_bounded() -> None:
+    old = Preflight.model_validate(
+        {"understood": ["x"], "assumptions": [], "questions": []},
+    )
+    assert old.complexity is None
+    for level in ("small", "medium", "large"):
+        checked = Preflight.model_validate(
+            {
+                "understood": ["x"],
+                "assumptions": [],
+                "questions": [],
+                "complexity": {"level": level, "why": "touches two subsystems"},
+            },
+        )
+        assert checked.complexity is not None
+        assert checked.complexity.level == level
+        assert checked.complexity.why == "touches two subsystems"
+    with pytest.raises(ValidationError):
+        Preflight.model_validate(
+            {"understood": [], "assumptions": [], "questions": [], "complexity": {"level": "large", "why": ""}},
+        )
+    with pytest.raises(ValidationError):
+        Preflight.model_validate(
+            {"understood": [], "assumptions": [], "questions": [], "complexity": {"level": "huge", "why": "x"}},
         )
 
 
@@ -216,6 +327,7 @@ def test_toolbox_finishing_names_for_new_outputs(tmp_path: Path) -> None:
     for output, expected in (
         (Output.REPLY, "submit_reply"),
         (Output.PREFLIGHT, "submit_preflight"),
+        (Output.SPLIT, "submit_split"),
     ):
         request = RoleRequest(
             ticket_id="t-1",

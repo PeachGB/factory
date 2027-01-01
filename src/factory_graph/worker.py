@@ -120,6 +120,9 @@ class Worker:
                     config.limits.followups_per_ticket,
                     config.limits.followup_depth,
                     crash_claims=config.limits.crash_claims,
+                    subtickets_per_split=config.limits.subtickets_per_split,
+                    tickets_per_plan=config.limits.tickets_per_plan,
+                    split_depth=config.limits.split_depth,
                 )
             )
         else:
@@ -128,6 +131,9 @@ class Worker:
                 config.limits.followups_per_ticket,
                 config.limits.followup_depth,
                 crash_claims=config.limits.crash_claims,
+                subtickets_per_split=config.limits.subtickets_per_split,
+                tickets_per_plan=config.limits.tickets_per_plan,
+                split_depth=config.limits.split_depth,
             )
             self.app = App(
                 config,
@@ -566,6 +572,15 @@ class Worker:
         if kind == "reported":
             self._record_report(claim, ws, values)
             return
+        if kind == "split":
+            self._record_split(claim, ws, values)
+            return
+        if kind == "split_requested":
+            try:
+                claim.request_split(self.app.redact(str(detail)))
+            except StateError:
+                pass
+            return
         if kind != "integrated":
             warning = self._secure_active(claim.ticket.id)
             reason = _safe_line(self.app.redact(str(detail)))
@@ -634,7 +649,79 @@ class Worker:
                 claim.ticket.id, "cleanup_error", {"error": self._short_error(exc)},
             )
 
+    def _record_split(self, claim: Claim, ws: Any, values: Mapping[str, Any]) -> None:
+        """The splitter queued the children; the database has to agree before the parent is split."""
+        children = values.get("split_children")
+        if (
+            not isinstance(children, list)
+            or not children
+            or not all(
+                isinstance(child, Mapping)
+                and isinstance(child.get("id"), str)
+                and bool(child["id"])
+                and isinstance(child.get("title"), str)
+                for child in children
+            )
+        ):
+            warning = self._secure_active(claim.ticket.id)
+            state_result = self._result_from_values(values)
+            try:
+                claim.failed(
+                    self._with_warning("split without children", warning),
+                    result=self.app.redact_obj(state_result)
+                    if state_result is not None else None,
+                )
+            except Exception:
+                pass
+            return
+        normalized = [{"id": str(child["id"]), "title": str(child["title"])} for child in children]
+        ids = [child["id"] for child in normalized]
+        verified = self.queue.verify_children(claim.ticket.id, ids)
+        missing = next((ticket_id for ticket_id in ids if ticket_id not in verified), None)
+        if missing is not None:
+            warning = self._secure_active(claim.ticket.id)
+            state_result = self._result_from_values(values)
+            try:
+                claim.failed(
+                    self._with_warning(
+                        f"split recorded child {missing} which is not in the queue",
+                        warning,
+                    ),
+                    result=self.app.redact_obj(state_result)
+                    if state_result is not None else None,
+                )
+            except Exception:
+                pass
+            return
+        raw_result = values.get("result")
+        if isinstance(raw_result, dict) and raw_result.get("status") == "split":
+            result = raw_result
+        else:
+            result = {
+                "status": "split",
+                "reason": values.get("split_reason"),
+                "children": normalized,
+            }
+        try:
+            claim.split(self.app.redact_obj(result))
+        except StateError:
+            return
+        try:
+            self.app.workspace.drop_unchanged(ws)
+        except Exception as exc:
+            self._record_event(
+                claim.ticket.id, "cleanup_error", {"error": self._short_error(exc)},
+            )
+
     def _initial_state(self, ticket: Ticket, generation: int) -> dict[str, Any]:
+        # Depth belongs to every ticket, not only to a subdivide run: children and
+        # grandchildren are work-phase tickets whose lead must know how deep they
+        # are, or the split-depth guard never fires for them (rev-final F1).
+        split_fields: dict[str, Any] = {"depth": ticket.depth}
+        if ticket.phase == "subdivide":
+            stored = ticket.result if isinstance(ticket.result, dict) else {}
+            split_fields["phase"] = ticket.phase
+            split_fields["split_reason"] = stored.get("reason")
         state = initial_state(
             ticket.id,
             generation,
@@ -647,6 +734,7 @@ class Worker:
             priority=ticket.priority,
             assumptions=ticket.assumptions,
             plan=self.plan,
+            **split_fields,
         )
         state["changes"] = [
             {"id": c.id, "text": c.text, "effect": c.effect}
@@ -772,6 +860,8 @@ class Worker:
                         reply = {"decision": answer["decision"], "text": answer["text"]}
                         if isinstance(answer.get("skip"), list):
                             reply["skip"] = answer["skip"]
+                        if answer.get("how"):
+                            reply["how"] = answer["how"]
                     command = Command(resume={pending["interrupt_id"]: reply})
                     if self._run_graph(compiled, command, config, claim):
                         return

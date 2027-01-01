@@ -63,10 +63,13 @@ if ticket_id.startswith("j-"):
     record("job_started")
     if mode == "job_child":
         import subprocess
+        # The child announces itself only after its PDEATHSIG is armed, so the
+        # test never cancels inside the fork-to-prctl window.
         child = subprocess.Popen([
             sys.executable, "-c",
-            "import ctypes, signal, time; "
+            "import ctypes, os, signal, time; "
             "ctypes.CDLL(None, use_errno=True).prctl(1, signal.SIGKILL, 0, 0, 0); "
+            "open(os.environ['STUB_MARKER'] + '.child-ready', 'a').close(); "
             "time.sleep(120)",
         ])
         record("child", child_pid=child.pid)
@@ -574,8 +577,13 @@ def test_cancel_job_kills_the_child_model_process(tmp_path: Path) -> None:
 
     async def scenario():
         async with _running(scheduler):
+            def child_ready() -> bool:
+                return (
+                    len(_records(tmp_path, "child")) == 1
+                    and (tmp_path / "marker.jsonl.child-ready").exists()
+                )
             await _wait(
-                lambda: len(_records(tmp_path, "child")) == 1,
+                child_ready,
                 message="test job child started",
             )
             child_pid = _records(tmp_path, "child")[0]["child_pid"]

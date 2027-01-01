@@ -28,7 +28,7 @@ from .tools import create_toolbox
 
 SESSION_ID_RE = re.compile(r"[A-Za-z0-9._-]{1,120}")
 _TAG_BRACKET_RE = re.compile(
-    r"\[(reject|question|limit|fail|slow|faster|already|nodiagnosis)\]", re.IGNORECASE,
+    r"\[(reject|question|limit|fail|slow|faster|already|nodiagnosis|split)\]", re.IGNORECASE,
 )
 _TICKET_LINE_RE = re.compile(r"^Ticket [^\n:]+:\s*(.*)$", re.MULTILINE)
 _REQUEST_RE = re.compile(
@@ -83,9 +83,18 @@ def _slugify(text: str, fallback: str) -> str:
 
 
 def _parse_title_and_tags(task: str) -> tuple[str, set[str]]:
-    tags = {match.group(1).lower() for match in _TAG_BRACKET_RE.finditer(task)}
     match = _TICKET_LINE_RE.search(task)
     raw = match.group(1) if match else (task.splitlines()[0] if task.splitlines() else "")
+    # Legacy markers may appear anywhere in the task (e.g. a check command in a diagnosis).
+    tags = {
+        item.group(1).lower()
+        for item in _TAG_BRACKET_RE.finditer(task)
+        if item.group(1).lower() != "split"
+    }
+    # [split] is a title marker: a child's origin line embeds the parent's [split] title,
+    # and scanning the whole task would make every demo child split again.
+    if any(item.group(1).lower() == "split" for item in _TAG_BRACKET_RE.finditer(raw)):
+        tags.add("split")
     title = _TAG_BRACKET_RE.sub("", raw).strip()
     title = re.sub(r"\s+", " ", title).strip()[:160]
     if not title:
@@ -258,6 +267,8 @@ class DemoHarness:
                 return self._diagnosis(request, toolbox, tags, slow)
             if request.output is Output.PLAN:
                 return self._plan(request, toolbox, title, tags, slow)
+            if request.output is Output.SPLIT:
+                return self._split(request, toolbox, title, slow)
             if request.output is Output.VERDICT:
                 return self._verdict(
                     request, toolbox, title, tags, slow, md_rel, py_rel,
@@ -346,6 +357,14 @@ class DemoHarness:
         tags: set[str], slow: bool,
     ) -> RoleResult:
         self._call(toolbox, request, "list_dir", {"path": "."}, slow)
+        if "split" in tags and not _has_guidance(request.task):
+            reason = (
+                f"El ticket «{title}» abarca dos entregables independientes que no "
+                "conviene resolver en una sola corrida."
+            )
+            summary = f"Plan para «{title}»: el ticket se parte en dos subtickets."
+            payload = {"summary": summary, "split": {"reason": reason}}
+            return self._finish(request, toolbox, "submit_plan", payload, summary, slow)
         asking = "question" in tags and not _has_guidance(request.task)
         summary = (
             f"Plan para «{title}»: pido una revisión de arquitectura y después "
@@ -372,6 +391,43 @@ class DemoHarness:
             "follow_ups": [],
         }
         return self._finish(request, toolbox, "submit_plan", payload, summary, slow)
+
+    def _split(
+        self, request: RoleRequest, toolbox: ToolBox, title: str, slow: bool,
+    ) -> RoleResult:
+        self._call(toolbox, request, "list_dir", {"path": "."}, slow)
+        reason = (
+            f"El ticket «{title}» abarca dos entregables independientes que no "
+            "conviene resolver en una sola corrida."
+        )
+        payload = {
+            "reason": reason,
+            "subtickets": [
+                {
+                    "title": f"Parte 1: {title}",
+                    "details": (
+                        f"Parte 1 del pedido original «{title}». Prepará la base y la "
+                        "estructura que la segunda parte va a usar; este subticket se "
+                        "sostiene solo y describe todo lo que necesita."
+                    ),
+                    "acceptance": [
+                        f"La parte 1 de «{title}» está implementada y verificada.",
+                    ],
+                },
+                {
+                    "title": f"Parte 2: {title}",
+                    "details": (
+                        f"Parte 2 del pedido original «{title}». Completá el trabajo "
+                        "sobre la base de la parte 1; este subticket se sostiene solo y "
+                        "describe todo lo que necesita."
+                    ),
+                    "acceptance": [
+                        f"La parte 2 de «{title}» está implementada y verificada.",
+                    ],
+                },
+            ],
+        }
+        return self._finish(request, toolbox, "submit_split", payload, reason, slow)
 
     def _build(
         self, request: RoleRequest, toolbox: ToolBox, title: str, slow: bool,

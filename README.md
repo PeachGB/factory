@@ -89,7 +89,9 @@ systemctl --user start factory-graph.service
 ```
 
 Bump `pkgver` or `pkgrel` in `PKGBUILD` for a distinguishable upgrade package; `-f` overwrites the
-archive when the version stays the same.
+archive when the version stays the same. `packaging/arch/update.sh` runs the upgrade steps above
+from the checkout: it rebuilds committed `HEAD`, installs the package, and restarts the service only
+if it was running.
 
 Removal:
 
@@ -127,6 +129,7 @@ made only when migrating from v0.
 | Roles | First choice | Fallback |
 | --- | --- | --- |
 | lead, architect, review | your Claude login, through the `claude` command | `opencode-go/glm-5.3` |
+| splitter | your Claude login, through the `claude` command | `opencode-go/glm-5.3` |
 | security | your Claude login | `opencode-go/step-5` |
 | build, release | `opencode-go/deepseek-v4.1-flash` | none |
 | qa, product | `opencode-go/glm-5.3` | none |
@@ -147,7 +150,34 @@ key instead of your plan, and it checks before each run that the login is a subs
 already done. `factory-graph status ID` shows which model did each step. If every model of a role is
 unavailable, the ticket waits (`limit_cooldown_s`) and tries again; after `limit_waits` tries it asks you.
 If waiting cannot help (no login, no key, unknown model) it asks at once: sign in and answer, or set the key,
-restart the worker and answer.
+restart the worker and answer. When a run reaches its turn limit, it continues in the same session with a handoff
+up to `harness.max_turn_continuations` times (2 by default); `0` asks on the first turn limit.
+
+An agent that writes is watched while it works. When one of its commands runs for more than 5 minutes, or it fills
+its context without changing a file, another agent looks at what happened and chooses: wait, end that command and
+tell the first agent what to do instead, or stop the ticket and ask you. It only reads, changes nothing, and looks at
+most twice per run. A command that keeps retrying downloads without network is ended without asking anyone.
+
+**A ticket that is too big** is split by the lead. The builder can say so too, once it has read the code and before it
+changes a file: the ticket goes back to the lead, who splits it or plans it again. It happens once per ticket at most.
+
+**A project from scratch.** "Add project" also creates one: a folder, a git repository and an empty first commit. If you
+say there what you want to build, its plan starts at once and the project is automatic unless you choose manual.
+
+**An app from its description.** A ticket of the type "Plan an app" turns a description into the tickets that build it, in
+an empty project or in one that has code. The product agent sets what the first version does, the architect chooses the
+technology and the structure (or follows what is there), and the planner writes the list, 20 tickets at most
+(`limits.tickets_per_plan`). You read it once: accept it, or say what to change. Nothing exists before that. Then the
+tickets run in order, and each one waits for the one before. A project without checks takes the ones of the plan. In a
+manual project each ticket still asks for your OK before it is integrated.
+
+**When a ticket gets stuck** an agent finds out why. In the project's settings, "When a ticket gets stuck" says what
+follows: ask you (the default), or repair it. With the second one the factory applies the proposal by itself when it
+allows nothing new: better instructions, more time for the checks (up to 2 h), the packages the project already
+declares, or closing what was already done. If the ticket does not move, it goes on with the agent's stronger model,
+then asks for smaller tickets. It asks you when only you can decide, to change the checks, to give access to a
+folder, to install a package that the ticket added, after 3 repairs, or after `limits.auto_input_tokens`. Your answer
+starts both counts again. The ticket keeps what happened, why, and what was done each time.
 
 **Claude with an API key** is opt-in, so that a subscription limit never starts billing a key by surprise:
 
@@ -220,8 +250,9 @@ Prefix with `uv run`, or activate `.venv`. You can start several workers; each t
 - Exit codes: 0 fine, 1 error, 2 wrong usage, 3 when `run --once` or `--drain` ends with tickets that
   need you, failed, or wait for a provider.
 
-States: `queued`, `running`, `needs_you`, `failed`, `done`, `cancelled`. `done` means the commit was found on
-the integration branch, not that a model said so.
+States: `queued`, `running`, `needs_you`, `failed`, `done`, `cancelled`, `split`. `done` means the commit was found on
+the integration branch, not that a model said so. `split` means the lead handed the ticket to the subdivide
+pipeline; the children are ordinary high-priority tickets that run in list order.
 
 When a ticket asks after too many rejections, your answer goes to the builder as guidance and allows more
 rounds. Answering `abandon` ends the ticket as failed.
@@ -295,8 +326,12 @@ checks and reviews each branch. The destination and the source branches are not 
 and nothing is pushed.
 
 When all branches are merged, the ticket shows **Merge to <destination>**. Clicking it moves the
-destination to that exact result, with the same rules as the project merge: fast-forward only, and it
-reports dirty files, untracked files or a git operation in progress if the destination is checked out. If
+destination to that exact result, with the same rules as the project merge: fast-forward only. Your
+uncommitted changes stay in your folder, uncommitted, on top of the result. If they touch the same lines as
+the merge, **Let DevOps join them** makes a ticket that joins both in a copy; your files change only when you
+accept it. Before changing files that you were editing, the app keeps a copy of your changes that
+`git stash apply` can read, under `refs/factory-graph/uncommitted/`. It stops if an untracked file of yours is in
+the way or a git operation is in progress there. If
 the destination moved in the meantime, the merge is stale and **Prepare again** starts a new ticket with
 the remaining commits; **Discard** cancels the ticket and deletes its result. The source branches are
 never modified. A project can have up to 5 open branch merges, and one merge can include up to 10
@@ -398,6 +433,21 @@ network = true                       # off by default
 extra_ro_paths = ["~/.cargo/bin"]    # tools outside /usr; put on PATH. Never a directory that holds tokens
 ```
 
+The main limits and turn settings:
+
+| Setting | Default | Meaning |
+| --- | --- | --- |
+| `limits.build_rounds` | 3 | rounds before a ticket asks, times the number of build roles |
+| `limits.followups_per_ticket` | 5 | follow-ups a role may file |
+| `limits.subtickets_per_split` | 4 | subtickets one split may queue |
+| `limits.split_depth` | 2 | nested splits below the root (root 0 → children 1 → grandchildren 2) |
+| `harness.max_turn_continuations` | 2 | handoff continuations for a run that hits its turn limit; `0` asks at once |
+| `limits.tickets_per_plan` | 20 | tickets that a plan may make |
+| `limits.auto_input_tokens` | 30000000 | input tokens a ticket may use before the factory asks instead of repairing it once more; looked at each time it stops; `0`: no limit |
+| `harness.watch_after_s` | 300 | seconds one command of an agent that writes may run before another agent, which only reads, looks at it; `0` turns this off |
+| `sandbox.agent_command_timeout_s` | 900 | seconds one command of an agent may take; the project's checks keep their own limit. Only in `config.toml` |
+| `providers.NAME.request_timeout_s` | 600 | seconds one request to a native provider may take, retries included, before the next model takes over. Only in `config.toml` |
+
 ## How it works
 
 ```
@@ -410,6 +460,9 @@ and every verifier then runs again; after `build_rounds` it asks you. Verdicts b
 tree, and only that tree can be committed. A verdict that cannot be parsed, or an "accept" that lists a
 major finding, is never an accept. A merge conflict goes back to build and through review again.
 Roles can propose follow-up tickets; they are queued with low priority, up to a limit.
+If the lead judges a ticket too complex for one run, it hands the ticket to the project's subdivide pipeline
+instead of failing: a read-only splitter queues high-priority subtickets in order, and the parent ends in `split`
+once every child is confirmed in the queue.
 
 `DESIGN.md` has the full rules and the reasons.
 
@@ -427,7 +480,7 @@ class Harness(Protocol):
 
 `RoleRequest` has the role's instructions, the task, the directory, the access (`read`, `verify`,
 `write`), the expected output, a session id and the model. `RoleResult` has a status (`ok`, `failed`,
-`limit`, `timeout`), the text, the validated output and the usage. Three rules:
+`limit`, `timeout`, `turns`), the text, the validated output and the usage. Three rules:
 
 1. Return a status for model or tool trouble; do not raise. `limit` is the only status that moves the
    role to the next model.

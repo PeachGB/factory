@@ -12,6 +12,7 @@ import os
 import signal
 import sqlite3
 import sys
+import threading
 from collections.abc import Callable, Mapping
 from contextlib import contextmanager
 from datetime import datetime, timezone
@@ -102,6 +103,7 @@ class QueueEventSource:
         self._changed: asyncio.Event | None = None
         self._watcher: asyncio.Task[None] | None = None
         self._conn: sqlite3.Connection | None = None
+        self._reading = threading.Lock()    # a cancelled read goes on in its thread
         self._version: int | None = None
         self._pending_kick = False
         self._closed = False
@@ -193,10 +195,10 @@ class QueueEventSource:
         return conn
 
     def _read_version(self) -> int | None:
-        conn = self._conn
-        if conn is None:
-            return None
-        row = conn.execute("PRAGMA data_version").fetchone()
+        with self._reading:
+            if self._conn is None:
+                return None
+            row = self._conn.execute("PRAGMA data_version").fetchone()
         return int(row[0]) if row else None
 
     async def _watch(self) -> None:
@@ -216,12 +218,13 @@ class QueueEventSource:
         except Exception:
             logger.exception("event watcher failed")
         finally:
-            conn, self._conn = self._conn, None
-            if conn is not None:
-                try:
-                    conn.close()
-                except Exception:
-                    pass
+            with self._reading:             # closing it under a read ends the whole process
+                conn, self._conn = self._conn, None
+                if conn is not None:
+                    try:
+                        conn.close()
+                    except Exception:
+                        pass
 
     async def close(self) -> None:
         self._closed = True
@@ -448,6 +451,9 @@ class Service:
                     config.limits.followups_per_ticket,
                     config.limits.followup_depth,
                     crash_claims=config.limits.crash_claims,
+                    subtickets_per_split=config.limits.subtickets_per_split,
+                    tickets_per_plan=config.limits.tickets_per_plan,
+                    split_depth=config.limits.split_depth,
                 )
                 self._mark_running_jobs_failed(queue)
             except (db.DatabaseError, sqlite3.Error, OSError) as exc:
@@ -507,6 +513,7 @@ class Service:
                 on_change=scheduler.kick,
                 env=self._env,
                 language_provider=lambda: language_module.read_language(context.config_dir, self._env),
+                calls=context.stops.calls,
             )
             self._pump = pump
             self._install_signals()

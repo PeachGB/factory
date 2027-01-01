@@ -1,0 +1,22 @@
+{
+  "schema": 1,
+  "id": "plan",
+  "name": "Plan de app",
+  "kind": "plan",
+  "limits": {"build_rounds": 1, "conflict_rounds": 0},
+  "layout": {},
+  "nodes": [
+    {"id": "scope", "type": "agent", "agent": "product", "optional": false},
+    {"id": "architecture", "type": "agent", "agent": "architect", "optional": false},
+    {"id": "tickets", "type": "agent", "agent": "planner", "optional": false},
+    {"id": "accept", "type": "approval"},
+    {"id": "queue", "type": "split"}
+  ],
+  "edges": [
+    {"from": "scope", "on": "ok", "to": "architecture"},
+    {"from": "architecture", "on": "ok", "to": "tickets"},
+    {"from": "tickets", "on": "ok", "to": "accept"},
+    {"from": "accept", "on": "approved", "to": "queue"},
+    {"from": "accept", "on": "rejected", "to": "tickets"}
+  ]
+}

@@ -17,7 +17,7 @@ EXPECTED_METHODS = {
     "system.hello", "system.status", "system.doctor", "system.path",
     "settings.get", "settings.set",
     "language.get", "language.set",
-    "project.probe", "project.list", "project.add", "project.update",
+    "project.probe", "project.list", "project.add", "project.create", "project.update",
     "project.remove", "project.pause",
     "ticket.list", "ticket.get", "ticket.preflight", "ticket.create",
     "ticket.update", "ticket.start", "ticket.interrupt", "ticket.change",
@@ -33,7 +33,7 @@ EXPECTED_METHODS = {
     "provider.list", "provider.models", "provider.usage", "provider.save", "provider.remove", "key.set", "key.clear",
     "chat.threads", "chat.create", "chat.archive", "chat.set_model", "chat.messages", "chat.send",
     "job.get", "job.cancel", "proposal.confirm", "proposal.dismiss",
-    "merge.status", "merge.prepare", "merge.apply", "merge.discard",
+    "merge.status", "merge.prepare", "merge.apply", "merge.join", "merge.discard",
     "branch.list", "branch_merge.list", "branch_merge.get",
     "branch_merge.create", "branch_merge.renew", "branch_merge.apply",
     "branch_merge.discard",
@@ -408,16 +408,28 @@ def test_project_and_ticket_models_are_strict() -> None:
         "changes": [],
         "generation": 0,
         "attempts": 0,
+        "repairs": [],
     }
     parsed = api_schema.Ticket.model_validate(ticket)
     assert parsed.id == "t-12345678"
     assert parsed.question is None
+    assert parsed.phase == "work"
+    split = api_schema.Ticket.model_validate(
+        {**ticket, "state": "split", "phase": "subdivide"}
+    )
+    assert split.state == "split" and split.phase == "subdivide"
+    subdivide = api_schema.TicketRow.model_validate(
+        {**{k: v for k, v in ticket.items() if k in api_schema.TicketRow.model_fields},
+         "state": "queued", "phase": "subdivide"}
+    )
+    assert subdivide.phase == "subdivide"
     row = api_schema.TicketRow.model_validate(
         {k: v for k, v in ticket.items() if k in api_schema.TicketRow.model_fields}
     )
     assert row.kind == "work"
     for bad in (
         {**ticket, "state": "paused"},
+        {**ticket, "phase": "other"},
         {**ticket, "created_at": "2026-12-26 23:56"},
         {**ticket, "extra": "no"},
         {**ticket, "generation": "0"},

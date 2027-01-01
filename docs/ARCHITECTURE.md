@@ -28,7 +28,7 @@ is the process that runs one ticket. Times are UTC ISO-8601 strings with microse
 | A3 | The pipeline compiles onto the existing node functions. The old graph ships as the document `classic`. | Old checkpoints and the existing graph tests keep running on the same names. |
 | A4 | The service never calls a model and never holds a key. Chat and preflight run in job processes. | One less place for keys; a hung model cannot block the API. |
 | A5 | A merge is a ticket of kind `merge` with a `devops` pipeline. | Reuses queue, worker, events, ask, recovery and UI. |
-| A6 | No new ticket state. "Waiting for approval" is `needs_you` with `question.kind = "approval"`. | No table rebuild, CLI keeps working. |
+| A6 | No new ticket state for waiting: "Waiting for approval" is `needs_you` with `question.kind = "approval"`. The subdivision feature later adds the terminal `split` state (`docs/SUBDIVIDE.md`). | No table rebuild for approval; the split state's v2 rebuild is in 1.5, CLI keeps working. |
 | A7 | Documents are JSON files; TOML stays hand-written. UI settings go to `settings.json`, never to `config.toml`. | No TOML writer in the stdlib, and rewriting would lose the user's comments. |
 | A8 | The service refuses `[sandbox] mode = "off"`. | An unsandboxed command runs as the user, could open the socket and approve its own work. The CLI still allows it. |
 | A9 | Tokens only, no money. | No price source; the subscription has no per-call price. |
@@ -37,7 +37,9 @@ is the process that runs one ticket. Times are UTC ISO-8601 strings with microse
 
 - **1. No false done.** `done` comes from three outcomes, each with a fresh check by the worker: `integrated` +
   `is_integrated(ws, sha)` (for kind `merge` the adapter in 6.4 checks the proposal ref); `reported` + a valid stored
-  `Report` + worktree unchanged from its base (kind `research` only).
+  `Report` + worktree unchanged from its base (kind `research` only). **No false split:** `split` only after
+  `queue.verify_children` confirms in the database that every recorded child exists and names the parent
+  (`docs/SUBDIVIDE.md` is the design of record).
 - **2. What was reviewed is what lands** also covers the user's approval: it is bound to a tree like a verdict.
 - **8.** Nothing is ever pushed or fetched. The user's branch and files change in exactly one place: `merge.apply`,
   after the user's click, fast-forward only.
@@ -166,10 +168,12 @@ def load_keys(names: Iterable[str], stores: Sequence[KeyStore]) -> dict[str, str
 
 ### 1.5 queue.db schema and migration
 
-`db.py` owns opening, `PRAGMA user_version` and migrations. Version 0 is today's schema. Migration: under `state_init_lock`, copy with
-`Connection.backup` to `backups/queue-v0-<timestamp>.db`, then one `BEGIN IMMEDIATE` transaction with the script and `PRAGMA user_version = 1`.
-A higher version than known: refuse with "this state was written by a newer version". No down migration; the backup is the rollback.
-The named-column inserts of the previous version still work on the new tables.
+`db.py` owns opening, `PRAGMA user_version` and migrations. Version 0 is the original schema; `SCHEMA_VERSION = 2`. Migration: under
+`state_init_lock`, copy with `Connection.backup` to `backups/queue-v<from>-<timestamp>.db` (`queue-v0-...` for v0→v1,
+`queue-v1-...` for v1→v2), then one `BEGIN IMMEDIATE` transaction with the script and `PRAGMA user_version = N`.
+A fresh database chains v0 + v1 + v2 in one transaction. A higher version than known: refuse with "this state was written
+by a newer version". No down migration; the backup is the rollback (stop the service, restore the backup over `queue.db`,
+remove `-wal`/`-shm`). The named-column inserts of the previous version still work on the new tables.
 `idx_events_crash` (partial on `events(seq, kind, ticket_id)` for `needs_secure` and `crash_secured`) is not in that migration script: `_ensure_crash_index` creates it on every open, including fresh and already migrated files. Failure to create it is ignored because it only adds speed; the next open tries again.
 
 ```sql
@@ -310,7 +314,94 @@ CREATE TABLE merges (
 PRAGMA user_version = 1;
 ```
 
+v1 → v2 (`docs/SUBDIVIDE.md` §3.1) rebuilds `tickets` because the state CHECK gains `split`; `phase` rides along. No
+table references `tickets` by foreign key, so the rebuild is safe:
+
+```sql
+-- v2: terminal state 'split' and the subdivide phase
+CREATE TABLE tickets_v2 (
+    id TEXT PRIMARY KEY,
+    title TEXT NOT NULL,
+    details TEXT NOT NULL DEFAULT '',
+    repo TEXT,
+    project_id TEXT,
+    priority TEXT NOT NULL DEFAULT 'normal'
+        CHECK (priority IN ('high', 'normal', 'low')),
+    state TEXT NOT NULL DEFAULT 'queued'
+        CHECK (state IN ('queued', 'running', 'needs_you', 'failed', 'done', 'cancelled', 'split')),
+    kind TEXT NOT NULL DEFAULT 'work' CHECK (kind IN ('work', 'research', 'merge')),
+    template TEXT NOT NULL DEFAULT 'free'
+        CHECK (template IN ('free', 'feature', 'bug', 'refactor', 'research')),
+    fields_json TEXT NOT NULL DEFAULT '{}',
+    assumptions_json TEXT NOT NULL DEFAULT '[]',
+    checks_json TEXT NOT NULL DEFAULT '[]',
+    parent_id TEXT,
+    depth INTEGER NOT NULL DEFAULT 0,
+    dedupe_key TEXT,
+    client_key TEXT,
+    created_at TEXT NOT NULL,
+    updated_at TEXT NOT NULL,
+    attempts INTEGER NOT NULL DEFAULT 0,
+    cancel_requested INTEGER NOT NULL DEFAULT 0,
+    question_json TEXT,
+    answer_json TEXT,
+    error TEXT,
+    result_json TEXT,
+    generation INTEGER NOT NULL DEFAULT 0,
+    crashes INTEGER NOT NULL DEFAULT 0,
+    waits INTEGER NOT NULL DEFAULT 0,
+    not_before TEXT,
+    retry_requested INTEGER NOT NULL DEFAULT 0,
+    start TEXT NOT NULL DEFAULT 'auto' CHECK (start IN ('auto', 'now', 'hold')),
+    pipeline_hash TEXT,
+    stage TEXT,
+    phase TEXT NOT NULL DEFAULT 'work' CHECK (phase IN ('work', 'subdivide'))
+) STRICT;
+INSERT INTO tickets_v2(
+    id, title, details, repo, project_id, priority, state, kind, template,
+    fields_json, assumptions_json, checks_json, parent_id, depth, dedupe_key,
+    client_key, created_at, updated_at, attempts, cancel_requested,
+    question_json, answer_json, error, result_json, generation, crashes,
+    waits, not_before, retry_requested, start, pipeline_hash, stage
+) SELECT
+    id, title, details, repo, project_id, priority, state, kind, template,
+    fields_json, assumptions_json, checks_json, parent_id, depth, dedupe_key,
+    client_key, created_at, updated_at, attempts, cancel_requested,
+    question_json, answer_json, error, result_json, generation, crashes,
+    waits, not_before, retry_requested, start, pipeline_hash, stage
+FROM tickets;
+DROP TABLE tickets;
+ALTER TABLE tickets_v2 RENAME TO tickets;
+CREATE UNIQUE INDEX idx_tickets_parent_dedupe ON tickets(parent_id, dedupe_key)
+    WHERE parent_id IS NOT NULL AND dedupe_key IS NOT NULL;
+CREATE UNIQUE INDEX idx_tickets_client_key ON tickets(client_key) WHERE client_key IS NOT NULL;
+CREATE INDEX idx_tickets_project ON tickets(project_id, state);
+CREATE INDEX idx_tickets_children ON tickets(parent_id, state) WHERE parent_id IS NOT NULL;
+PRAGMA user_version = 2;
+```
+
 `Ticket` gains the matching fields with defaults, so existing constructors and tests hold.
+
+**Queue API for splits.** `STATES` gains `split`; `Ticket` gains `phase: str = "work"` (in `_FIELD_COLUMNS` and
+`_row_to_ticket`). `TicketQueue(..., subtickets_per_split=4, split_depth=2)` receives `config.limits` from the worker,
+supervisor and service. New methods:
+- `add_subticket(parent, key, title, details) -> id`: one per `(parent_id, dedupe_key)`, `BEGIN IMMEDIATE`,
+  `created` event `{parent_id, key, priority:"high"}`. HIGH priority, kind `work`, template `free`, empty fields and
+  assumptions, inherits repo, checks, project and `start` (`now` stays `now`, else `auto`); `depth = parent.depth + 1`;
+  `ValueError` past `split_depth` or when the parent already has `subtickets_per_split` children with `dedupe_key
+  LIKE 'split:%'`. Follow-up counts exclude `split:` keys, change tickets exclude both, and each cap counts only its
+  own namespace.
+- `verify_children(ticket_id, ids) -> set[str]`: one `SELECT id FROM tickets WHERE id IN (...) AND parent_id = ?`.
+- `Claim.request_split(reason)`: `running → queued`, `phase='subdivide'`, `generation += 1`, `pipeline_hash = NULL`,
+  `result = {"status": "split_requested", "reason": reason}`, `split_requested` event `{reason, generation}`; keeps
+  `start`; a `cancel_requested` flip cancels, as on every return to `queued`; guarded so a retry repeats it once.
+- `Claim.split(result)`: `running → split`, `result`, `error = None`, `start = 'auto'`, `split` event
+  `{children, reason}`.
+
+`split` is terminal. Allow-lists refuse by default: `retry`/`answer` (`BAD_STATE`), `cancel`, `start`/`interrupt`,
+`ticket.update`; the scheduler queries only `queued`/`running`. `retention.py` includes `split` in the terminal set and
+also deletes a `split` ticket's session files, handovers and checkpoint thread (like `done`); `notify.py` emits
+`ticket_split`; `chat.py`'s "last finished" stays `done` only.
 
 `_ensure_branch_merges_table` creates `branch_merges` on every open, fresh or migrated, with `conn.execute` and `CREATE TABLE IF NOT EXISTS`; it is not in the migration script above and does not bump `user_version`. A no-op open takes no write lock. A ticket of kind `merge` has a row here instead of in `merges`; older code ignores the table, finds a merge ticket with no `merges` row and stops it in `needs_you`.
 
@@ -383,6 +474,22 @@ class Recorder:
 A SQLite error in the recorder is logged and swallowed: losing a log line must not fail a ticket. Buffered for at most 250 ms or 50 events, one transaction per flush,
 `PRAGMA synchronous = NORMAL` on this connection. Run records flush immediately. When a worker releases or a claim recovers a ticket, its `running` runs become `interrupted`.
 If the harness sent no `usage`, `run_finished` stores `RoleResult.usage`.
+**Repairs without a press.** `ProjectDoc.on_stop` is `ask` (default) or `fix`. With `fix`, `Stops.settle` (each pass of the scheduler, under the lock of the presses) gives each stopped ticket to `autofix.decide`, which returns a step or the reason to ask. Steps: `look` (diagnose once more when nobody found the reason), `fix` (the card, by the same code as `ticket.fix`; or `retry` when there is no proposal), `stronger` (state key `stronger`: the writers use their escalation chain until the ticket ends) and `split` (back to the lead, only when the worktree has no change, because subtickets start from the integration branch). `context.auto` of a stop, written by the diagnosis node, has the tree and which of the last two are possible. The same kind, cause, changes and tree as an earlier `fix` means that it moved nothing. Never by itself: `checks`, `path`, a `prepare` with files the ticket changed, any kind outside `ON_REQUEST`, and a run that `watch.py` stopped for the user. Each step is an `auto_fix` event written in the transaction of the answer; `queue.repairs` counts from the last answer of the user (`answered` without `auto`), so the counts survive a restart. `Ticket.repairs` shows them, `Ticket.asks` says why the user is asked, and the notice of a stop is written only when the service does not go on with it.
+
+**Plans.** A ticket of kind and template `plan` runs the built-in pipeline `plan` (kind `plan`): agents that report, one agent of role `splitter` (`planner`), an `approval`, and `split`. `pipeline._plan_shape` lets no other path reach the queue. The question of the approval has the list in `context.plan` (`reason`, `checks`, `tickets`); a rejection goes back to the planner with the text and its earlier list. `ticket.approve` first gives `plan.checks` to a project that has none. The tickets are subtickets (`split:` keys) with the priority of the plan and their own limit. In the database a plan is a `research` ticket with `plan = 1`, a column that is added without a new schema version, so an older version still opens the file. There is no precheck: nothing is built.
+
+**A new project.** `project.create {location, folder, name, mode, target_branch, checks}` makes the repository (`projects.NewRepo`: no hooks, templates or signing; one empty commit) and adds it. The folder has to be missing or empty. When a step fails, what this call made is removed and nothing else.
+
+**Order of subtickets.** `queue.next_for` passes over a `split:` ticket while an earlier one of the same parent, or a part of it, has not ended (`done`, `cancelled` or, with all its parts ended, `split`); other tickets go on. `Ticket.waits_for` says which one. This is for splits too: before, a part could start while the one before waited for the user.
+
+**A builder that finds the ticket too big.** `Report.too_big` (`why`, `parts`) of an agent that writes code sends the ticket back to the lead (`redirect` to the entry of the flow), who reads it as the opinion of that agent, not as guidance of the user, and splits or plans again. Only in a `work` pipeline that starts with the lead, once per ticket (state key `too_big`), and only when the worktree has no change, because subtickets start from the integration branch; in any other case the report goes on as usual. It spends no build round. At the last split depth the lead is told to plan it as one ticket.
+
+**Follow-ups that say the same.** `add_followup` adds the text to a follow-up of the same project that nobody started when at least 0.6 of the words of both titles are the same, instead of making another ticket.
+
+A `tree` progress event sets `runs.tree` of a running run and writes no event: the toolbox of a WRITE role sends it between two calls, at most every 5 s, after a command or a file tool. `ticket.diff` of a running ticket reads that tree, because the service never runs git in a worktree an agent is using. While a single command runs, the diff is the one from before it; with a repository inside the worktree it waits until the agent asks for `git_diff` or ends.
+
+`watch.py` looks at a WRITE role that seems stuck, natively or through claude. Rules in code decide when: a command that has run for `[harness] watch_after_s` (300; 0 turns it off), network errors that keep coming for 45 s while the sandbox has no network, or a first compaction without a changed worktree (native only). The network case ends the command without a model. For the others the read-only role that also diagnoses runs with output `advice` (`submit_advice`: `wait`, `cut` or `ask`, with `summary` and `guidance`), in an empty folder, because the command is still writing in the worktree; the task text has the command, the end of its output, the last effects and the diff of the last recorded tree, all redacted. `cut` kills the process of that command and the agent reads why. `ask` also ends the run as FAILED, so the graph's own diagnosis and question follow. Limits: two looks per run of a role and one per cause, 240 s and 6 turns each; without a valid answer nothing happens and the fixed limits still apply. A look is a run with node `diagnose`, and is `interrupted` when the command ended first. The counts live in memory: a worker that starts again starts from zero.
+
 For a `model` progress event, `Recorder.progress` updates `runs.model` and enqueues `run_model {model}` only while the run state is `running`; a late event after finish or interrupt changes nothing. `run_started` clears the model on a resumed run, and `run_finished` remains the final word.
 
 ### 2.3 Event kinds
@@ -402,6 +509,9 @@ For a `model` progress event, `Recorder.progress` updates `runs.model` and enque
 | `merge` | `{ticket_id, state}` | |
 | `try` | `{state, exit_code?, output?}` | |
 | `notice` | `{level: "info"\|"attention"\|"error", code, params}`; codes in 3.12 | |
+| `split_requested` | `{reason, generation}`: work generation G handed the ticket to the subdivide pipeline | |
+| `split` | `{children, reason}`: parent closed as split after children verified | |
+| `turn_continued` | `{role, session_id, continuation}`: engine relaunched the same session after `Status.TURNS` | |
 
 **Caps** (after redaction, before insert): `text` 4 KiB; tool `args` 2 KiB, `result` 4 KiB head and tail; `checks.output` and `try.output` 16 KiB; any `data` 64 KiB, else `{"truncated": true}`.
 Per run 2000 `tool` + `text` events, then one `text` event "[log limit reached]". Session files keep the full history.
@@ -411,7 +521,7 @@ External requests add no event kind: their `project` events use `{id: project_id
 **Redaction**: `SecretStore.redact_obj`, then `utf8_safe`, in the recorder, whatever the caller did.
 
 **Retention**: at service start and every 24 h, delete `tool`, `text`, `usage` and `try` events of tickets that have been terminal for `service.event_days` (default 30).
-For `done` tickets of that age also delete session files, handover records and the checkpoint thread. Never delete `runs`, `run_usage` or other events.
+For `done` and `split` tickets of that age also delete session files, handover records and the checkpoint thread (a split parent's children carry the work). Never delete `runs`, `run_usage` or other events.
 
 ### 2.4 Cursor
 
@@ -472,11 +582,11 @@ Branch merges add the `MERGE` reasons `branches` (with `branches` data), `too_ma
 ```
 ProjectDoc   {schema:1, id, name, repo, mode:"manual"|"auto", checks:str[], network:bool?, extra_ro_paths:str[],
               integration_branch, target_branch:str?, pipeline:id, research_pipeline:id, devops_pipeline:id,
-              try_command:str?, try_network:bool}
+              subdivide_pipeline:id = "subdivide", try_command:str?, try_network:bool}
 Project      {doc:ProjectDoc, hash, paused, pause_reason?, counts:{queued,running,needs_you,failed}, active_ticket?:id,
               merge:MergeStatus, issues:Issue[]}
-TicketRow    {id, project_id?, title, kind, template, priority, state, start, stage?, question_kind?, created_at, updated_at,
-              parent_id?, not_before?, error?}
+TicketRow    {id, project_id?, title, kind, template, priority, state, phase:"work"|"subdivide", start, stage?,
+              question_kind?, created_at, updated_at, parent_id?, not_before?, error?}
 Ticket       TicketRow + {details, fields, assumptions:str[], plan_assumptions:str[], checks, question?:Question, result?,
               pipeline?:{hash, id, name}, changes:Change[], generation, attempts}
 Question     {interrupt_id?, kind, question, context}
@@ -502,7 +612,7 @@ Merge        {ticket_id, state, target_branch, target_sha, integration_sha, merg
 | `settings.get` | `{}` | `{values, defaults, pinned:str[], hash}` | |
 | `settings.set` | `{changes:{path: value\|null}, base_hash}` | as `get` | `CONFLICT`, `INVALID_DOCUMENT`, `PINNED` |
 
-Settable paths: `limits.*`, `harness.*`, `sandbox.{network, extra_ro_paths, command_timeout_s, max_output_chars}`, `service.*`, `default_pipelines.{work, research, merge}`.
+Settable paths: `limits.*`, `harness.*`, `sandbox.{network, extra_ro_paths, command_timeout_s, max_output_chars}`, `service.*`, `default_pipelines.{work, research, merge, subdivide}`.
 `sandbox.mode` is not settable over the API.
 
 ### 3.5 Projects
@@ -517,7 +627,7 @@ Settable paths: `limits.*`, `harness.*`, `sandbox.{network, extra_ro_paths, comm
 | `project.pause` | `{id, paused:bool}` | `Project` | |
 
 `repo` cannot change after `add`. `integration_branch` can change only while no ticket of the project has a worktree. `target_branch` must differ from `integration_branch`.
-Defaults: `integration_branch = "factory/integration"`, `target_branch` = the repo's default branch, mode `manual`. `remove` deletes the document and the integration worktree; branches and tickets stay.
+Defaults: `integration_branch = "factory/integration"`, `target_branch` = the repo's default branch, mode `manual`, `subdivide_pipeline = "subdivide"` (like the other pipeline ids, resolved from `[default_pipelines]`; existing project documents validate unchanged). `remove` deletes the document and the integration worktree; branches and tickets stay.
 
 ### 3.6 Tickets
 
@@ -530,7 +640,7 @@ Defaults: `integration_branch = "factory/integration"`, `target_branch` = the re
 | `ticket.update` | `{id, title, fields, assumptions}` | `Ticket` | `BAD_STATE` unless `queued` with `attempts = 0` |
 | `ticket.start` | `{id}` | `TicketRow` | `BAD_STATE` unless `queued` |
 | `ticket.interrupt` | `{id}` | `TicketRow` | `BAD_STATE` unless `running` or `queued` |
-| `ticket.change` | `{id, text, now:bool}` | `{change, predicted:"added"\|"reopened"\|"new_ticket", ticket_id}` | `BAD_STATE` |
+| `ticket.change` | `{id, text, now:bool}` | `{change, predicted:"added"\|"reopened"\|"new_ticket", ticket_id}` | `BAD_STATE`; a `done`/`split` parent predicts `new_ticket` |
 | `ticket.answer` | `{id, interrupt_id?, text}` | `TicketRow` | `BAD_STATE`, `CONFLICT` if another question is pending |
 | `ticket.approve` | `{id, interrupt_id, tree}` | `TicketRow` | same; `CONFLICT` if `tree` is not the one waiting |
 | `ticket.reject` | `{id, interrupt_id, tree, feedback}` (feedback required) | `TicketRow` | same |
@@ -543,7 +653,10 @@ Defaults: `integration_branch = "factory/integration"`, `target_branch` = the re
 | `ticket.diagnose` | `{id, interrupt_id}` | `TicketRow` | an agent looks for the reason again |
 
 Repeating `create` with the same `client_key` returns the first ticket. `cancel` of a running ticket also interrupts it. `diff` uses the worktree while it exists, else `result.diff.{base, head}`:
-`IntegrationResult` gains `base: str | None = None`, the integration tip before the update.
+`IntegrationResult` gains `base: str | None = None`, the integration tip before the update. A change on a `done` or
+`split` ticket is predicted and filed as `new_ticket`; a split parent landed nothing, so the change becomes an ordinary
+ticket. A split parent's `result` carries `{status:"split", reason, children:[{id,title}]}`; `split` is terminal and
+refuses `retry`, `answer`, `cancel`, `start`, `interrupt` and `ticket.update` with `BAD_STATE` (or its allow-list).
 
 **Templates** (`templates.py`; required fields marked `*`; the title is always required). `render(template, fields, answers) -> str` produces `details` as Markdown with fixed English headings; the user's text is not changed.
 
@@ -555,7 +668,11 @@ Repeating `create` with the same `client_key` returns the first ticket. `cancel`
 | `research` | `description*`, `question*`, `hypotheses[]`, `scope`, `motivation`, `context` | research |
 | `free` | `description` | work (CLI and follow-ups) |
 
-**Preflight.** `Preflight = {understood:str[], assumptions:str[], questions:{question, why, suggestion}[]}`, at most 8, 8 and 5 items. It is stored in the job, not in a ticket: nothing exists until `create`.
+**Preflight.** `Preflight = {understood:str[], assumptions:str[], questions:{question, why, suggestion}[], complexity?:{level:"small"|"medium"|"large", why}}`, at most 8, 8 and 5 items.
+`complexity` is optional (old stored preflights validate unchanged); `large` means several independent deliverables or
+subsystems one build round-trip cannot land, and `why` must name the areas seen in the repository. The Review step
+shows a suggestion card with `why` only for `large`; the only action stays create (offer, never force; `docs/SUBDIVIDE.md` §6).
+It is stored in the job, not in a ticket: nothing exists until `create`.
 For a question the user leaves to the factory, the UI sends its `suggestion` as an assumption. `Plan` gains `assumptions: list[str] = []`: the lead records small doubts there and goes on,
 and sets `question` only for a decision that changes the outcome. Assumptions are part of the ticket text that every role sees.
 
@@ -574,7 +691,7 @@ Server notification: `{"method":"event.batch","params":{subscription, events, cu
 
 | Method | Params | Result | Errors |
 |---|---|---|---|
-| `pipeline.list` | `{}` | `{pipelines:(DocRow+{kind})[], defaults:{work, research, merge}}` | |
+| `pipeline.list` | `{}` | `{pipelines:(DocRow+{kind})[], defaults:{work, research, merge, subdivide}}` | |
 | `pipeline.get` | `{id}` or `{hash}` (a ticket's version) | `{doc, hash, builtin, agents:{id:AgentDoc}, issues}` | `NOT_FOUND` |
 | `pipeline.validate` | `{doc}` | `{issues}` | |
 | `pipeline.save` | `{doc, base_hash?}` (null creates) | `{hash, issues}` | `CONFLICT`, `INVALID_DOCUMENT` |
@@ -589,7 +706,7 @@ Server notification: `{"method":"event.batch","params":{subscription, events, cu
 | `import.preview` | `{content}` (up to 1 MiB) | `ImportPreview` | `INVALID_DOCUMENT` |
 | `import.apply` | `{content, preview_hash}` | `{saved:{kind,id}[]}` | `CONFLICT` |
 
-Built-in documents have reserved ids and cannot be deleted; saving a built-in *agent* creates an override, and deleting the override restores it. Saving a built-in *pipeline* id is refused: save under a new id.
+Built-in documents have reserved ids and cannot be deleted; saving a built-in *agent* creates an override, and deleting the override restores it. Saving a built-in *pipeline* id is refused: save under a new id. `pipeline.set_default` accepts kind `subdivide`; `pipeline.list` returns its fourth `defaults` key; `project.probe` suggests `subdivide_pipeline` from `[default_pipelines]` and the pickers offer it like the other three.
 `agent.save` re-validates every pipeline that uses the agent and refuses with `INVALID_DOCUMENT` if one would break.
 `pipeline.get {hash}` returns each stored agent through `docs.live_agent`, so models, escalation, `escalate_after`, effort and limits are current while the pipeline, prompt, access and skills remain frozen. `agent.instructions` returns `docstore.instructions(agent, skills)`: the current agent and current skill texts without a hash, or the frozen agent and skill texts from the bundle with `pipeline_hash`. An unknown agent or hash is `NOT_FOUND`. `pipeline.get` and `agent.instructions` write nothing and emit no event; like `provider.models`, they are outside the `external.*` prefix and external connections receive `UNKNOWN_METHOD`.
 
@@ -666,6 +783,7 @@ Outputs: `Output.REPLY` = `{text, proposals:{kind, params_json:str}[0..5]}` with
 | `merge.status` | `{project_id}` | `MergeStatus` (recomputed from git) | |
 | `merge.prepare` | `{project_id}` | `Merge` | `MERGE`, `BAD_STATE` if one is being prepared |
 | `merge.apply` | `{ticket_id, merge_sha}` | `Merge` | `MERGE`, `BAD_STATE`, `CONFLICT` if the sha differs |
+| `merge.join` | `{ticket_id, merge_sha}` | `BranchMerge` (a new ticket) | `MERGE`, `BAD_STATE`, `CONFLICT` if the sha differs |
 | `merge.discard` | `{ticket_id}` | `{}` | `BAD_STATE` |
 
 Branch merges (6.4, 6.5) have their own methods, so `merge.*` results do not change. `merge.*` on a branch merge ticket behaves as if it had no `merges` row: `merge.apply` answers `NOT_FOUND` and `ticket.retry` refuses it, unless the branch merge row is `preparing`.
@@ -684,7 +802,7 @@ Types: `BranchTip = {name, sha}`; `BranchRow = {name, sha?, date?, subject, ahea
 
 ### 3.12 Notifications
 
-`notice` codes: `ticket_done`, `ticket_needs_you`, `ticket_failed`, `providers_unavailable`, `project_paused`, `merge_ready`; params are ids, the title and the project name.
+`notice` codes: `ticket_done`, `ticket_needs_you`, `ticket_failed`, `ticket_split`, `providers_unavailable`, `project_paused`, `merge_ready`; params are ids, the title and the project name (`ticket_split` also carries `children`).
 The bridge says `notify: true` in `hello` and shows them with `tauri-plugin-notification`. When no such client is connected the service runs `notify-send -a factory-graph -- TITLE BODY` if it exists. Off with `service.notify = false`.
 On desktop the plugin has no actions, so a click does not open the ticket.
 
@@ -716,13 +834,13 @@ External chats (3.1) get the five `external.*` methods; the app gets the three `
 ### 4.1 Document
 
 ```
-PipelineDoc {schema:1, id, name, kind:"work"|"research"|"merge", nodes:Node[], edges:Edge[], fixer:id?,
+PipelineDoc {schema:1, id, name, kind:"work"|"research"|"merge"|"subdivide", nodes:Node[], edges:Edge[], fixer:id?,
              limits:{build_rounds:1..10, conflict_rounds:0..5}, layout:{id:{x,y}}}
 Node  = {id, type:"agent", agent, optional:bool, group:id?}
       | {id, type:"group", label}
       | {id, type:"checks"} | {id, type:"question", text} | {id, type:"approval"}
       | {id, type:"condition", test:{field, op, value}}
-      | {id, type:"merge"} | {id, type:"integrate"} | {id, type:"report"}
+      | {id, type:"merge"} | {id, type:"integrate"} | {id, type:"report"} | {id, type:"split"}
 Edge  = {from, on, to}
 ```
 
@@ -740,11 +858,15 @@ Ids match `[a-z][a-z0-9-]{0,31}`. At most 40 nodes. The entry is the only node w
 | merge (kind `merge` only, entry) | `clean`, `conflict` | |
 | integrate (kinds `work`, `merge`) | `conflict` | id must be `integrate`; stands for commit, sync, integrate |
 | report (kind `research`) | none | terminal |
+| split (kind `subdivide`) | none | terminal; queues the subtickets through the port (`docs/SUBDIVIDE.md` §4) |
 
 Condition tests: `template in [..]`, `priority in [..]`, `planned in [role..]`, `round gt n`, and after checks also `changed_files any_glob [..]` (`fnmatchcase`, `*` crosses `/`) and `diff_chars gt n`. One test per node; chain nodes for and/or.
 
 `optional: true`: the node runs only when the plan lists its agent's base role. `fixer` is the write agent that gets everything the drawing does not show: conflict markers and other
 `WorktreeRepairable` errors, an approval rejected at the implicit gate, and changes to a built ticket.
+
+The editor's kind selector includes `subdivide`; its palette offers only the splitter agent piece and the `split`
+piece, and `starterPipelines.json` has a blank subdivide pipeline (splitter + split) validated by `tests/test_creators.py`.
 
 Failures, limits, invalid verdicts, round limits and the `ask` node are engine behaviour and are not drawn.
 
@@ -755,9 +877,9 @@ Failures, limits, invalid verdicts, round limits and the `ask` node are engine b
 | Rule | Statement | Gives |
 |---|---|---|
 | V1 | Strict schema; ids unique and not reserved (`prepare`, `commit`, `sync`, `ask`, `finish`, `lead`) | |
-| V2 | One entry. `work`: an agent with base role `lead`, the only one. `merge`: the `merge` node. One terminal, matching the kind | |
+| V2 | One entry. `work`: an agent with base role `lead`, the only one. `merge`: the `merge` node. `subdivide`: an agent with base role `splitter`, the only agent node. One terminal, matching the kind (`integrate` for work/merge, `report` for research, `split` for subdivide) | |
 | V3 | Every node has exactly the edges of its outcomes; targets exist; group members have none and are not targets; all nodes reachable; the terminal reachable from every node | no dead end |
-| V4 | `work`, `merge`: exactly one `checks`; `fixer` in W, not optional. `research`: W empty, no `checks`, no cycle. No node in W is optional or in a group | |
+| V4 | `work`, `merge`: exactly one `checks`; `fixer` in W, not optional. `research`: W empty, no `checks`, no cycle. `subdivide`: W empty, no `checks`, no `fixer`. No node in W is optional or in a group | |
 | V5 | Without W the graph has no cycle | every loop spends a build round, and rounds are bounded |
 | V6 | Without `checks`, no verdict, approval or terminal node is reachable from the entry or from W | checks run after every write, before every verdict |
 | V7 | Let R be the non-optional nodes with base role `review`, and groups that contain one. Without R, the terminal is unreachable from `checks` | a review on every path |
@@ -765,6 +887,12 @@ Failures, limits, invalid verdicts, round limits and the `ask` node are engine b
 | V9 | A group has 2 to 6 members, all agents with read or verify access and output verdict or report, at least one verdict | |
 | V10 | Every agent exists and is valid; access <= base role; no agent is used both in W and for a verdict | no self review |
 | V11 | Limits in range; tests use a field available at that point | |
+
+Kind-specific exclusions for `subdivide`: no `approval`, `question`, `merge`, `integrate`, `report`, `condition` or
+`group` node may appear (the palette is the splitter and the terminal; a question mid-split would interrupt for no
+landable benefit and a condition has nothing to route). V5–V10 do not apply to `subdivide`: no W, no checks, no
+verdicts, unreachable by construction. Each new rule has a negative test. `docs/SUBDIVIDE.md` §4.1 is the design of
+record.
 
 Warnings (not blocking): an agent with one model (no fallback), no `qa` or `security` node, an unused agent. Validation runs in `pipeline.save`, in `project.*` and again in the worker when the ticket starts. Invalid at start: the ticket is `failed` with the issues, nothing has run.
 
@@ -787,11 +915,20 @@ All edges are `add_conditional_edges` with one routing function and the full tar
 |---|---|
 | agent `lead` | `_plan_node`; its state key stays `"lead"` |
 | agent, report, not in W | `_report_node` before checks, `_report_via_task` after |
+| agent, output `split` | `_splitter_node`; validates the count against `limits.subtickets_per_split` |
 | agent in W | `_build_node(deps, state, key)` |
 | agent, verdict | `_verdict_node` |
 | checks, integrate | `_checks_node`; `_commit_node`, `_sync_node`, `_integrate_node` |
 | merge | `_merge_node`: calls `_sync_node`, then forces `checks_mode = "review"`; `up_to_date` and `merged` give `clean` |
+| split | `_split_node`: idempotent terminal that queues children through `deps.subtickets` |
 | group, condition, question, approval | new: `_group_node`, `_condition_node`, `_question_node`, `_approval_node` |
+
+For kind `subdivide`, `prepare` runs as usual (the worktree exists from generation G) and its `ok` edge routes
+straight to the entry: the `precheck` node is not added. `ask`, `diagnose` and `finish` exist as in every graph;
+GATE/`commit`/`sync`/`integrate` are added only for `work` and `merge`. The approval gate is unreachable by
+construction (no `integrate` node), so manual mode never blocks a split and nothing lands. A user change during the
+subdivide run folds into the ticket text at the entry (`_changed` → `_with_changes` redirects to the entry); it can
+never reach a landing node.
 
 The state is keyed by **node id** where it was keyed by role (`verdicts`, `reports`, `attempts`, `invalid`, `notes`, session ids). In `classic` they are the same strings. `RoleRequest.role` is the node key; `GraphDeps.roles`, `prompt_for`,
 `harness_for` and `model_for` are looked up by it, and `App.graph_deps` maps key to agent.
@@ -802,6 +939,7 @@ Each document node returns `outcome` in its updates. The router:
 def route(state, node):
     if state.get("ask"): return "ask"
     if state.get("redirect"): return state["redirect"]              # section 8
+    if state.get("split_requested"): return "finish"                # plan hand-off, before any document edge
     if state.get("worktree_repair"): return pipeline.fixer
     if state.get("outcome") == "again": return node                 # invalid verdict, first time
     return resolve(pipeline.edges[node, state["outcome"]], state)
@@ -815,10 +953,73 @@ def resolve(target, state):                                          # terminate
 `skipped_outcome`: an optional agent that is not planned; a verdict node with an accept for `state["tree"]`; a report node after checks that has a report for that tree; a group whose members are all skipped; an approval for that tree.
 This is `_next_pre` and `_next_verifier` in general form. After `checks` in mode `merge` with configured checks the router goes to the engine's `integrate`, as today.
 
-New `GraphState` keys, all read with `.get` so old checkpoints load: `outcome`, `redirect`, `changes`, `change_ids`, `builders`, `rejections`, `approval`, `answers`, `kind`, `template`, `priority`, `assumptions`, `reported_tree`.
+New `GraphState` keys, all read with `.get` so old checkpoints load: `outcome`, `redirect`, `changes`, `change_ids`, `builders`, `rejections`, `approval`, `answers`, `kind`, `template`, `priority`, `assumptions`, `reported_tree`, `depth`, `phase`, `split_reason`, `split_requested`, `split_output`, `split_children`, `continuations`.
+`initial_state(...)` gains `depth=0`, `phase="work"`, `split_reason=None`. The router's engine map gains
+`(flow.terminal, "split"): "finish"` and `("prepare", "ok")` routes to the entry for `subdivide` (else `precheck`).
 `recursion_limit` becomes 2000 (40 nodes, 10 rounds). It is a safety net, not the bound.
 
 Several nodes in W: each entry adds 1 to `round`; the limit is `build_rounds * len(W)`.
+
+**Split decision and hand-off (`docs/SUBDIVIDE.md` §2).** `Plan` gains `split: SplitRequest(reason)`; the model validator
+requires either a full plan (`acceptance_criteria`, `build_task`, `commit_message`) or a split plan (`summary` +
+`split`, with no question/follow-ups and no build fields), never both. Old payloads validate and serialize byte-identically;
+`_parse_output`'s extra `commit_message` check applies only when `split is None`. Atomicity of the hand-off is one guarded
+`running → queued` update (`request_split`); a crash before it repeats from the finished checkpoint, a crash after it
+lands in `phase='subdivide'` generation G+1 with a fresh thread/session id. The split reason reaches generation G+1
+through `result_json` (`_initial_state` passes `depth`, `phase`, `split_reason` when `phase == "subdivide"`). `assign()`
+resolves the pipeline by phase first (`subdivide` → `project.subdivide_pipeline`, else kind); `request_split` sets
+`pipeline_hash = NULL`, so the first subdivide claim freezes a fresh bundle of the project's subdivide pipeline. A
+project without one uses the built-in `subdivide`; an invalid pipeline fails the ticket with its issues, like any kind.
+`limit_waits`/`ProvidersUnavailable`, interrupts, cancel and crash recovery work as on any ticket for generation G+1.
+
+In `_plan_node`, after a valid plan: a split with `depth + 1 > deps.limits.split_depth` returns the standard ask with
+kind `split_depth` (context `{depth, limit}`, `resume_to` = entry, plan stored for the record); the answer becomes
+`plan_guidance` so the lead re-plans knowing splitting is off the table. Otherwise store the plan, set
+`split_requested = {"reason": ...}` and return outcome `ok`; the router sends it to `finish` before any document edge.
+`_finish_node` returns `{"status": "split_requested", "reason", "runs"...}` for that case, and for a split
+`{"status": "split", "reason", "children":[...], "runs"...}`. `outcome()` gains, after `integrated`/`reported` and
+before `failed`: `split_children` → `("split", None)`, `split_requested` → `("split_requested", reason)`.
+
+**Subdivide run.** `_splitter_node` builds the task from the ticket text, the lead's reason, the per-split limit and
+the depth, runs the read-only role once (with the continuation loop below), validates `Split` against
+`limits.subtickets_per_split` even though the model caps at 8, and stores `split_output`; non-OK or invalid output
+takes `_role_failed_updates`. `_split_node` is idempotent: already-set `split_children` returns the same outcome;
+missing `split_output` asks retry; otherwise for each subticket in list order it calls `deps.subtickets.add(parent_id,
+"split:<splitter session>#<index>", title, details)` where details compose the child's details, its acceptance
+criteria and an origin line naming parent id/title and the split reason (cut at 1500 chars). The port raises
+`ValueError` over a limit, which takes the retry ask with `resume_to` = entry. Parents never copy their full text
+into children; the splitter restates what each child needs.
+
+**Worker recording (`worker.py`).** `_record_finished` maps `("split_requested", reason)` to `claim.request_split` and
+returns; `("split", None)` to `_record_split(claim, ws, values)`. `_record_split` requires a non-empty list of
+`{id, title}` or fails "split without children"; runs `queue.verify_children(ticket_id, ids)` fresh against the
+database and fails naming any missing/mismatched id (no false split); falls back to a result built from
+`split_reason` if the finish result is absent; calls `claim.split(result)`; then `workspace.drop_unchanged(ws)` (the
+parent worktree was only read). A cleanup refusal is a `cleanup_error` event and does not undo `split`.
+
+Children are queued in creation order at HIGH priority, one project ticket at a time; `next_for` orders `running` first
+then priority/created/rowid, and the integration tip is fast-forwarded before each child's worktree, so siblings run
+strictly in list order from the latest tip. No dependency machinery is added: order expresses sequencing, a child
+that needs unlanded work fails its own checks and asks, and a cancelled child does not stop siblings. A child may itself
+split, bounded by `split_depth` (root 0 → children 1 → grandchildren 2 by default); `add_subticket` refuses depth
+`> split_depth` as defence in depth.
+
+**Turn-limit continuations (`docs/SUBDIVIDE.md` §5).** `Status.TURNS` reports `max_turns` with no valid finishing output
+(not TIMEOUT, LIMIT or FAILED). `_execute` wraps the harness call: while the result is TURNS with no parsed output and
+the session's count is below `deps.max_turn_continuations` (default 2), it emits `turn_continued` (`{role, session_id,
+continuation}`), calls `recorder.run_started` again (so `runs.resumes` counts re-entries) and re-sends the same
+`RoleRequest`/session id; the harness continues the session. The counter lives in `state["continuations"][session_id]`
+and every agent node merges it through `_continuations_update`; it is keyed by session id, not role, so the retry
+ask's fresh session (`attempts` bump) starts with a full budget. `_run_role` returns the count; `_group_node` merges
+each member's counter; `_run_entry` includes `continuations` and `_append_run` replaces the entry with the same
+session id (one row per session with its final count). A crash mid-continuation replays with the same session id and
+a counter off by at most one; total is bounded by `max_turn_continuations + crash_claims`. `_RUN_STATE` maps a final
+TURNS to `failed` (no schema change; `resumes` shows continuations); the node asks retry with "`<role>` hit the turn
+limit: max turns exceeded (N turns, C continuations). Suggested answer: retry or abandon." A turn-limited run does
+not count as a rejection, so escalation is not triggered. `GraphDeps.max_turn_continuations` is wired from the merged
+config; `0` sends the first TURNS straight to the ask (with the three small deltas named in `docs/SUBDIVIDE.md` §13).
+A retry ask on the plan node makes the answer `plan_guidance`, so a user can hint "try splitting it" with no new
+machinery.
 
 ### 4.4 Groups
 
@@ -834,7 +1035,7 @@ SIGTERM interrupts it at once; when all have ended, take the snapshot again. The
 
 The members share harness objects and the workspace. `GitWorkspace` keeps per-call state (`_scope_depth`, `_driver_cache`), so `_TrackingWorkspace` serialises every method with one `RLock`, held until an `export` closes. `follow_ups` are added by the main thread after the join.
 
-### 4.5 Built-in documents (`src/factory_graph/pipelines/*.json`)
+### 4.5 Built-in documents (`src/factory_graph/builtin/pipelines/*.json`)
 
 `default` (kind `work`):
 
@@ -889,6 +1090,17 @@ The members share harness objects and the workspace. `GitWorkspace` keeps per-ca
   {"from": "integrate", "on": "conflict", "to": "resolver"}]}
 ```
 
+`subdivide` (kind `subdivide`, `docs/SUBDIVIDE.md` §4.2):
+
+```json
+{"schema": 1, "id": "subdivide", "name": "Subdivisión", "kind": "subdivide",
+ "limits": {"build_rounds": 1, "conflict_rounds": 0}, "layout": {},
+ "nodes": [
+  {"id": "split-plan", "type": "agent", "agent": "splitter", "optional": false},
+  {"id": "split", "type": "split"}],
+ "edges": [{"from": "split-plan", "on": "ok", "to": "split"}]}
+```
+
 `research`: `investigate` (agent `researcher`) → `report`. Terminal `report` checks that the snapshot equals the base tree and sets `reported_tree`; `outcome()` returns `("reported", tree)`. The worker then removes the worktree with
 `Workspace.drop_unchanged(ws)`, which refuses if HEAD moved or anything changed. Agents have no network, so research covers the repository only.
 
@@ -900,6 +1112,9 @@ The members share harness objects and the workspace. `GitWorkspace` keeps per-ca
 - `pipeline.get {hash}` passes each stored agent through `docs.live_agent`, and `agent.instructions {id, pipeline_hash}` composes the frozen prompt and skills from the same bundle, so the API shows the same live model fields and frozen instructions that the worker uses.
 - `pipeline_hash IS NULL` with an existing checkpoint: a ticket from before this version. It runs on `classic`.
 - A retry that starts a new generation takes the current version.
+- `request_split` sets `pipeline_hash = NULL` and bumps the generation; the first subdivide claim freezes a fresh
+  bundle of the project's `subdivide_pipeline` (the built-in `subdivide` when unset). Assignment resolves by `phase`
+  first, then by `kind`; a later subdivide retry starting over takes the current version under the same rule.
 
 ### 4.7 Escalation and fallback
 
@@ -907,6 +1122,10 @@ The members share harness objects and the workspace. `GitWorkspace` keeps per-ca
 - `state["rejections"]` counts rejections in a row by verifiers or by the user; failed checks do not count. An accept does not reset it, so two rejections by the user count too; a new generation starts at 0. At `escalate_after` (default 2) the write agent runs with the chain `escalation + models`.
   `GraphDeps` gains `escalated_harness_for: Callable[[str], Harness | None] = lambda key: None`. Default for `build`: `["claude-code/opus"]`.
 - Each round is a fresh session, so changing the model needs no handover.
+- `Status.TURNS` is not LIMIT: hitting turns is not the provider's fault, so `FallbackHarness` passes TURNS through
+  without handing over to another model; the engine continuation loop handles it.
+- Default `splitter` models are `claude-code/opus` then `opencode-go/glm-5.3`, effort `high`, access `read`,
+  `max_turns = 300`, `timeout_s = 7200` (`[roles.splitter]`).
 
 ### 4.8 Existing tests
 
@@ -924,10 +1143,10 @@ AgentDoc {schema:1, id, name, description:str (0..120), role:<base role>, prompt
 
 Older stored or exported documents may still carry `look` and `personality`; validation ignores `look` and maps `personality` to `description`.
 
-- **Base role** fixes the output type and the highest access (`ROLE_OUTPUT`, `ROLE_DEFAULT_ACCESS`). `access` may only lower it; W agents must have `write`. New base roles: `chat` (read, `REPLY`) and `intake` (read, `PREFLIGHT`); they cannot be used in a pipeline.
+- **Base role** fixes the output type and the highest access (`ROLE_OUTPUT`, `ROLE_DEFAULT_ACCESS`). `access` may only lower it; W agents must have `write`. New base roles: `chat` (read, `REPLY`) and `intake` (read, `PREFLIGHT`); they cannot be used in a pipeline. `splitter` (read, `SPLIT`) is usable only as the entry and only agent of a `subdivide` pipeline; it finishes with `submit_split` (`Split = {reason, subtickets[1..8]: {title, details, acceptance[1..20]}}`), and a `Split` over `limits.subtickets_per_split` is rejected by the engine even when the model allows 8.
 - **Identity** (name, description) is only shown. It never enters the prompt, so text in a card cannot change the work. The UI draws an original illustrated robot head per role with a tiny role-glyph badge and its own colour; no image files, people or initials.
 - **Instructions** sent = `contract.md` (always, not editable) + (`prompt` or the built-in `prompts/<role>.md`) + skills. `prompt` is Markdown up to 32 KiB, no variables: the task text is built by the engine.
-- **Built-in agents** are in `agents/builtin.json`: the nine roles, `researcher` (base `architect`), `resolver` (`build`), `merge-tester` (`qa`), `merge-reviewer` (`review`), `chat`, `intake`. Their models, effort, access and limits come from `[roles.<base role>]`. A file `agents/<id>.json` replaces the built-in one completely.
+- **Built-in agents** are in `agents/builtin.json`: the nine work roles, `splitter` (base `splitter`, prompt `prompts/splitter.md`), `researcher` (base `architect`), `resolver` (`build`), `merge-tester` (`qa`), `merge-reviewer` (`review`), `chat`, `intake`. Their models, effort, access and limits come from `[roles.<base role>]`. A file `agents/<id>.json` replaces the built-in one completely.
 
 **Skills.** `skills/<id>/SKILL.md`: YAML front matter with `name` and `description` (only `key: value` lines are parsed; other keys are ignored), then Markdown, up to 64 KiB. Only this file is imported; scripts and references of the skill are not copied, and the preview says so.
 The full text is appended to the instructions under a fixed heading that says it is guidance and cannot change access, scope or verdict rules. Total per agent up to 96 KiB. An imported skill is untrusted: the user sees its whole text before accepting. Access is enforced by code either way.
@@ -936,10 +1155,12 @@ The full text is appended to the instructions under a fixed heading that says it
 
 | Place | Content |
 |---|---|
-| `config.toml` (+ `defaults.toml`) | providers, harnesses, `[harness]`, `[roles.*]` (defaults of built-in agents; gains `escalation`, `escalate_after`), `[sandbox]`, `[limits]`, `[git]`, `[repos.*]` (CLI use, only for repos without a project), new `[service]` (`max_parallel = 2`, `event_days = 30`, `notify = true`) and `[default_pipelines]` (`work`, `research`, `merge`) |
+| `config.toml` (+ `defaults.toml`) | providers, harnesses, `[harness]` (`max_handovers`, `limit_cooldown_s`, `max_turn_continuations = 2`, `watch_after_s = 300`), `[roles.*]` (defaults of built-in agents; includes `splitter` with `max_turns = 300`, `timeout_s = 7200`), `[sandbox]`, `[limits]` (incl. `subtickets_per_split = 4`, `split_depth = 2`), `[git]`, `[repos.*]` (CLI use, only for repos without a project), new `[service]` (`max_parallel = 2`, `event_days = 30`, `notify = true`) and `[default_pipelines]` (`work`, `research`, `merge`, `subdivide`) |
 | `settings.json` | the same structure, only the paths of 3.4 and `providers.*` |
 | documents | projects, agents, pipelines, skills |
 | `queue.db` | everything that changes by itself: tickets, runs, paused flags, chat, merges |
+
+New config keys (defaults): `[harness] max_turn_continuations = 2`; `[limits] subtickets_per_split = 4`, `split_depth = 2`; `[roles.splitter]` (`models = ["claude-code/opus", "opencode-go/glm-5.3"]`, `effort = "high"`, `access = "read"`, `max_turns = 300`, `timeout_s = 7200`); `[default_pipelines] subdivide = "subdivide"`. `HarnessConfig` gains `max_turn_continuations`; `Limits` and `LimitsLike` gain `subtickets_per_split` and `split_depth`; `GraphDeps` gains `max_turn_continuations: int = 2` and `subtickets: Subtickets = NullSubtickets()` (last field; `app.py` wires it to the queue like `follow_ups`).
 
 Merge order: `defaults.toml` < `settings.json` < `config.toml`. A path present in `config.toml` is reported as `pinned` and is read-only in the UI. The merged result goes through `config._build_config`, so there is one validator.
 `docstore.py` reads documents with `O_NOFOLLOW`, regular files only, up to 1 MiB, file name = id; writes them atomically with 0600; compares `base_hash` under a lock file. A broken file is listed with its issues and does not stop the service.
@@ -1054,7 +1275,7 @@ A create has 20 s in total, including any wait for the project lock; ref writes 
 
 1. `T` = target tip now. `merge_sha` is an ancestor of `T`: already merged, success. `T` is not an ancestor of `merge_sha`: state `stale`, reason `target_moved`; the UI offers `merge.prepare` again.
 2. Target not checked out in any worktree: `update-ref refs/heads/<target> <merge_sha> <T>` (compare-and-swap). Lost race: go to 1, at most 3 times.
-3. Target checked out at `P`: refuse with `in_progress` if `P` has a merge, rebase, cherry-pick or bisect in progress or an `index.lock`; refuse with `dirty` and the files if tracked files differ from HEAD or the index. Else
+3. Target checked out at `P`: refuse with `in_progress` if `P` has a merge, rebase, cherry-pick or bisect in progress or an `index.lock`, or files with unresolved conflicts. Tracked files with uncommitted changes stay uncommitted, on top of the result: if the merge touches none of them, git keeps them by itself; if it does, see below, and `dirty` with the files when the same lines changed. Else
    `git merge --ff-only <merge_sha>` in `P`. Git itself refuses to overwrite untracked files; that becomes `untracked` with the files.
 4. Read the ref again; only if it is `merge_sha`, state `merged`. Then fast-forward the integration branch to `merge_sha` if its tip is an ancestor, and `refresh`.
 
@@ -1065,10 +1286,16 @@ A create has 20 s in total, including any wait for the project lock; ref writes 
 | `target_rewritten` | | prepare again (`branch_merge.renew`); the old result would bring removed commits back |
 | `branches` | `branches: BranchRefusal[]` | fix the marked branches and try again |
 | `too_many` | | finish or discard one of the 5 open branch merges |
-| `dirty`, `untracked`, `in_progress` | `files`, `path`, `command` = `git -C <P> merge --ff-only <merge_sha>` | the user cleans up and clicks again, or runs the command; `merge.status` then sees it and sets `merged` |
-| `failed` | git's message, at most 2,000 characters | |
+| `dirty` | the same | `merge.join`: a ticket where DevOps joins both |
+| `untracked`, `in_progress` | `files`, `path`, `command` = `git -C <P> merge --ff-only <merge_sha>` | the user cleans up and clicks again, or runs the command; `merge.status` then sees it and sets `merged` |
+| `changes_gone` | `path` | bring the changes back, or accept the original merge |
+| `failed` | git's message, at most 2,000 characters; `saved` if files may be half written | |
 
-The checkout is never stashed, reset or forced. `blocked` in `MergeStatus` runs the checks of steps 1 and 3 without changing anything, so the UI can warn before the click.
+The checkout is never stashed, reset or forced. `blocked` in `MergeStatus` runs the checks of steps 1 and 3 without changing anything, so the UI can warn before the click; `kept` is how many files have uncommitted changes that would stay.
+
+**Uncommitted changes in files that the merge touches** (`carry.py`). With `index.lock` taken by the service: a commit of the tracked files as they are, in the shape of a stash, is kept under `refs/factory-graph/uncommitted/<merge>/<n>` (`git stash apply <ref>` brings it back); `git merge-tree` joins it with `merge_sha`, and the same for what is staged; then the index, the files (`read-tree -u -m`, which refuses before writing if a file is not what was read) and last the branch, compare-and-swap. If a write fails, the files and the index are put back; if not even that works, the error has `saved`, the ref with the changes. Killed in between, the branch has not moved and, once the `index.lock` that stayed is deleted, the next click ends it. The preview for `blocked` writes its objects in a temporary folder. Files with a `filter=` attribute give `failed`.
+
+**`merge.join {ticket_id, merge_sha}`**, for a ready merge of either kind that is `dirty`. A branch merge row whose only source is called `uncommitted changes` (no branch can have that name): `start_sha` = the ready `merge_sha`, the source = a commit of the files as they are. The ticket runs the merge pipeline with the check `true`, because the user's work can be half done and is not going to be committed. Its `apply` moves the branch to `start_sha` only, and puts its own result in the files, uncommitted. What the user edited since is joined again on top; if that clashes, `merge.join` on it starts another one. An ignored or untracked file where the result has one gives `untracked`. If the changes are not in the folder any more, or the branch is not checked out, the join gives `changes_gone` and does not land. If the destination moves, the join is `discarded`.
 
 **Branch merge apply, renew and discard.** `branch_merge.apply` holds the project lock and uses the same checkout rules and `_advance` as `merge.apply`, reading the destination directly as a branch (it never creates the integration branch):
 
@@ -1103,7 +1330,7 @@ argv: `claude -p --output-format stream-json --verbose --model M [--effort E] --
 --no-chrome --no-session-persistence --max-turns N --append-system-prompt-file F --json-schema S`; prompt on stdin.
 Environment: the existing allowlist, plus `ENABLE_TOOL_SEARCH=false`, `MAX_MCP_OUTPUT_TOKENS=60000` and `CLAUDE_CODE_MCP_AUTO_BACKGROUND_MS=0`, set by us.
 
-The model finishes with `StructuredOutput` as today; `submit_*` tools are not offered here, and pydantic validates the result again. `git_diff` is a tool now, so the diff is no longer pasted into the prompt. `_ENVIRONMENT_NOTE` changes accordingly.
+The model finishes with `StructuredOutput` as today; `submit_*` tools are not offered here, and pydantic validates the result again. `git_diff` is a tool now, so the diff is no longer pasted into the prompt. `_ENVIRONMENT_NOTE` changes accordingly. The prompt lists the changed files. When the worktree has something for the agent to repair (`WorktreeRepairable`, such as the conflict of a merge), there is no list yet: the prompt says why and the run starts anyway.
 `capabilities()`: `max_access=WRITE`, `sandboxed=True`. `config.py` drops its "claude-code requires read access" rule.
 
 ### 7.2 Protocol subset
@@ -1134,12 +1361,12 @@ Later, a `tool_use` with a name outside that set: kill, FAILED.
 
 ### 7.4 Sessions, crash and resume of a write role
 
-`sessions/<id>.json` becomes `{"state": "running"|"finished", "notes": [...], "result": {...}|null}`; a file without `state` is an old finished one.
+`sessions/<id>.json` becomes `{"state": "running"|"finished", "notes": [...], "result": {...}|null, "turns_exhausted"?: true, "prior_usage"?: ...}`; a file without `state` is an old finished one.
 
 1. Write `running` before starting `claude`.
 2. Before a tool call with an effect (`write_file`, `edit_file`, `delete_file`, `run_command` with write access) append the note `about to: ...`; after it, replace it with `ToolOutcome.note`. Atomic, fsync, before the answer goes out.
-3. Finished: store the result, as today (not for LIMIT or TIMEOUT).
-4. Same id again: `finished` returns the result. `running` means our process died, and `claude` died with it (PDEATHSIG). Start a new `claude` with the task plus the same handoff the native harness writes: recorded work, an unfinished `about to` marked "outcome unknown", "check git_diff first; do not redo finished work".
+3. Finished: store the result, as today (not for LIMIT, TIMEOUT or TURNS).
+4. Same id again: `finished` returns the result. `running` means our process died, and `claude` died with it (PDEATHSIG). Start a new `claude` with the task plus the same handoff the native harness writes: recorded work, an unfinished `about to` marked "outcome unknown", "check git_diff first; do not redo finished work". A `running` session resumes with the handoff for every access level (not only WRITE). After a turn-limit stop the session file carries `turns_exhausted: true` (atomic, no result) and the handoff adds "the previous attempt hit the turn limit; be more selective"; each `claude` process gets its own `--max-turns` budget. Usage from all continued processes is accumulated (`prior_usage`) so the run row counts what the continuations spent.
 
 That is rule 3 as the native harness keeps it across segments: effects are not repeated blindly, and there is never a second process on the worktree. Claude's own session files are not used: they would put the transcript in the user's home.
 
@@ -1153,10 +1380,20 @@ That is rule 3 as the native harness keeps it across segments: effects are not r
 | same with 402, 429, >= 500, or the known limit text | LIMIT |
 | process ended without `result`; last `system/api_retry` error was `rate_limit`, `overloaded`, `server_error` or `billing_error` | LIMIT; `authentication_failed`: permanent |
 | init check failed, unexpected tool, relay never connected | FAILED |
-| `result.subtype` other than `success` (for example max turns), no valid `structured_output`, no `result` | FAILED |
+| `result.subtype == "error_max_turns"` (no valid `structured_output`) | TURNS; set `turns_exhausted` in the session |
+| `result.subtype` other than `success`/`error_max_turns`, no valid `structured_output`, no `result` | FAILED |
 | wall clock | TIMEOUT, group killed |
 
 Usage from `result.usage`: input = `input_tokens + cache_creation_input_tokens`.
+
+`Status.TURNS` is never stored as a session result (the same rule as LIMIT and TIMEOUT), so re-running the same
+session id continues instead of replaying the failure. Native (`harness/native.py`) returns TURNS when
+`state["turns"] >= request.max_turns`; on the next `run` for the same id, with no stored result, it starts a new
+segment through the existing compaction/handoff machinery (`_start_segment(..., "turn limit continuation")`) and
+resets `state["turns"] = 0`, so each continuation gets the full budget on a compacted context with no new request
+field. The exact Claude Code subtype was verified against the installed 2.1.358 binary and pinned in the test
+(`error_max_turns`); observing a real transcript is pending in `docs/STATUS.md`. `FallbackHarness` passes TURNS
+through (only LIMIT hands over). The engine loop and session-scoped counter are in 4.3.
 
 ## 8. Changes to a running ticket
 
@@ -1182,9 +1419,9 @@ if pending and node not in ("ask", "finish"):
 | `queued`, never claimed | applied to the ticket at once, effect `added` |
 | `queued`, `running`, or `failed`/`cancelled` and later retried | pending, applied as above; `predicted` comes from `stage` |
 | `needs_you` | pending until the question is answered; at an approval the UI offers "reject with this text" instead |
-| `done`, or `running` at commit or later | new ticket |
+| `done` or `split`, or `running` at commit or later | new ticket (a split parent landed nothing) |
 
-`now: true` on a running ticket also sets `start = 'now'` and interrupts. A new generation starts with all earlier changes in its initial state. When a graph finishes with pending rows, the worker spins them off before closing the claim.
+`now: true` on a running ticket also sets `start = 'now'` and interrupts. A new generation starts with all earlier changes in its initial state. When a graph finishes with pending rows, the worker spins them off before closing the claim. A change to a `split` parent predicts and files a `new_ticket`, like a `done` one; the split parent is terminal and refuses `retry`, `answer`, `cancel`, `start`, `interrupt` and `ticket.update`.
 
 ### 8.1 External requests and changes
 
@@ -1200,7 +1437,7 @@ What the user sees before confirming a change (`outcome` in `request.list`):
 | `failed` | `on_retry` | stays pending until the user presses Retry; does not start |
 | `needs_you`, question | `after_answer` | applied after the answer |
 | `needs_you`, approval | `after_approval` | the approval on screen does not include it; if approved, the ticket takes it, is reopened and asks for approval again |
-| `done`, or `running` at integrate | `new_ticket` | new ticket; in automatic mode it starts by itself, and the UI says so before the click |
+| `done` or `split`, or `running` at integrate | `new_ticket` | new ticket; in automatic mode it starts by itself, and the UI says so before the click |
 | `cancelled` | `cancelled` | confirm refused with `BAD_STATE`; only discard |
 
 The app shows a pending request as a card with the heading, origin line (client marked not verified), title, template, the whole text as plain text (never Markdown), the outcome line and confirm/discard buttons; the ticket page shows provenance for a confirmed ticket request. A checks request card shows every command in full as plain text next to the project's current checks, a line saying the commands will run on the project's tickets, a note when the list is empty, and, when the project's checks changed since filing, a warning with Confirm disabled (Discard still works); confirming saves the list as the project's checks and discarding leaves the project unchanged. `external.change` refuses `kind = 'merge'` of either kind, tickets without a project, tickets of a removed project (`NOT_FOUND`) and cancelled tickets (`BAD_STATE`).

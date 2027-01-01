@@ -10,6 +10,7 @@ from factory_graph.contracts import (
     Capabilities,
     CommandResult,
     DiffResult,
+    Diagnosis,
     HarnessDeps,
     ModelRef,
     Output,
@@ -458,3 +459,53 @@ def test_report_roles_list_what_they_did_and_factory_works(tmp_path: Path) -> No
     assert capabilities.max_access is Access.WRITE
     loaded = load_harness("factory_graph.harness.demo:create", "p", {}, _deps(tmp_path, []))
     assert isinstance(loaded, DemoHarness)
+
+
+def test_split_tag_only_counts_in_the_ticket_title_line(tmp_path: Path) -> None:
+    wt = _worktree(tmp_path)
+    seen: list[Progress] = []
+    harness = DemoHarness(_deps(tmp_path, seen))
+    child = _ticket(
+        "Parte 1: Tarea enorme",
+        "Parte 1 del pedido.\n\n--\n"
+        "Subticket 1 of 2 of ticket t-parent (Tarea enorme [split]), split because:\n"
+        "Es muy grande.",
+    )
+    result = harness.run(_request(
+        wt, output=Output.PLAN, role="lead",
+        task=child, session_id="child-plan",
+    ))
+    assert result.status is Status.OK
+    plan = Plan.model_validate(result.output)
+    assert plan.split is None
+    assert plan.build_task
+
+    parent = harness.run(_request(
+        wt, output=Output.PLAN, role="lead",
+        task=_ticket("Tarea enorme [split]"),
+        session_id="parent-plan",
+    ))
+    assert parent.status is Status.OK
+    parent_plan = Plan.model_validate(parent.output)
+    assert parent_plan.split is not None
+    assert parent_plan.split.reason
+
+
+def test_faster_tag_is_detected_in_a_check_command_in_the_full_task(
+    tmp_path: Path,
+) -> None:
+    wt = _worktree(tmp_path)
+    seen: list[Progress] = []
+    harness = DemoHarness(_deps(tmp_path, seen))
+    task = _ticket(
+        "Arreglar el chequeo",
+        "Checks failed:\nsleep 30 # [faster]\n\nProduce a diagnosis.",
+    )
+    result = harness.run(_request(
+        wt, output=Output.DIAGNOSIS, role="diagnose",
+        task=task, session_id="diagnose-faster",
+    ))
+    assert result.status is Status.OK
+    diagnosis = Diagnosis.model_validate(result.output)
+    assert diagnosis.checks == ["test -f README.md"]
+    assert diagnosis.checks_note

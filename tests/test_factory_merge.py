@@ -11,7 +11,7 @@ from factory_graph.contracts import MergeResult
 from factory_graph.fake_workspace import FakeWorkspace
 from factory_graph.projects import ProjectDoc
 from factory_graph.integration import Integration
-from factory_graph.mergeflow import MergeDesk, MergeError, MergeWorkspace, merge_plan
+from factory_graph.mergeflow import MergeDesk, MergeWorkspace, merge_plan
 from factory_graph.queue import TicketQueue
 from test_engine import Run
 from test_graph import Session, build_callback, make_env, report_output, requests_for, rr, verdict_output
@@ -108,12 +108,7 @@ def test_a_factory_merge_from_create_to_applied(
         assert git(repo, "show", f"{result[1]}:{name}") == text.encode()
     if stored == "user":            # git itself says that this file is changed, in any checkout of that branch
         assert git(repo, "status", "--porcelain") == b" M dos.txt\n"
-        with pytest.raises(MergeError, match="changes without a commit"):
-            desk.apply(project, ticket_id, result[1])
-        git(repo, "checkout", "-q", "--detach")
     assert desk.apply(project, ticket_id, result[1])["state"] == "merged"
-    if stored == "user":
-        git(repo, "checkout", "-qf", "main")
     for name, text in want.items():
         assert (repo / name).read_bytes() == text.replace("\n", end).encode(encoding)
     assert git(repo, "status", "--porcelain") == b""

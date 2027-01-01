@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import json
+import shutil
 import sqlite3
 import stat
 from pathlib import Path
@@ -58,6 +59,17 @@ OLD_COLUMNS = (
     "dedupe_key, created_at, updated_at, attempts, cancel_requested, "
     "question_json, answer_json, error, result_json, generation, crashes, "
     "waits, not_before, retry_requested"
+)
+
+# The live schema v1 columns, in PRAGMA table_info(tickets) order on a freshly
+# created v1 database.
+V1_COLUMNS = (
+    "id", "title", "details", "repo", "priority", "state", "checks_json",
+    "parent_id", "depth", "dedupe_key", "created_at", "updated_at", "attempts",
+    "cancel_requested", "question_json", "answer_json", "error", "result_json",
+    "generation", "crashes", "waits", "not_before", "retry_requested",
+    "project_id", "kind", "template", "fields_json", "assumptions_json",
+    "start", "pipeline_hash", "stage", "client_key",
 )
 
 
@@ -134,6 +146,81 @@ def _make_v0(path: Path) -> None:
         )
 
 
+def _insert_v1(conn: sqlite3.Connection, **values: object) -> None:
+    row: dict[str, object] = {
+        "title": "", "details": "", "repo": None, "priority": "normal",
+        "state": "queued", "checks_json": "[]", "parent_id": None, "depth": 0,
+        "dedupe_key": None,
+        "created_at": "2026-02-01T00:00:00.000000+00:00",
+        "updated_at": "2026-02-01T00:00:00.000000+00:00",
+        "attempts": 0, "cancel_requested": 0, "question_json": None,
+        "answer_json": None, "error": None, "result_json": None,
+        "generation": 0, "crashes": 0, "waits": 0, "not_before": None,
+        "retry_requested": 0, "project_id": None, "kind": "work",
+        "template": "free", "fields_json": "{}", "assumptions_json": "[]",
+        "start": "auto", "pipeline_hash": None, "stage": None,
+        "client_key": None,
+    }
+    row.update(values)
+    columns = ", ".join(V1_COLUMNS)
+    placeholders = ", ".join("?" for _ in V1_COLUMNS)
+    conn.execute(
+        f"INSERT INTO tickets({columns}) VALUES ({placeholders})",
+        [row[column] for column in V1_COLUMNS],
+    )
+
+
+def _make_v1(path: Path) -> None:
+    """A real v1 database: the v0 schema chained through migration v1."""
+    path.parent.mkdir(parents=True, exist_ok=True)
+    with sqlite3.connect(path) as conn:
+        conn.executescript(OLD_SCHEMA)
+        conn.executescript(db._MIGRATION_V1)
+        _insert_v1(
+            conn, id="t-q", title="queued", details="queued details",
+            repo="/repo/one", priority="high", checks_json='["make test","make lint"]',
+            project_id="p1", kind="research", template="research",
+            fields_json='{"question":"why"}', assumptions_json='["assume a"]',
+            start="now", pipeline_hash="hash-1", stage="build",
+            client_key="ck-1",
+        )
+        _insert_v1(
+            conn, id="t-r", title="running", state="running", parent_id="t-q",
+            depth=1, dedupe_key="fu-1", priority="low", repo="/repo/one",
+            project_id="p1", attempts=2, crashes=1, waits=3,
+            not_before="2026-02-01T01:00:00.000000+00:00", retry_requested=1,
+            pipeline_hash="hash-2", stage="verify",
+        )
+        _insert_v1(
+            conn, id="t-n", title="waiting", state="needs_you",
+            question_json='{"interrupt_id":"i-1","kind":"ask","question":"Q?"}',
+            answer_json='{"interrupt_id":"i-1","text":"a"}',
+            result_json='{"step":1}', generation=2,
+        )
+        _insert_v1(
+            conn, id="t-f", title="failed", state="failed", error="boom",
+            cancel_requested=1,
+        )
+        _insert_v1(
+            conn, id="t-d", title="done", state="done",
+            result_json='{"ok":true}', generation=3,
+        )
+        _insert_v1(conn, id="t-c", title="cancelled", state="cancelled",
+                   cancel_requested=1)
+        conn.execute(
+            "INSERT INTO events(at, project_id, ticket_id, run_id, kind, data) "
+            "VALUES (?, ?, ?, ?, ?, ?)",
+            ("2026-02-01T00:00:01.000000+00:00", "p1", "t-q", None,
+             "created", '{"priority":"high"}'),
+        )
+        conn.execute(
+            "INSERT INTO events(at, project_id, ticket_id, run_id, kind, data) "
+            "VALUES (?, ?, ?, ?, ?, ?)",
+            ("2026-02-01T00:00:02.000000+00:00", "p1", "t-d", 7,
+             "done", '{"result":{"ok":true}}'),
+        )
+
+
 def test_fresh_database_uses_wal_pragmas_and_private_modes(tmp_path: Path) -> None:
     state = tmp_path / "state"
     state.mkdir(mode=0o755)
@@ -143,7 +230,7 @@ def test_fresh_database_uses_wal_pragmas_and_private_modes(tmp_path: Path) -> No
         assert conn.execute("PRAGMA journal_mode").fetchone()[0].lower() == "wal"
         assert conn.execute("PRAGMA busy_timeout").fetchone()[0] == 30000
         version = conn.execute("PRAGMA user_version").fetchone()[0]
-        assert version == db.SCHEMA_VERSION == 1
+        assert version == db.SCHEMA_VERSION == 2
         conn.execute("SELECT id FROM tickets LIMIT 1").fetchall()
     finally:
         conn.close()
@@ -166,7 +253,7 @@ def test_v0_migrates_with_every_row_kept_and_backup(tmp_path: Path) -> None:
     _make_v0(path)
     conn = db.open(path)
     try:
-        assert conn.execute("PRAGMA user_version").fetchone()[0] == 1
+        assert conn.execute("PRAGMA user_version").fetchone()[0] == 2
         rows = {
             row["id"]: row
             for row in conn.execute("SELECT * FROM tickets").fetchall()
@@ -303,7 +390,7 @@ def test_migration_twice_is_harmless(tmp_path: Path) -> None:
     assert len(backups) == 1
     conn = db.open(path)
     try:
-        assert conn.execute("PRAGMA user_version").fetchone()[0] == 1
+        assert conn.execute("PRAGMA user_version").fetchone()[0] == 2
         assert conn.execute("SELECT COUNT(*) FROM tickets").fetchone()[0] == 7
         assert conn.execute("SELECT COUNT(*) FROM events").fetchone()[0] == 5
     finally:
@@ -315,11 +402,22 @@ def test_newer_schema_is_refused_with_clear_error(tmp_path: Path) -> None:
     path = tmp_path / "state" / "queue.db"
     db.open(path).close()
     with sqlite3.connect(path) as conn:
-        conn.execute("PRAGMA user_version = 2")
+        conn.execute(f"PRAGMA user_version = {db.SCHEMA_VERSION + 1}")
     with pytest.raises(db.DatabaseError) as excinfo:
         db.open(path)
     assert "this state was written by a newer version" in str(excinfo.value)
     assert isinstance(excinfo.value, db.SchemaVersionError)
+
+
+def test_v2_file_is_refused_when_code_only_supports_v1(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    path = tmp_path / "state" / "queue.db"
+    db.open(path).close()
+    monkeypatch.setattr(db, "SCHEMA_VERSION", 1)
+    with pytest.raises(db.SchemaVersionError) as excinfo:
+        db.open(path)
+    assert "schema 2, supported 1" in str(excinfo.value)
 
 
 def test_v0_without_retry_requested_migrates_on_first_open(tmp_path: Path) -> None:
@@ -352,7 +450,7 @@ def test_v0_without_retry_requested_migrates_on_first_open(tmp_path: Path) -> No
     with sqlite3.connect(path) as conn:
         columns = [row[1] for row in conn.execute("PRAGMA table_info(tickets)")]
         assert "retry_requested" in columns
-        assert conn.execute("PRAGMA user_version").fetchone()[0] == 1
+        assert conn.execute("PRAGMA user_version").fetchone()[0] == 2
 
 
 def test_old_named_column_inserts_still_work(tmp_path: Path) -> None:
@@ -418,7 +516,7 @@ def test_old_requests_table_keeps_rows_and_widens_kind_for_checks(tmp_path: Path
 
     reopened = db.open(path)
     try:
-        assert reopened.execute("PRAGMA user_version").fetchone()[0] == 1
+        assert reopened.execute("PRAGMA user_version").fetchone()[0] == 2
         rows = reopened.execute("SELECT id, kind, title FROM requests").fetchall()
         assert [tuple(row) for row in rows] == [("r-00000001", "ticket", "Old")]
         reopened.execute(
@@ -442,3 +540,160 @@ def test_old_requests_table_keeps_rows_and_widens_kind_for_checks(tmp_path: Path
         assert again.execute("SELECT COUNT(*) FROM requests").fetchone()[0] == 2
     finally:
         again.close()
+
+
+def test_fresh_database_chains_to_v2_with_the_four_indexes(tmp_path: Path) -> None:
+    path = tmp_path / "state" / "queue.db"
+    conn = db.open(path)
+    try:
+        assert conn.execute("PRAGMA user_version").fetchone()[0] == 2
+        columns = {row[1] for row in conn.execute("PRAGMA table_info(tickets)")}
+        assert "phase" in columns
+        table_sql = conn.execute(
+            "SELECT sql FROM sqlite_master WHERE type = 'table' AND name = 'tickets'"
+        ).fetchone()[0]
+        assert "'split'" in table_sql
+        indexes = {
+            row[1]: row for row in conn.execute("PRAGMA index_list(tickets)")
+        }
+        assert {
+            "idx_tickets_parent_dedupe", "idx_tickets_client_key",
+            "idx_tickets_project", "idx_tickets_children",
+        } <= set(indexes)
+        assert indexes["idx_tickets_parent_dedupe"][2] == 1
+        assert indexes["idx_tickets_client_key"][2] == 1
+        assert indexes["idx_tickets_children"][4] == 1
+    finally:
+        conn.close()
+    assert not (tmp_path / "state" / "backups").exists()
+
+
+def test_v1_migrates_with_every_row_and_column_and_backup_restores(
+    tmp_path: Path,
+) -> None:
+    state = tmp_path / "state"
+    path = state / "queue.db"
+    _make_v1(path)
+    with sqlite3.connect(path) as conn:
+        info_before = conn.execute("PRAGMA table_info(tickets)").fetchall()
+        assert tuple(row[1] for row in info_before) == V1_COLUMNS
+        defs_before = {row[1]: row[2:] for row in info_before}
+        rows_before = {
+            row[0]: tuple(row)
+            for row in conn.execute(
+                f"SELECT {', '.join(V1_COLUMNS)} FROM tickets ORDER BY id"
+            )
+        }
+        events_before = conn.execute(
+            "SELECT seq, at, project_id, ticket_id, run_id, kind, data "
+            "FROM events ORDER BY seq"
+        ).fetchall()
+        table_sql_before = conn.execute(
+            "SELECT sql FROM sqlite_master WHERE type = 'table' AND name = 'tickets'"
+        ).fetchone()[0]
+
+    conn = db.open(path)
+    try:
+        assert conn.execute("PRAGMA user_version").fetchone()[0] == 2
+        info_after = conn.execute("PRAGMA table_info(tickets)").fetchall()
+        names_after = {row[1] for row in info_after}
+        assert names_after == set(V1_COLUMNS) | {"phase", "plan"}
+        defs_after = {row[1]: row[2:] for row in info_after}
+        for column in V1_COLUMNS:
+            assert defs_after[column] == defs_before[column], column
+        assert defs_after["phase"] == ("TEXT", 1, "'work'", 0)
+        rows_after = {}
+        for row in conn.execute("SELECT * FROM tickets"):
+            data = dict(row)
+            assert data["phase"] == "work"
+            rows_after[row["id"]] = tuple(data[column] for column in V1_COLUMNS)
+        assert rows_after == rows_before
+        events_after = [
+            tuple(row)
+            for row in conn.execute(
+                "SELECT seq, at, project_id, ticket_id, run_id, kind, data "
+                "FROM events ORDER BY seq"
+            ).fetchall()
+        ]
+        assert events_after == events_before
+        indexes = {
+            row[1]: row for row in conn.execute("PRAGMA index_list(tickets)")
+        }
+        assert {
+            "idx_tickets_parent_dedupe", "idx_tickets_client_key",
+            "idx_tickets_project", "idx_tickets_children",
+        } <= set(indexes)
+    finally:
+        conn.close()
+
+    backups = sorted((state / "backups").glob("queue-v1-*.db"))
+    assert len(backups) == 1
+    backup = backups[0]
+    assert stat.S_IMODE(backup.stat().st_mode) == 0o600
+    with sqlite3.connect(backup) as old:
+        assert old.execute("PRAGMA user_version").fetchone()[0] == 1
+        assert tuple(
+            row[1] for row in old.execute("PRAGMA table_info(tickets)")
+        ) == V1_COLUMNS
+        assert old.execute(
+            "SELECT sql FROM sqlite_master WHERE type = 'table' AND name = 'tickets'"
+        ).fetchone()[0] == table_sql_before
+        old_rows = {
+            row[0]: tuple(row)
+            for row in old.execute(
+                f"SELECT {', '.join(V1_COLUMNS)} FROM tickets ORDER BY id"
+            )
+        }
+        assert old_rows == rows_before
+        assert old.execute("SELECT COUNT(*) FROM events").fetchone()[0] == len(
+            events_before
+        )
+
+    # Opening a v2 database again is harmless and creates no new backup.
+    again = db.open(path)
+    try:
+        assert again.execute("PRAGMA user_version").fetchone()[0] == 2
+        assert again.execute("SELECT COUNT(*) FROM tickets").fetchone()[0] == len(
+            rows_before
+        )
+    finally:
+        again.close()
+    assert sorted((state / "backups").glob("queue-v1-*.db")) == backups
+
+    # The backup restores to a working v1 database: v1-shaped SQL runs on it,
+    # and current code migrates it to v2 again when opened.
+    restore = tmp_path / "restore"
+    restore.mkdir()
+    shutil.copyfile(backup, restore / "queue.db")
+    with sqlite3.connect(restore / "queue.db") as old:
+        assert old.execute("PRAGMA user_version").fetchone()[0] == 1
+        columns = {row[1] for row in old.execute("PRAGMA table_info(tickets)")}
+        assert "phase" not in columns
+        old.execute(
+            "UPDATE tickets SET state = 'running', attempts = attempts + 1 "
+            "WHERE id = 't-q' AND state = 'queued'"
+        )
+        old.execute(
+            "INSERT INTO tickets(id, title, created_at, updated_at) "
+            "VALUES (?, ?, ?, ?)",
+            (
+                "t-v1-new", "made by v1",
+                "2026-02-02T00:00:00.000000+00:00",
+                "2026-02-02T00:00:00.000000+00:00",
+            ),
+        )
+        old.commit()
+        assert old.execute(
+            "SELECT attempts FROM tickets WHERE id = 't-q'"
+        ).fetchone()[0] == 1
+    restored = db.open(restore / "queue.db")
+    try:
+        assert restored.execute("PRAGMA user_version").fetchone()[0] == 2
+        assert restored.execute("SELECT COUNT(*) FROM tickets").fetchone()[0] == (
+            len(rows_before) + 1
+        )
+        assert restored.execute(
+            "SELECT phase FROM tickets WHERE id = 't-v1-new'"
+        ).fetchone()[0] == "work"
+    finally:
+        restored.close()

@@ -22,7 +22,12 @@ def pipeline_list(ctx: RequestContext, _params: s.PipelineListParams) -> Any:
     defaults = ctx.context.config.default_pipelines
     return {
         "pipelines": ctx.context.docs.list_pipelines(),
-        "defaults": {"work": defaults.work, "research": defaults.research, "merge": defaults.merge},
+        "defaults": {
+            "work": defaults.work,
+            "research": defaults.research,
+            "merge": defaults.merge,
+            "subdivide": defaults.subdivide,
+        },
     }
 
 
@@ -72,7 +77,7 @@ def pipeline_set_default(ctx: RequestContext, params: s.PipelineSetDefaultParams
     doc, _, _, issues = ctx.context.docs.get_pipeline(params.id)
     if any(issue.severity == "error" for issue in issues):
         raise RpcError("INVALID_DOCUMENT", "the pipeline has errors", issues=[i.model_dump(mode="json") for i in issues])
-    if doc.kind != params.kind:
+    if doc.kind != params.kind or doc.kind == "plan":       # a plan always uses the built-in one
         raise RpcError("INVALID_DOCUMENT", "wrong kind of pipeline", issues=[{
             "path": "id", "code": "kind", "severity": "error", "message": "Ese pipeline es para otro tipo de ticket.",
         }])

@@ -403,7 +403,7 @@ class Recorder:
                     run_id = int(row["id"])
                     self._conn.execute(
                         "UPDATE runs SET ticket_id = ?, generation = ?, node = ?, "
-                        "agent = ?, role = ?, round = ?, tree = ?, state = 'running', "
+                        "agent = ?, role = ?, round = ?, tree = COALESCE(?, tree), state = 'running', "
                         "resumes = resumes + 1, ended_at = NULL, model = NULL, "
                         "handovers_json = '[]', output_json = NULL, error = NULL "
                         "WHERE id = ?",
@@ -544,6 +544,11 @@ class Recorder:
                     self._enqueue_locked(
                         "run_model", {"model": model},
                         ticket_id=ticket_id, project_id=None, run_id=run_id,
+                    )
+                    return
+                if event.kind == "tree":        # what the app shows as the ticket's diff while it runs
+                    self._conn.execute(
+                        "UPDATE runs SET tree = ? WHERE id = ? AND state = 'running'", (data.get("tree"), run_id),
                     )
                     return
                 if event.kind == "usage":

@@ -96,7 +96,7 @@ def _outcome(ticket: Ticket | None) -> str | None:
         return "cancelled"
     if ticket.state == "failed":
         return "on_retry"
-    if ticket.kind == "merge" or ticket.state == "done" or (
+    if ticket.kind == "merge" or ticket.state in ("done", "split") or (
         ticket.state == "running" and ticket.stage == "integrate"
     ):
         return "new_ticket"

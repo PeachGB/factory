@@ -51,12 +51,19 @@ FIELDS: dict[str, tuple[Field, ...]] = {
         _MOTIVATION,
         _CONTEXT,
     ),
+    "plan": (
+        _DESCRIPTION,
+        Field("must", "What it has to do", many=True),
+        Field("stack", "Technology"),
+        Field("scope", "What stays out"),
+        _CONTEXT,
+    ),
     "free": (Field("description", "Description"),),
 }
 
 
 def kind_of(template: str) -> str:
-    return "research" if template == "research" else "work"
+    return template if template in ("research", "plan") else "work"
 
 
 def issue(path: str, code: str, message: str) -> Issue:

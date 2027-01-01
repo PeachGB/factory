@@ -48,10 +48,11 @@ class _Loose(BaseModel):
 
 # --- enums as literals -------------------------------------------------------
 
-TicketKind = Literal["work", "research", "merge"]
-TicketTemplate = Literal["free", "feature", "bug", "refactor", "research"]
+TicketKind = Literal["work", "research", "merge", "plan"]
+TicketTemplate = Literal["free", "feature", "bug", "refactor", "research", "plan"]
 Priority = Literal["high", "normal", "low"]
-TicketState = Literal["queued", "running", "needs_you", "failed", "done", "cancelled"]
+TicketState = Literal["queued", "running", "needs_you", "failed", "done", "cancelled", "split"]
+TicketPhase = Literal["work", "subdivide"]
 TicketStart = Literal["auto", "now", "hold"]
 ChangeState = Literal["pending", "applied", "moved"]
 ChangeEffect = Literal["added", "reopened", "new_ticket"]
@@ -70,10 +71,10 @@ ProposalKind = Literal[
     "project.update", "project.pause", "project.remove",
     "chat.set_model", "open",
 ]
-PipelineKind = Literal["work", "research", "merge"]
+PipelineKind = Literal["work", "research", "merge", "subdivide", "plan"]
 BaseRole = Literal[
     "lead", "product", "architect", "design", "build", "qa", "security",
-    "release", "review", "chat", "intake",
+    "release", "review", "chat", "intake", "splitter",
 ]
 Effort = Literal["low", "medium", "high", "xhigh", "max"]
 AccessLevel = Literal["read", "verify", "write"]
@@ -88,6 +89,7 @@ ConditionOp = Literal["in", "any_glob", "gt"]
 MergeReason = Literal[
     "nothing", "no_target", "target_moved", "dirty", "untracked",
     "in_progress", "failed", "branches", "target_rewritten", "too_many",
+    "changes_gone",
 ]
 BranchReason = Literal[
     "encoding", "name", "symbolic", "not_commit", "missing", "moved",
@@ -96,10 +98,11 @@ BranchReason = Literal[
 ]
 RepoErrorReason = Literal[
     "not_git", "no_commits", "lfs", "bare", "duplicate", "branch",
+    "not_empty", "is_repo", "location", "folder_name", "create_failed",
 ]
 KeysErrorReason = Literal["unknown_name", "bad_value", "store_failed"]
 NoticeCode = Literal[
-    "ticket_done", "ticket_needs_you", "ticket_failed",
+    "ticket_done", "ticket_needs_you", "ticket_failed", "ticket_split", "ticket_fixing",
     "providers_unavailable", "project_paused", "merge_ready",
 ]
 
@@ -109,7 +112,8 @@ EventKind = Literal[
     "cleanup_error", "stage", "run_started", "run_finished", "tool", "text",
     "usage", "checks", "change", "project", "document", "settings", "job",
     "chat", "merge", "try", "notice", "retried", "priority", "started",
-    "interrupted", "warning", "run_model",
+    "interrupted", "warning", "run_model", "turn_continued", "split",
+    "split_requested", "auto_fix",
 ]
 
 
@@ -137,8 +141,10 @@ class ProjectDocInput(_Strict):
     pipeline: Id
     research_pipeline: Id
     devops_pipeline: Id
+    subdivide_pipeline: Id = "subdivide"
     try_command: str | None = None
     try_network: bool
+    on_stop: Literal["ask", "fix"] = "ask"
 
 
 class ProjectDoc(ProjectDocInput):
@@ -178,6 +184,7 @@ class TicketRow(_Strict):
     template: TicketTemplate
     priority: Priority
     state: TicketState
+    phase: TicketPhase = "work"
     start: TicketStart
     stage: str | None = None
     question_kind: str | None = None
@@ -194,6 +201,21 @@ class TicketPipeline(_Strict):
     name: str
 
 
+class WaitsFor(_Strict):
+    id: Id
+    title: str
+
+
+class Repair(_Strict):
+    """What the service did by itself with a stop."""
+    at: Timestamp
+    step: Literal["look", "fix", "stronger", "split", "failed"]
+    kind: str
+    what: str
+    why: str
+    did: list[str]
+
+
 class Ticket(TicketRow):
     details: str
     fields: dict[str, Any]
@@ -206,6 +228,9 @@ class Ticket(TicketRow):
     changes: list[Change]
     generation: int
     attempts: int
+    repairs: list[Repair]
+    waits_for: WaitsFor | None = None       # the ticket of the same plan or split that goes first
+    asks: Literal["person", "permission", "budget", "tries", "nothing"] | None = None
 
 
 class Usage(_Strict):
@@ -282,6 +307,7 @@ class Merge(_Strict):
     integration_sha: Sha
     merge_sha: Sha | None = None
     blocked: MergeBlocked | None = None
+    kept: int = 0                   # files with uncommitted changes that the merge leaves as they are
 
 
 class MergeStatus(_Strict):
@@ -337,6 +363,7 @@ class BranchMerge(_Strict):
     merge_sha: Sha | None = None
     sources: list[BranchMergeSource]
     blocked: MergeBlocked | None = None
+    kept: int = 0                   # files with uncommitted changes that the merge leaves as they are
     checked: bool                   # false: git was busy or slow, and this is only what was stored
 
 
@@ -357,10 +384,16 @@ class PreflightQuestion(_Strict):
     suggestion: str
 
 
+class Complexity(_Strict):
+    level: Literal["small", "medium", "large"]
+    why: str = Field(min_length=1, max_length=600)
+
+
 class Preflight(_Strict):
     understood: list[str] = Field(max_length=8)
     assumptions: list[str] = Field(max_length=8)
     questions: list[PreflightQuestion] = Field(max_length=5)
+    complexity: Complexity | None = None
 
 
 class Proposal(_Strict):
@@ -440,10 +473,15 @@ class ReportNode(_Strict):
     type: Literal["report"]
 
 
+class SplitNode(_Strict):
+    id: NodeId
+    type: Literal["split"]
+
+
 PipelineNode = Annotated[
     Union[
         AgentNode, GroupNode, ChecksNode, QuestionNode, ApprovalNode,
-        ConditionNode, MergeNode, IntegrateNode, ReportNode,
+        ConditionNode, MergeNode, IntegrateNode, ReportNode, SplitNode,
     ],
     Field(discriminator="type"),
 ]
@@ -706,6 +744,15 @@ class ProjectAddParams(_Strict):
 
 class ProjectAddResult(Project):
     pass
+
+
+class ProjectCreateParams(_Strict):
+    location: str
+    folder: str
+    name: str
+    mode: Literal["manual", "auto"] = "manual"
+    target_branch: str = "main"
+    checks: list[str] = Field(default_factory=list)
 
 
 class ProjectUpdateParams(_Strict):
@@ -999,6 +1046,7 @@ class PipelineDefaults(_Strict):
     work: Id
     research: Id
     merge: Id
+    subdivide: Id
 
 
 class PipelineListResult(_Strict):
@@ -1588,8 +1636,8 @@ class BranchMergeCreateParams(_Strict):
     @field_validator("client_key")
     @classmethod
     def _not_reserved(cls, value: str) -> str:
-        if value.startswith("renew:"):
-            raise ValueError("this prefix is reserved for branch_merge.renew")
+        if value.startswith(("renew:", "join:")):
+            raise ValueError("this prefix is reserved for branch_merge.renew and merge.join")
         return value
 
 
@@ -1602,6 +1650,15 @@ class BranchMergeRenewParams(_Strict):
 
 
 class BranchMergeRenewResult(BranchMerge):
+    pass
+
+
+class MergeJoinParams(_Strict):
+    ticket_id: Id
+    merge_sha: Sha
+
+
+class MergeJoinResult(BranchMerge):
     pass
 
 
@@ -1755,6 +1812,7 @@ class InUseErrorData(_Strict):
 
 class RepoErrorData(_Strict):
     reason: RepoErrorReason
+    detail: str | None = None
 
 
 class KeysErrorData(_Strict):
@@ -1766,6 +1824,7 @@ class MergeErrorData(_Strict):
     files: list[str] | None = None
     path: str | None = None
     command: str | None = None
+    saved: str | None = None            # the ref with the uncommitted changes, when the files may be half written
     branches: list[BranchRefusal] | None = None
 
 
@@ -1905,6 +1964,12 @@ class NoticeEventData(_Strict):
     language: Literal["es", "en"] = "es"
 
 
+class TurnContinuedEventData(_Strict):
+    role: str
+    session_id: str
+    continuation: int = Field(ge=1)
+
+
 EVENT_DATA: dict[str, type[BaseModel]] = {
     "created": TicketEventData,
     "claimed": TicketEventData,
@@ -1914,6 +1979,8 @@ EVENT_DATA: dict[str, type[BaseModel]] = {
     "done": TicketEventData,
     "failed": TicketEventData,
     "cancelled": TicketEventData,
+    "split": TicketEventData,
+    "split_requested": TicketEventData,
     "cancel_requested": TicketEventData,
     "new_generation": TicketEventData,
     "secured": TicketEventData,
@@ -1941,6 +2008,7 @@ EVENT_DATA: dict[str, type[BaseModel]] = {
     "merge": MergeEventData,
     "try": TryEventData,
     "notice": NoticeEventData,
+    "turn_continued": TurnContinuedEventData,
 }
 
 
@@ -2023,6 +2091,9 @@ METHODS: dict[str, Method] = {
     "project.list": Method(ProjectListParams, ProjectListResult, (), False),
     "project.add": Method(
         ProjectAddParams, ProjectAddResult, ("REPO", "INVALID_DOCUMENT"), True,
+    ),
+    "project.create": Method(
+        ProjectCreateParams, ProjectAddResult, ("REPO", "INVALID_DOCUMENT"), True,
     ),
     "project.update": Method(
         ProjectUpdateParams, ProjectUpdateResult,
@@ -2145,6 +2216,9 @@ METHODS: dict[str, Method] = {
     "merge.apply": Method(
         MergeApplyParams, MergeApplyResult,
         ("MERGE", "BAD_STATE", "CONFLICT"), True,
+    ),
+    "merge.join": Method(
+        MergeJoinParams, MergeJoinResult, ("MERGE", "BAD_STATE", "CONFLICT"), True,
     ),
     "merge.discard": Method(
         MergeDiscardParams, MergeDiscardResult, ("BAD_STATE",), True,

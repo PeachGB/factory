@@ -195,6 +195,24 @@ def test_group_asks_about_the_failed_member_and_runs_only_that_one(tmp_path: Pat
     run.close()
 
 
+@pytest.mark.parametrize(
+    ("status", "expected"),
+    [(Status.TIMEOUT, "TIMEOUT"), (Status.TURNS, "TURNS")],
+)
+def test_group_retry_ask_status_comes_from_the_failed_member(
+    tmp_path: Path, status: Status, expected: str,
+) -> None:
+    run = Run(tmp_path, max_turn_continuations=0)
+    builds(run)
+    run.env.harness.script[("security", 0)] = failed_callback(status, "member trouble")
+    run.start()
+    question = run.pending()
+    assert question is not None
+    assert question["kind"] == "retry" and question["context"]["roles"] == ["security"]
+    assert question["context"]["status"] == expected
+    run.close()
+
+
 def test_group_retries_an_invalid_verdict_once_and_then_asks(tmp_path: Path) -> None:
     run = Run(tmp_path)
     builds(run)

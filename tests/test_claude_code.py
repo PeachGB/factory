@@ -1,3 +1,4 @@
+import dataclasses
 import json
 import os
 import re
@@ -24,6 +25,7 @@ from factory_graph.contracts import (
     RoleRequest,
     Status,
     Usage,
+    WorktreeRepairable,
 )
 from factory_graph.fake_workspace import FakeWorkspace
 from factory_graph.harness import claude_code as claude_code_module
@@ -78,6 +80,7 @@ REPORT_OUTPUT = {
     "checks_run": ["pytest"],
     "risks": [],
     "follow_ups": [],
+    "too_big": None,
 }
 
 PERSONAL_AUTH = {
@@ -1382,6 +1385,25 @@ def test_prepare_input_exception_includes_redacted_message_without_host_paths(
     assert fake.run_events() == []
 
 
+@pytest.mark.parametrize("access", [Access.WRITE, Access.READ])
+def test_a_worktree_to_repair_does_not_stop_the_agent_that_repairs_it(tmp_path, access):
+    """The resolver of a merge starts with the conflict, and so does the agent that looks for a reason."""
+    secret = "TOP-SECRET-MARKER"
+
+    def conflicted(cwd, path=None):
+        raise WorktreeRepairable(f'unresolved: conflict markers remain in "tests/{secret}.py".')
+
+    fake = FakeClaude(tmp_path)
+    deps, _, _ = make_deps(tmp_path, redact=lambda text: text.replace(secret, "[REDACTED]"))
+    harness = make_harness(tmp_path, fake, replace(deps, diff=conflicted))
+    result = harness.run(make_request(tmp_path, access=access, session_id="conflict"))
+    assert result.status is Status.OK, result.error
+    prompt = fake.run_events()[0]["stdin"]
+    assert "TASK_MARKER" in prompt
+    assert "conflict markers remain in" in prompt and "tests/[REDACTED].py" in prompt
+    assert "(no changed files)" not in prompt and secret not in prompt
+
+
 def test_long_state_dir_uses_runtime_dir_or_tempfile_for_private_temp_dir(
     tmp_path, monkeypatch,
 ):
@@ -1828,11 +1850,104 @@ def test_non_success_result_subtype_is_failed(tmp_path):
     fake = FakeClaude(tmp_path)
     deps, _, _ = make_deps(tmp_path)
     harness = make_harness(tmp_path, fake, deps)
-    fake.set_run(success_spec(subtype="error_max_turns"))
+    fake.set_run(success_spec(subtype="error_during_execution"))
     result = harness.run(make_request(tmp_path, session_id="subtype-fail"))
     assert result.status is Status.FAILED
     assert result.output is None
-    assert result.error and "error_max_turns" in result.error
+    assert result.error and "error_during_execution" in result.error
+
+
+@pytest.mark.parametrize("access", [Access.READ, Access.VERIFY, Access.WRITE])
+def test_max_turns_marks_session_and_resume_prompt_has_handoff(tmp_path, access):
+    fake = FakeClaude(tmp_path)
+    deps, state, _ = make_deps(tmp_path)
+    harness = make_harness(tmp_path, fake, deps)
+    session_id = f"max-turns-{access.value}"
+    request = make_request(
+        tmp_path,
+        access=access,
+        role="build" if access is Access.WRITE else "lead",
+        session_id=session_id,
+    )
+    fake.set_run(error_spec(
+        text="Reached max turns (7)", subtype="error_max_turns", num_turns=7,
+    ))
+    first = harness.run(request)
+    assert first.status is Status.TURNS
+    assert first.output is None
+    assert "max turns" in (first.error or "")
+    session_file = state / "sessions" / f"{session_id}.json"
+    stored = json.loads(session_file.read_text(encoding="utf-8"))
+    assert stored["state"] == "running"
+    assert stored["result"] is None
+    assert stored["turns_exhausted"] is True
+
+    fake.set_run(success_spec())
+    second = harness.run(make_request(
+        tmp_path, access=access, role=request.role, session_id=session_id,
+    ))
+    assert second.status is Status.OK
+    events = fake.run_events()
+    assert len(events) == 2
+    prompt = events[1]["stdin"]
+    assert "a previous run of this same session was interrupted" in prompt
+    assert "the previous attempt hit the turn limit; be more selective" in prompt
+    assert "check git_diff first" in prompt
+    assert "do not redo finished work" in prompt
+    final = json.loads(session_file.read_text(encoding="utf-8"))
+    assert final["state"] == "finished"
+    assert final["result"]["status"] == "ok"
+    assert "turns_exhausted" not in final
+
+
+def test_max_turns_continuation_accumulates_process_usage(tmp_path):
+    fake = FakeClaude(tmp_path)
+    deps, state, _ = make_deps(tmp_path)
+    harness = make_harness(tmp_path, fake, deps)
+    session_id = "usage-turns"
+    request = make_request(tmp_path, session_id=session_id)
+    fake.set_run(error_spec(
+        text="Reached max turns (7)",
+        subtype="error_max_turns",
+        num_turns=7,
+        usage={
+            "input_tokens": 100,
+            "cache_creation_input_tokens": 20,
+            "cache_read_input_tokens": 30,
+            "output_tokens": 40,
+        },
+    ))
+    first = harness.run(request)
+    assert first.status is Status.TURNS
+    assert first.usage == Usage(
+        input_tokens=120, output_tokens=40, cache_read_tokens=30,
+    )
+    session_file = state / "sessions" / f"{session_id}.json"
+    stalled = json.loads(session_file.read_text(encoding="utf-8"))
+    assert stalled["usage"] == {
+        "input_tokens": 120,
+        "output_tokens": 40,
+        "cache_read_tokens": 30,
+    }
+
+    fake.set_run(success_spec(usage={
+        "input_tokens": 5,
+        "cache_creation_input_tokens": 7,
+        "cache_read_input_tokens": 11,
+        "output_tokens": 13,
+    }))
+    second = harness.run(request)
+    assert second.status is Status.OK
+    assert second.usage == Usage(
+        input_tokens=132, output_tokens=53, cache_read_tokens=41,
+    )
+    stored = json.loads(session_file.read_text(encoding="utf-8"))
+    assert stored["state"] == "finished"
+    assert stored["result"]["usage"] == {
+        "input_tokens": 132,
+        "output_tokens": 53,
+        "cache_read_tokens": 41,
+    }
 
 
 def test_old_finished_session_without_state_is_loaded(tmp_path):
@@ -2193,3 +2308,26 @@ def test_l4_notes_and_error_excerpt_redact_before_cut(tmp_path):
     assert failed.error
     assert secret[:10] not in failed.error
     assert "[REDACTED]" in failed.error
+
+
+def test_a_run_that_needs_a_person_is_stopped_while_claude_works(tmp_path):
+    from factory_graph.contracts import Advice, CommandResult
+
+    class Watch:
+        def command(self, request, command, recent, run):
+            return CommandResult(-9, ""), Advice(decision="ask", summary="Install the packages first")
+
+        def idle(self, request, done):
+            return None
+
+    spec = success_spec()
+    spec["mcp_calls"] = [{"name": "run_command", "arguments": {"command": "pnpm test"}}]
+    spec["sleep_after"] = 30
+    fake = FakeClaude(tmp_path, run=spec)
+    deps, _, _ = make_deps(tmp_path)
+    harness = make_harness(tmp_path, fake, dataclasses.replace(deps, watch=Watch()))
+    started = time.monotonic()
+    result = harness.run(make_request(tmp_path, session_id="stop", access=Access.WRITE, timeout_s=25))
+    assert time.monotonic() - started < 20
+    assert result.status is Status.FAILED
+    assert "Install the packages first" in result.error

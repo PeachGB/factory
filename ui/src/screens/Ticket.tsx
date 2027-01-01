@@ -3,7 +3,7 @@ import { call, useAction, useQuery } from "../api/client";
 import type { Project, Run, Ticket as TicketDoc } from "../api/types.gen";
 import { getReturnPoint, setReturnPoint, takeReturnPoint } from "../app/place";
 import { usePipelineState } from "../app/shared";
-import { go } from "../app/route";
+import { format, go } from "../app/route";
 import { AgentPanel, PiecePanel } from "../pipeline/AgentPanel";
 import { Stages } from "../pipeline/Stages";
 import { currentRuns, slotStates, type Slot } from "../pipeline/layout";
@@ -16,6 +16,7 @@ import { BranchMergeCard } from "./BranchMerge";
 import { TicketRequests } from "./Requests";
 import { DiffView } from "./ticket/Diff";
 import { NeedsYou } from "./ticket/NeedsYou";
+import { Repairs } from "./ticket/Repairs";
 import { RunView } from "./ticket/RunView";
 import { UsageView } from "./ticket/UsageView";
 
@@ -32,7 +33,14 @@ export function Ticket({ project, id }: { project: Project; id: string }) {
 function Live({ project, ticket, runs, cursor, reload }: { project: Project; ticket: TicketDoc; runs: Run[]; cursor: number; reload: () => void }) {
   const { t, ticketState, backendText, ago, priorityName, templateName, pieceName, ticketTitle } = useText();
   const manual = project.doc.mode === "manual";
-  const { pipeline, error: pipelineError, reload: reloadPipeline } = usePipelineState(ticket.pipeline ? { hash: ticket.pipeline.hash } : { id: ticket.kind === "merge" ? project.doc.devops_pipeline : ticket.kind === "research" ? project.doc.research_pipeline : project.doc.pipeline }, manual || ticket.question?.kind === "approval");
+  const { pipeline, error: pipelineError, reload: reloadPipeline } = usePipelineState(
+    ticket.pipeline ? { hash: ticket.pipeline.hash } : {
+      id: ticket.phase === "subdivide"
+        ? project.doc.subdivide_pipeline ?? "subdivide"
+        : ticket.kind === "merge" ? project.doc.devops_pipeline : ticket.kind === "research" ? project.doc.research_pipeline : ticket.kind === "plan" ? "plan" : project.doc.pipeline,
+    },
+    manual || ticket.question?.kind === "approval",
+  );
   const current = useMemo(() => currentRuns(ticket, runs), [runs, ticket.generation]);
   const [boot] = useState<TicketView>(() => {
     let view = ticketViews.get(ticket.id) ?? { picked: null, open: false, tab: "activity" as Tab, scroll: 0 };
@@ -54,6 +62,7 @@ function Live({ project, ticket, runs, cursor, reload }: { project: Project; tic
   const panelOpen = open && !!slot;
   const states = pipeline ? slotStates(pipeline.stages, ticket, current) : {};
   const state = ticketState(ticket, manual);
+  const subdivideReason = splitReason(ticket.result);
   const branchQuery = useQuery("branch_merge.get", ticket.kind === "merge" ? { ticket_id: ticket.id } : null, (e) => e.ticket_id === ticket.id || e.kind === "merge");
   const branchMerge = branchQuery.data?.merge ?? null;
   const branchKnown = ticket.kind !== "merge" || branchQuery.data !== undefined || branchQuery.error !== null;
@@ -157,15 +166,30 @@ function Live({ project, ticket, runs, cursor, reload }: { project: Project; tic
           <span>{ticket.kind === "merge" ? "merge" : templateName(ticket.template)}{t("homePriority", { priority: priorityName(ticket.priority) })}, {t("ticketCreatedAt", { ago: ago(ticket.created_at) })}</span>
           <span className="mono selectable">{ticket.id}</span>
         </p>
+        {ticket.parent_id && (
+          <p className="small muted">
+            <a href={format({ at: "ticket", project: project.doc.id, ticket: ticket.parent_id })}>
+              {t("ticketOrigin", { id: ticket.parent_id })}
+            </a>
+          </p>
+        )}
       </header>
       {ticket.state === "failed"
         ? <div className="notice notice-bad"><Icon name="cross" /><span className="grow wrap-anywhere selectable">{backendText(ticket.error || t("ticketFallbackError"))}</span></div>
         : ticket.error && <div className="notice notice-bad"><Icon name="warn" /><span className="grow wrap-anywhere selectable">{backendText(ticket.error)}</span></div>}
       {ticket.state === "queued" && ticket.not_before && new Date(ticket.not_before) > new Date() && <div className="notice"><Icon name="clock" /><span className="grow">{t("ticketNoModelNotice", { when: ago(ticket.not_before) })}</span></div>}
-      {ticket.state === "done" && branchKnown && !branchMerge && <Done ticket={ticket} project={project} />}
+      {ticket.state === "queued" && ticket.waits_for && <div className="notice"><Icon name="clock" /><span className="grow wrap-anywhere">{t("ticketWaitsFor")} <a href={format({ at: "ticket", project: project.doc.id, ticket: ticket.waits_for.id })}>{visible(ticket.waits_for.title)}</a></span></div>}
+      {(ticket.state === "queued" || ticket.state === "running") && ticket.phase === "subdivide" && (
+        <div className="notice" role="status">
+          <Icon name="pipe" />
+          <span className="grow wrap-anywhere">{subdivideReason ? t("ticketSubdivideNotice", { reason: visible(subdivideReason) }) : t("ticketSubdivideNoticeNoReason")}</span>
+        </div>
+      )}
+      {(ticket.state === "done" || ticket.state === "split") && branchKnown && !branchMerge && <Done ticket={ticket} project={project} />}
       {ticket.changes.filter((c) => c.state === "pending").map((c) => <div className="notice" key={c.id}><Icon name="edit" /><span className="grow wrap-anywhere">{t("ticketPendingChange", { text: c.text })}</span></div>)}
       <TicketRequests project={project} ticket={ticket} />
       {ticket.state === "needs_you" && ticket.question && <NeedsYou ticket={ticket} project={project} runs={current} slot={slots.find((s) => s.id === ticket.question!.context.node)} onDiff={() => setTab("diff")} />}
+      <Repairs ticket={ticket} />
       {branchMerge && <BranchMergeCard project={project} merge={branchMerge} ticketState={ticket.state} reload={refresh} />}
       {ticket.state === "running" && (ticket.stage === "precheck" || ticket.stage === "diagnose") && <div className="notice" role="status"><Icon name="clock" /><span className="grow">{ticket.stage === "precheck" ? t("runningPrecheck") : t("runningDiagnose")}</span></div>}
       {pipelineError && <ErrorNote error={pipelineError} retry={reloadPipeline} />}
@@ -235,9 +259,52 @@ function Request({ ticket, runs }: { ticket: TicketDoc; runs: Run[] }) {
   );
 }
 
-function Done({ ticket, project }: { ticket: TicketDoc; project: Project }) {
+export type SplitChild = { id: string; title: string };
+
+export function splitChildren(result: Record<string, unknown> | null | undefined): SplitChild[] {
+  if (!result || !Array.isArray(result.children)) return [];
+  return result.children.flatMap((child) => {
+    if (!child || typeof child !== "object") return [];
+    const raw = child as Record<string, unknown>;
+    if (typeof raw.id !== "string" || !raw.id) return [];
+    return [{ id: raw.id, title: typeof raw.title === "string" ? raw.title : raw.id }];
+  });
+}
+
+export function splitReason(result: Record<string, unknown> | null | undefined): string | null {
+  if (!result || typeof result.reason !== "string" || !result.reason) return null;
+  return result.reason;
+}
+
+export function Done({ ticket, project }: { ticket: TicketDoc; project: Project }) {
   const { t } = useText();
   const sha = typeof ticket.result?.sha === "string" ? ticket.result.sha : null;
+  if (ticket.state === "split") {
+    const reason = splitReason(ticket.result);
+    const children = splitChildren(ticket.result);
+    return (
+      <div className="notice notice-ok">
+        <Icon name="pipe" />
+        <div className="grow stack" style={{ gap: 4 }}>
+          <span className="grow wrap-anywhere">{t(ticket.kind === "plan" ? "ticketPlanDone" : "ticketSplitDone", { n: children.length })}</span>
+          {reason && <span className="small wrap-anywhere">{t("ticketSplitReason", { reason: visible(reason) })}</span>}
+          {children.length > 0 && (
+            <ul className="bullets" aria-label={t("ticketSplitChildren")}>
+              {children.map((child) => (
+                <li key={child.id}>
+                  <a
+                    href={format({ at: "ticket", project: project.doc.id, ticket: child.id })}
+                    onClick={(e) => { e.preventDefault(); go({ at: "ticket", project: project.doc.id, ticket: child.id }); }}
+                  >{visible(child.title)}</a>{" "}
+                  <code className="small muted selectable">{child.id}</code>
+                </li>
+              ))}
+            </ul>
+          )}
+        </div>
+      </div>
+    );
+  }
   if (ticket.kind === "research") return <div className="notice notice-ok"><Icon name="check" /><span className="grow">{t("ticketResearchDone")}</span></div>;
   if (ticket.kind === "merge") return <div className="notice notice-ok"><Icon name="check" /><span className="grow">{t("ticketMergeDonePrefix")}{sha && <> (<code className="selectable">{sha.slice(0, 10)}</code>)</>}{t("ticketMergeDoneSuffix")}</span><Button small onClick={() => go({ at: "merge", project: project.doc.id })}>{t("ticketSeeMerge")}</Button></div>;
   if (!sha) return <div className="notice notice-ok"><Icon name="check" /><span className="grow">{t("ticketAlreadyDone")}</span></div>;
@@ -276,7 +343,7 @@ function Priority({ ticket, reload }: { ticket: TicketDoc; reload: () => void })
 
 /** A change requested now becomes a new ticket when the target already finished or is integrating. */
 export function late(ticket: Pick<TicketDoc, "state" | "stage">): boolean {
-  return ticket.state === "done" || ["commit", "sync", "integrate"].includes(ticket.stage ?? "");
+  return ticket.state === "done" || ticket.state === "split" || ["commit", "sync", "integrate"].includes(ticket.stage ?? "");
 }
 
 function ChangeDialog({ ticket, onClose }: { ticket: TicketDoc; onClose: () => void }) {
@@ -295,7 +362,7 @@ function ChangeDialog({ ticket, onClose }: { ticket: TicketDoc; onClose: () => v
   return (
     <Dialog title={t("ticketRequestChangeTitle")} onClose={onClose} footer={<><Button onClick={onClose}>{t("back")}</Button><Button kind="primary" disabled={!text.trim()} busy={act.busy} onClick={send}>{t("ticketRequestSubmit")}</Button></>}>
       <TextArea label={t("ticketRequestChangeLabel")} autoFocus value={text} maxLength={20000} onChange={(e) => setText(e.target.value)} />
-      {isLate ? <p className="well">{ticket.state === "done" ? t("ticketRequestDoneLate") : t("ticketRequestIntegratingLate")}</p>
+      {isLate ? <p className="well">{ticket.state === "done" || ticket.state === "split" ? t("ticketRequestDoneLate") : t("ticketRequestIntegratingLate")}</p>
         : ticket.state === "needs_you" ? <p className="well">{t("ticketRequestWaiting")}</p>
         : running && <div className="stack" style={{ gap: 6 }}>
           <span className="field-label">{t("ticketRequestWhenLabel")}</span>

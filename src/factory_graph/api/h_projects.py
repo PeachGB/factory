@@ -1,12 +1,15 @@
 """Handlers of section 3.5."""
 from __future__ import annotations
 
+import os
+import sqlite3
 from collections import Counter
 from typing import Any
 
 from .. import rescue
+from ..contracts import WorkspaceError
 from ..external import ExternalStore
-from ..projects import StoredProject
+from ..projects import RepoError, StoredProject, failure_detail
 from . import schema as s
 from .server import RequestContext, RpcError, handler
 
@@ -81,6 +84,36 @@ def add(ctx: RequestContext, params: s.ProjectAddParams) -> Any:
         raise
     ctx.context.queue.adopt(stored.doc.repo, stored.doc.id)
     _event(ctx, stored.doc.id, "added")
+    ctx.context.scheduler.kick()
+    return view(ctx, stored)
+
+
+@handler("project.create")
+def create(ctx: RequestContext, params: s.ProjectCreateParams) -> Any:
+    stored, new = ctx.context.projects.create(
+        location=params.location, folder=params.folder, name=params.name,
+        mode=params.mode, target_branch=params.target_branch, checks=params.checks,
+    )
+    integration = ctx.context.integration
+    worktree = integration.path(stored.doc.id)
+    had_folder = os.path.lexists(worktree)
+    had_gitfile = os.path.lexists(worktree / ".git")
+    try:
+        integration.refresh(stored.doc)
+        ctx.context.queue.adopt(stored.doc.repo, stored.doc.id)
+        _event(ctx, stored.doc.id, "added")
+    except BaseException as exc:
+        # The worktree first, while its repository still exists.
+        integration.discard_new(stored.doc.id, new.path, had_folder=had_folder, had_gitfile=had_gitfile)
+        try:
+            ctx.context.projects.discard(stored.doc.id)
+        except Exception:
+            pass
+        new.undo()
+        if isinstance(exc, (OSError, WorkspaceError, sqlite3.Error)):
+            detail = failure_detail(exc)
+            raise RepoError("create_failed", f"could not create the project: {detail}", detail=detail) from exc
+        raise
     ctx.context.scheduler.kick()
     return view(ctx, stored)
 

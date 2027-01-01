@@ -23,6 +23,7 @@ from factory_graph.api.client import RpcClient
 from factory_graph.api.server import RpcError, RpcServer
 from factory_graph.core import Core
 from factory_graph.gitflow import GitWorkspace
+from factory_graph.integration import ProjectGit
 from factory_graph.keys import EnvFileStore, KeyRing, KeyStoreError
 from factory_graph.mergeflow import MergeDesk, MergeWorkspace
 from factory_graph.proc import ProcResult
@@ -428,17 +429,18 @@ def test_merge_apply_real_rebase_in_progress_refused_through_api(
         _git(repo, "rebase", "--abort", check=False)
 
 
-def test_merge_apply_dirty_reports_files_and_clean_apply_recovers(
+def test_merge_apply_keeps_uncommitted_changes_and_stops_on_the_same_lines(
     api: Api, tmp_path: Path,
 ) -> None:
     repo = _new_repo(tmp_path / "web")
-    pid, merge = api.ready(repo)
+    pid = api.add(repo)["doc"]["id"]
+    api.land(repo, lambda w: (w / "README.md").write_text("from the ticket\n", encoding="utf-8"))
+    merge = api.call("merge.prepare", project_id=pid)
     (repo / "README.md").write_text("uncommitted\n", encoding="utf-8")
     status = api.call("merge.status", project_id=pid)
     blocked = status["current"]["blocked"]
     assert blocked["reason"] == "dirty" and blocked["files"] == ["README.md"]
     assert blocked["path"] == str(repo)
-    assert blocked["command"] == f"git -C {repo} merge --ff-only {merge['merge_sha']}"
     kind, data = api.error(
         "merge.apply", ticket_id=merge["ticket_id"], merge_sha=merge["merge_sha"],
     )
@@ -446,10 +448,15 @@ def test_merge_apply_dirty_reports_files_and_clean_apply_recovers(
     assert data["files"] == ["README.md"] and data["path"] == str(repo)
     assert (repo / "README.md").read_text(encoding="utf-8") == "uncommitted\n"
     _git(repo, "checkout", "--", "README.md")
+    (repo / "user.txt").write_text("mine\n", encoding="utf-8")
+    _git(repo, "add", "user.txt")
+    current = api.call("merge.status", project_id=pid)["current"]
+    assert current["blocked"] is None and current["kept"] == 1
     applied = api.call(
         "merge.apply", ticket_id=merge["ticket_id"], merge_sha=merge["merge_sha"],
     )
     assert applied["state"] == "merged"
+    assert _git(repo, "status", "--porcelain").stdout == "A  user.txt\n"
 
 
 def test_merge_apply_untracked_reports_files_and_recovery(
@@ -1289,7 +1296,8 @@ def test_project_remove_refuses_running_ticket_and_removes_worktree_through_api(
 def test_pipeline_agent_and_skill_handlers_through_api(api: Api) -> None:
     listing = api.call("pipeline.list")
     assert any(item["id"] == "classic" for item in listing["pipelines"])
-    assert set(listing["defaults"]) == {"work", "research", "merge"}
+    assert any(item["id"] == "subdivide" for item in listing["pipelines"])
+    assert set(listing["defaults"]) == {"work", "research", "merge", "subdivide"}
     classic = api.call("pipeline.get", id="classic")
     assert classic["builtin"] is True and classic["doc"]["id"] == "classic"
     assert "lead" in classic["agents"]
@@ -1325,6 +1333,22 @@ def test_pipeline_agent_and_skill_handlers_through_api(api: Api) -> None:
     assert caught.value.kind == "IN_USE"
     assert "default_pipelines.work" in caught.value.data["by"]
     assert api.call("pipeline.set_default", kind="work", id="default") == {}
+    subdivide = copy.deepcopy(api.call("pipeline.get", id="subdivide")["doc"])
+    subdivide["id"] = "mine-split"
+    subdivide["name"] = "Mine Split"
+    api.call("pipeline.save", doc=subdivide, base_hash=None)
+    assert api.call("pipeline.set_default", kind="subdivide", id="mine-split") == {}
+    assert api.call("settings.get")["values"]["default_pipelines"]["subdivide"] == "mine-split"
+    with pytest.raises(RpcError) as caught:
+        api.call("pipeline.set_default", kind="work", id="mine-split")
+    assert caught.value.kind == "INVALID_DOCUMENT"
+    assert caught.value.data["issues"][0]["code"] == "kind"
+    with pytest.raises(RpcError) as caught:
+        api.call("pipeline.delete", id="mine-split")
+    assert caught.value.kind == "IN_USE"
+    assert "default_pipelines.subdivide" in caught.value.data["by"]
+    assert api.call("pipeline.set_default", kind="subdivide", id="subdivide") == {}
+    assert api.call("pipeline.delete", id="mine-split") == {}
     other = _pipeline(api, "other")
     api.call("pipeline.save", doc=other, base_hash=None)
     assert api.call("pipeline.delete", id="other") == {}
@@ -1489,9 +1513,107 @@ def test_project_probe_and_add_expand_tilde(api: Api) -> None:
     assert kind == "REPO" and data["reason"] == "not_git"
 
 
+def test_split_ticket_round_trips_phase_and_change_creates_new_ticket(
+    api: Api, tmp_path: Path,
+) -> None:
+    repo = _new_repo(tmp_path / "split")
+    pid = api.add(repo)["doc"]["id"]
+    ticket = api.queue.add("Partir el trabajo", project_id=pid, repo=str(repo), start="auto")
+
+    with api.queue.claim(ticket.id) as claim:
+        claim.request_split("abarca dos entregables independientes")
+    queued = api.call("ticket.get", id=ticket.id)["ticket"]
+    assert queued["state"] == "queued" and queued["phase"] == "subdivide"
+    assert queued["result"] == {
+        "status": "split_requested", "reason": "abarca dos entregables independientes",
+    }
+    children = [
+        {"id": api.queue.add_subticket(ticket.id, "split:s#0", "Parte 1", "detalle 1"), "title": "Parte 1"},
+        {"id": api.queue.add_subticket(ticket.id, "split:s#1", "Parte 2", "detalle 2"), "title": "Parte 2"},
+    ]
+    with api.queue.claim(ticket.id) as claim:
+        claim.split({
+            "status": "split", "reason": "abarca dos entregables independientes", "children": children,
+        })
+
+    got = api.call("ticket.get", id=ticket.id)["ticket"]
+    assert got["state"] == "split" and got["phase"] == "subdivide"
+    assert got["result"]["children"] == children
+    listed = api.call("ticket.list", project_id=pid, states=["split"], limit=10)["tickets"]
+    assert [item["id"] for item in listed] == [ticket.id]
+    assert listed[0]["state"] == "split" and listed[0]["phase"] == "subdivide"
+
+    changed = api.call("ticket.change", id=ticket.id, text="Agregar otra cosa", now=False)
+    assert changed["predicted"] == "new_ticket"
+    assert changed["ticket_id"] != ticket.id
+    assert changed["change"]["state"] == "moved"
+    assert changed["change"]["effect"] == "new_ticket"
+    assert changed["change"]["new_ticket_id"] == changed["ticket_id"]
+    fresh = api.call("ticket.get", id=changed["ticket_id"])["ticket"]
+    assert fresh["parent_id"] == ticket.id
+    assert fresh["state"] == "queued" and fresh["phase"] == "work"
+
+
 def test_language_setting_round_trip_through_api(api: Api) -> None:
     assert api.call("language.get")["language"] in ("es", "en")
     assert api.call("language.set", language="en") == {"language": "en"}
     assert api.call("language.get")["language"] == "en"
     assert api.call("language.set", language="es") == {"language": "es"}
     assert api.call("language.get")["language"] == "es"
+
+
+def test_project_create_through_api(api: Api) -> None:
+    created = api.call("project.create", location="~", folder="new-app", name="New App", checks=["true"])
+    doc = created["doc"]
+    repo = api.home / "new-app"
+    assert Path(doc["repo"]) == repo.resolve() and doc["id"] == "new-app" and doc["checks"] == ["true"]
+    assert (doc["mode"], doc["target_branch"]) == ("manual", "main")
+    assert [p["doc"]["id"] for p in api.call("project.list")["projects"]] == ["new-app"]
+    worktree = api.state / "integration" / "new-app"
+    assert (worktree / ".git").is_file() and api.kicks == 1
+    kind, data = api.error("project.create", location="~", folder="new-app", name="Again")
+    assert kind == "REPO" and data["reason"] == "duplicate"
+
+
+@pytest.mark.parametrize("existing", [False, True])
+def test_project_create_failing_after_the_document_leaves_nothing(api: Api, existing: bool) -> None:
+    repo = api.home / "new-app"
+    if existing:
+        repo.mkdir()
+    foreign = api.state / "integration" / "new-app"
+    foreign.mkdir(parents=True)
+    (foreign / "theirs.txt").write_text("keep\n", encoding="utf-8")
+    params = {"location": str(api.home), "folder": "new-app", "name": "New App"}
+
+    kind, data = api.error("project.create", **params)
+    assert kind == "REPO" and data["reason"] == "create_failed" and str(foreign) in data["detail"]
+    assert [p.name for p in foreign.iterdir()] == ["theirs.txt"]
+    assert (foreign / "theirs.txt").read_text(encoding="utf-8") == "keep\n"
+    assert api.call("project.list")["projects"] == []
+    assert not (api.config_dir / "removed" / "new-app").exists()
+    assert repo.exists() is existing and (not existing or list(repo.iterdir()) == [])
+
+    (foreign / "theirs.txt").unlink()
+    foreign.rmdir()
+    assert api.call("project.create", **params)["doc"]["id"] == "new-app"
+
+
+@pytest.mark.parametrize("failing", ["adopt", "checkout"])
+def test_project_create_failing_late_removes_its_worktree(
+    api: Api, monkeypatch: pytest.MonkeyPatch, failing: str,
+) -> None:
+    def broken(*_args: Any, **_kwargs: Any) -> None:
+        raise OSError(5, "Input/output error")
+
+    params = {"location": str(api.home), "folder": "new-app", "name": "New App"}
+    with monkeypatch.context() as patch:
+        if failing == "adopt":
+            patch.setattr(api.queue, "adopt", broken)
+        else:       # the worktree is registered and its checkout fails
+            patch.setattr(ProjectGit, "_reset_worktree_to_head", broken)
+        kind, data = api.error("project.create", **params)
+    assert kind == "REPO" and data["reason"] == "create_failed" and "Input/output" in data["detail"]
+    assert not (api.home / "new-app").exists()
+    assert not (api.state / "integration" / "new-app").exists()
+    assert api.call("project.list")["projects"] == []
+    assert api.call("project.create", **params)["doc"]["id"] == "new-app"

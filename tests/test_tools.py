@@ -111,6 +111,14 @@ def test_specs_match_access_and_exactly_one_finishing_tool(tmp_path):
     plan_box = create_toolbox(_request(worktree, access=Access.READ, output=Output.PLAN), deps)
     assert _names(plan_box, Access.READ, Output.PLAN)[-1] == "submit_plan"
 
+    split_box = create_toolbox(_request(worktree, access=Access.READ, output=Output.SPLIT), deps)
+    split_names = _names(split_box, Access.READ, Output.SPLIT)
+    assert split_names == ["read_file", "list_dir", "search", "git_diff", "submit_split"]
+    assert [s.name for s in split_box.specs(Access.READ, Output.SPLIT) if s.finishing] == [
+        "submit_split"
+    ]
+    assert "subtickets" in split_box.specs(Access.READ, Output.SPLIT)[-1].input_schema["properties"]
+
 
 def test_read_role_cannot_call_write_or_command_tools(tmp_path):
     worktree = tmp_path / "wt"
@@ -247,6 +255,18 @@ def test_finishing_tools_validate_strict_pydantic_and_return_data(tmp_path):
     assert plan_box.call("submit_plan", {
         "summary": "plan", "acceptance_criteria": [], "roles": ["qa"],
         "build_task": "do it", "commit_message": "do it",
+    }).is_error is True
+
+    split_box = create_toolbox(_request(worktree, access=Access.READ, output=Output.SPLIT), deps)
+    split = split_box.call("submit_split", {
+        "reason": "many independent deliverables",
+        "subtickets": [{
+            "title": "first", "details": "standalone task", "acceptance": ["works"],
+        }],
+    })
+    assert split.is_error is False and split.finished["reason"] == "many independent deliverables"
+    assert split_box.call("submit_split", {
+        "reason": "big", "subtickets": [{"title": "x", "details": "y", "acceptance": []}],
     }).is_error is True
 
 
@@ -621,3 +641,55 @@ def test_app_read_rejects_bad_arguments_and_scrubs_errors(tmp_path):
     assert "SECRET-ERR-TOKEN" not in outcome.text
     assert str(tmp_path) not in outcome.text
     assert calls == [{"what": "ticket", "id": "t-00000001"}]
+
+
+def test_the_tree_is_recorded_between_the_calls_that_can_write(tmp_path, monkeypatch):
+    from dataclasses import replace
+    from factory_graph.harness import tools
+
+    now = [100.0]
+    monkeypatch.setattr(tools.time, "monotonic", lambda: now[0])
+    worktree = tmp_path / "wt"
+    worktree.mkdir()
+    seen, running = [], []
+
+    class Checks(FakeChecks):
+        def run(self, *args):
+            running.append(len(trees))
+            return super().run(*args)
+
+    trees = []
+
+    def tree(cwd):
+        trees.append(Path(cwd))
+        return f"tree-{len(trees)}"
+
+    deps = replace(
+        _deps(tmp_path, checks=Checks()), tree=tree,
+        progress=lambda e: seen.append(e.data["tree"]) if e.kind == "tree" else None,
+    )
+    box = create_toolbox(_request(worktree, access=Access.WRITE), deps)
+    box.call("list_dir", {})
+    assert seen == []
+    box.call("write_file", {"path": "a", "content": "a"})
+    assert seen == ["tree-1"]
+    box.call("write_file", {"path": "b", "content": "b"})       # too soon after the last one
+    assert seen == ["tree-1"]
+    now[0] += 6
+    box.call("run_command", {"command": "make test"})
+    assert running == [2]                                       # before the command, not while it runs
+    assert seen == ["tree-1", "tree-2"]
+
+    trees.clear()
+    reader = create_toolbox(_request(worktree, access=Access.VERIFY), deps)
+    reader.call("run_command", {"command": "make test"})
+    assert trees == []
+
+
+def test_a_command_stopped_at_its_limit_says_what_to_do_next(tmp_path):
+    worktree = tmp_path / "wt"
+    worktree.mkdir()
+    checks = FakeChecks(CommandResult(exit_code=None, output="half", timed_out=True))
+    box = create_toolbox(_request(worktree, access=Access.WRITE), _deps(tmp_path, checks=checks))
+    outcome = box.call("run_command", {"command": "make test"})
+    assert outcome.is_error and "run a smaller part" in outcome.text and "half" in outcome.text

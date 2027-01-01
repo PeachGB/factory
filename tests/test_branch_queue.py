@@ -73,7 +73,7 @@ def test_old_v1_database_gains_branch_merges_table_and_reopens(tmp_path: Path) -
     for _ in range(2):
         conn = db.open(path)
         try:
-            assert conn.execute("PRAGMA user_version").fetchone()[0] == 1
+            assert conn.execute("PRAGMA user_version").fetchone()[0] == db.SCHEMA_VERSION
             columns = [
                 str(row[1])
                 for row in conn.execute("PRAGMA table_info(branch_merges)")

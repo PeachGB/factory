@@ -65,13 +65,34 @@ const es = {
   inboxWaitMany: "tickets te esperan",
   inboxMeta: "{project}, {state} desde {ago}",
   welcomeTitle: "Agregá tu primer proyecto",
-  welcomeBody: "Elegí un repositorio git. La factory trabaja en una copia aparte: tu carpeta no se toca hasta que vos aceptes un merge.",
+  welcomeBody: "Elegí un repositorio git o creá un proyecto nuevo. La factory trabaja en una copia aparte: tu carpeta no se toca hasta que vos aceptes un merge.",
   addProject: "Agregar proyecto",
   projectGoneTitle: "Este proyecto ya no está",
   seeOthers: "Ver los demás",
   // add project
   modeHelpManual: "Vos arrancás cada ticket, probás el resultado y das el OK antes de integrarlo.",
   modeHelpAuto: "Los tickets arrancan solos, uno detrás de otro, y se integran cuando pasan los checks y las revisiones.",
+  onStopLabel: "Cuando un ticket se traba",
+  onStopAsk: "Preguntarme",
+  onStopFix: "Arreglarlo solo",
+  onStopHelpAsk: "Un agente busca el motivo y espera a que aceptes el arreglo.",
+  onStopHelpFix: "Un agente busca el motivo y la fábrica lo arregla sin esperarte. Igual te pregunta si hace falta una decisión tuya, cambiar los checks, dar acceso a una carpeta o instalar un paquete nuevo.",
+  repairsOne: "Se trabó una vez y se arregló solo",
+  repairsMany: "Se trabó {n} veces y siguió solo",
+  repairDid: "Qué hizo la fábrica:",
+  repairGuidance: "le dio al agente instrucciones más concretas",
+  repairTimeout: "le dio más tiempo a los checks",
+  repairPrepare: "instaló los paquetes del proyecto",
+  repairClose: "cerró el ticket, porque ya estaba hecho",
+  repairRetry: "lo intentó otra vez",
+  repairStronger: "siguió con un modelo más fuerte",
+  repairSplit: "pidió dividir el ticket en partes más chicas",
+  repairFailed: "no pudo aplicar el arreglo",
+  asksPerson: "Te pregunto porque esto solo lo podés decidir vos.",
+  asksPermission: "Te pregunto porque el arreglo necesita tu permiso.",
+  asksBudget: "Te pregunto porque el ticket ya gastó el máximo que puede usar solo.",
+  asksTries: "Te pregunto porque los arreglos automáticos no alcanzaron.",
+  asksNothing: "Te pregunto porque ningún agente encontró un arreglo seguro.",
   repoFolderLabel: "Carpeta del repositorio",
   repoFolderPlaceholder: "~/proyectos/mi-app",
   repoFolderHint: "Podés usar ~ para tu carpeta personal o una ruta absoluta.",
@@ -86,6 +107,21 @@ const es = {
   yourBranch: "Tu rama",
   yourBranchHint: "Acá llega el trabajo cuando aceptás un merge.",
   chooseBranch: "Elegí una rama",
+  addKindLabel: "Qué agregar",
+  addExisting: "Repositorio existente",
+  addNew: "Proyecto nuevo",
+  newLocationLabel: "Ubicación",
+  newLocationPlaceholder: "~/proyectos",
+  newLocationHint: "La carpeta donde se crea el proyecto. Tiene que existir.",
+  newFolderLabel: "Nombre de la carpeta",
+  newFolderHint: "Si ya existe, tiene que estar vacía.",
+  newPathPreview: "Se va a crear en {path}",
+  newBranchHint: "Se crea en el repositorio nuevo. Acá llega el trabajo cuando aceptás un merge.",
+  createProject: "Crear proyecto",
+  createAndPlan: "Crear y planificar",
+  newIdeaLabel: "¿Qué querés construir? (opcional)",
+  newIdeaHint: "Si lo contás, la fábrica arma la lista de tickets y te la muestra antes de crear ninguno.",
+  newPlanTitle: "Plan de {name}",
   checksLabel: "Checks",
   checksHintAdd: "Comandos que tienen que terminar bien antes de cada revisión, por ejemplo los tests. Corren aislados.",
   addCheck: "Agregar check",
@@ -156,6 +192,7 @@ const es = {
   pipelinesWork: "Para los tickets",
   pipelinesResearch: "Para investigar",
   pipelinesMerge: "Para los merges",
+  pipelinesSubdivide: "Subdivisión",
   pipelineBuiltin: "incluida",
   pipelineDefault: "por defecto",
   pipelineUnusable: "no se puede usar",
@@ -168,9 +205,11 @@ const es = {
   pipelineKindWork: "Tickets de trabajo",
   pipelineKindResearch: "Investigación",
   pipelineKindMerge: "Merges de ramas",
+  pipelineKindSubdivide: "Subdivisión",
   pipelineKindWorkHelp: "Planifica, construye, revisa e integra el trabajo de un ticket.",
   pipelineKindResearchHelp: "Investiga el repositorio y entrega un informe.",
   pipelineKindMergeHelp: "Une ramas, resuelve conflictos y revisa antes de integrar.",
+  pipelineKindSubdivideHelp: "Parte un ticket demasiado grande en subtickets.",
   pipelineStartFrom: "Empezar desde",
   pipelineBlank: "En blanco",
   newPipelineIdHintPre: "Se guarda como ",
@@ -202,6 +241,7 @@ const es = {
   aboutIntegrate: "Commitea lo aprobado y lo suma a la rama de integración. Es siempre el final.",
   aboutMerge: "Une la rama de integración con la tuya en una copia aparte.",
   aboutReport: "Entrega el informe. Es siempre el final.",
+  aboutSplit: "Carga los subtickets que armó el splitter. Es siempre el final.",
   aboutGroup: "Estos agentes trabajan a la vez. Si uno rechaza, el trabajo vuelve con todas las observaciones juntas.",
   agentLabel: "Agente",
   agentMissing: "{id} (ya no existe)",
@@ -236,6 +276,7 @@ const es = {
   pieceIntegrate: "Integrar",
   pieceMerge: "Unir ramas",
   pieceReport: "Informe",
+  pieceSplit: "Partir",
   pieceApprovalShort: "Tu OK",
   pieceQuestionShort: "Pregunta",
   pieceConditionShort: "Condición",
@@ -427,6 +468,12 @@ const es = {
   ticketResearchDone: "La investigación terminó. El informe está en la actividad de su última etapa.",
   ticketMergeDonePrefix: "El merge terminó",
   ticketMergeDoneSuffix: ". El resultado espera tu OK en la pantalla de merge.",
+  ticketSplitDone: "Se partió en {n} subtickets",
+  ticketSplitReason: "Motivo: {reason}",
+  ticketSplitChildren: "Subtickets",
+  ticketSubdivideNotice: "Se está partiendo en subtickets. Motivo: {reason}",
+  ticketSubdivideNoticeNoReason: "Se está partiendo en subtickets.",
+  ticketOrigin: "Viene del ticket {id}",
   ticketDonePrefix: "Quedó en",
   ticketSeeMerge: "Ver el merge",
   ticketStart: "Arrancar",
@@ -566,6 +613,13 @@ const es = {
   mergeReadySame: "Tu rama no tiene nada nuevo, así que no hay conflictos: es lo mismo que ya pasó los checks y las revisiones.",
   mergeReadyAcceptPre: " Al aceptar, ",
   mergeReadyAcceptPost: " avanza a este resultado. No se hace push.",
+  mergeKeepsOne: "Tenés {n} archivo con cambios sin commitear. Esos cambios se quedan en tu carpeta, sin commitear, arriba del resultado.",
+  mergeKeepsMany: "Tenés {n} archivos con cambios sin commitear. Esos cambios se quedan en tu carpeta, sin commitear, arriba del resultado.",
+  mergeJoin: "Que DevOps los una",
+  mergeJoinExplain: "DevOps une tus cambios con el merge en una copia. Tus archivos no se tocan hasta que aceptes el resultado, y tus cambios quedan sin commitear. Los modelos ven todos tus cambios en archivos que git sigue, no solo los de la lista.",
+  mergeJoinReady: "DevOps unió tus cambios sin commitear con el merge y revisó el resultado. Los checks del proyecto no corrieron, porque tus cambios pueden estar a medio hacer.",
+  mergeJoinTitle: "Unir tus cambios sin commitear con el merge en {target}",
+  mergeYourChanges: "tus cambios sin commitear",
   mergeBlockedDefault: "Ahora no se puede mergear.",
   mergeDoManual: "Hacerlo a mano",
   mergeApply: "Mergear a {branch}",
@@ -752,6 +806,7 @@ const es = {
   pipelinesForWork: "Para los tickets",
   pipelinesForResearch: "Para investigar",
   pipelinesForMerge: "Para los merges",
+  pipelinesForSubdivide: "Para subdividir",
   saveProjectSettings: "Guardar los ajustes",
   backWithoutSaving: "Volver sin guardar",
   removeProject: "Sacar el proyecto",
@@ -941,12 +996,35 @@ const es = {
   newTicketWhy: "¿Por qué?",
   newTicketResearchName: "Investigación",
   newTicketResearchAbout: "Una respuesta, sin tocar archivos",
+  newTicketPlanName: "Planificar app",
+  newTicketPlanAbout: "Describís una app o una parte grande, y la fábrica arma los tickets que la construyen",
+  newTicketPlanDescription: "¿Qué querés construir?",
+  newTicketPlanPlaceholder: "Una app para llevar las cuentas de una casa entre varias personas…",
+  newTicketPlanMust: "Qué tiene que poder hacer",
+  newTicketPlanMustPlaceholder: "Ver cuánto debe cada uno",
+  newTicketPlanMustAdd: "Agregar otra cosa",
+  newTicketPlanStack: "Tecnología",
+  newTicketPlanStackPlaceholder: "Si no decís nada, la elige la fábrica",
+  newTicketPlanScope: "Qué queda afuera",
+  pipelinesPlan: "Para planificar una app",
+  ticketWaitsFor: "Espera a que termine:",
+  ticketPlanDone: "El plan está en marcha: {n} tickets",
+  planTitle: "La lista de tickets está lista",
+  planHelp: "Todavía no se creó nada. Si la aceptás, los tickets corren en este orden y cada uno espera al anterior.",
+  planManual: "El proyecto está en modo manual: además te va a pedir el OK de cada ticket. En automático, sigue solo.",
+  planTickets: "Tickets del plan",
+  planChecks: "Checks que va a usar el proyecto:",
+  planAccept: "Crear los {n} tickets",
+  planChange: "Pedir cambios",
+  planWhatChange: "¿Qué hay que cambiar de la lista?",
+  planSendBack: "Rehacer la lista",
   newTicketResearchDescription: "¿De qué se trata?",
   newTicketResearchQuestion: "¿Qué pregunta hay que contestar?",
   newTicketHypotheses: "Hipótesis a revisar",
   newTicketAddHypothesis: "Agregar hipótesis",
   newTicketScope: "¿Hasta dónde buscar?",
   newTicketResearchMotivation: "¿Para qué lo querés saber?",
+  newTicketComplexityLarge: "Puede que este pedido sea demasiado grande para un solo ticket. Podés crearlo igual; si el lead llega a la misma conclusión al planificar, lo parte en subtickets automáticamente.",
   // errors and backend text
   errorDisconnected: "No hay conexión con el servicio de la factory.",
   errorNotFound: "Ya no existe. Puede que se haya borrado desde otro lado.",
@@ -974,6 +1052,11 @@ const es = {
   errorGeneric: "Algo falló.",
   repoNotGit: "Esa carpeta no es un repositorio git. Elegí una que lo sea.",
   repoNoCommits: "El repositorio no tiene ningún commit. Hacé al menos uno y volvé a probar.",
+  repoNotEmpty: "Esa ruta ya existe y no es una carpeta vacía. Elegí otro nombre o ubicación.",
+  repoIsRepo: "Esa carpeta ya es un repositorio git. Agregala como repositorio existente o elegí otro nombre.",
+  repoLocation: "La ubicación no sirve: tiene que ser una carpeta que ya exista, con ruta absoluta o que empiece con ~.",
+  repoFolderName: "El nombre de la carpeta no es válido: no puede estar vacío, tener barras ni ser «.», «..» o «.git».",
+  repoCreateFailed: "No se pudo crear el proyecto: {detail}",
   repoLfs: "El repositorio usa Git LFS u otros filtros (`filter=`), y la factory no los admite.",
   repoBare: "Es un repositorio bare, sin archivos. Elegí un clon normal.",
   repoDuplicate: "Ese repositorio ya está agregado como proyecto.",
@@ -981,10 +1064,12 @@ const es = {
   mergeErrNothing: "No hay trabajo nuevo para mergear.",
   mergeErrNoTarget: "El proyecto no tiene una rama de destino. Elegila en los ajustes del proyecto.",
   mergeErrTargetMoved: "Tu rama avanzó desde que se preparó este merge. Preparalo de nuevo.",
-  mergeErrDirty: "Tenés cambios sin commitear en tu rama. Commitealos o guardalos y volvé a intentar.",
+  mergeErrDirty: "Tus cambios sin commitear tocan las mismas líneas que el merge en estos archivos.",
   mergeErrUntracked: "El merge pisaría archivos tuyos que git no conoce. Movelos y volvé a intentar.",
   mergeErrInProgress: "Tu repositorio tiene un merge, rebase o parecido a medio hacer. Terminalo y volvé a intentar.",
   mergeErrFailed: "Git no pudo hacer el merge.",
+  mergeErrHalf: "El merge se cortó mientras escribía y algunos archivos pueden haber quedado a medias. No vuelvas a apretar el botón sin revisarlos. Tus cambios están guardados en {ref}. Para recuperar un archivo: git restore --source={ref} -- archivo",
+  mergeErrChangesGone: "Los cambios sin commitear que unió DevOps ya no están en tu carpeta. Traelos de vuelta para usar este resultado, o descartalo y aceptá el merge original.",
   relativeNow: "recién",
   relativeSeconds: "en segundos",
   tokensMil: "{n} mil",
@@ -1047,6 +1132,7 @@ const es = {
   stateWaitingApproval: "esperando tu OK",
   stateNeedsYou: "te necesita",
   stateDone: "terminado",
+  stateSplit: "Partido",
   stateFailed: "falló",
   stateCancelled: "cancelado",
   stateWaitingModels: "esperando modelos",
@@ -1140,6 +1226,8 @@ const es = {
   questionProvidersUnavailableTitle: "No hay modelos disponibles",
   questionProvidersUnavailableHelp: "No se pudo usar ningún modelo de esta etapa. Revisá en Ajustes que la key esté cargada o que hayas iniciado sesión en Claude Code. Cuando esté listo, reintentá.",
   questionProvidersUnavailableQuick: "Reintentar",
+  questionSplitDepthTitle: "Se llegó al límite de subdivisiones",
+  questionSplitDepthHelp: "El lead quiere volver a partir este ticket, pero ya está en la profundidad máxima. Dejale una indicación para que lo planifique como un solo ticket, o abandonalo.",
   questionIntegrateErrorTitle: "No se pudo integrar el trabajo",
   questionIntegrateErrorHelp: "La integración no devolvió un commit. Reintentá; si vuelve a pasar, mirá el detalle.",
   questionIntegrateErrorQuick: "Reintentar",
@@ -1240,12 +1328,33 @@ const en: Record<MessageKey, string> = {
   inboxWaitMany: "tickets are waiting for you",
   inboxMeta: "{project}, {state} {ago}",
   welcomeTitle: "Add your first project",
-  welcomeBody: "Pick a git repository. The factory works on a separate copy: your folder is not touched until you accept a merge.",
+  welcomeBody: "Pick a git repository or create a new project. The factory works on a separate copy: your folder is not touched until you accept a merge.",
   addProject: "Add project",
   projectGoneTitle: "This project is gone",
   seeOthers: "See the others",
   modeHelpManual: "You start each ticket, try the result and approve it before it is integrated.",
   modeHelpAuto: "Tickets start on their own, one after another, and are integrated when checks and reviews pass.",
+  onStopLabel: "When a ticket gets stuck",
+  onStopAsk: "Ask me",
+  onStopFix: "Repair it",
+  onStopHelpAsk: "An agent finds out why and waits for you to accept the repair.",
+  onStopHelpFix: "An agent finds out why and the factory repairs it without waiting. It still asks when it takes a decision of yours, other checks, access to a folder or a new package.",
+  repairsOne: "It got stuck once and went on by itself",
+  repairsMany: "It got stuck {n} times and went on by itself",
+  repairDid: "What the factory did:",
+  repairGuidance: "gave the agent more concrete instructions",
+  repairTimeout: "gave the checks more time",
+  repairPrepare: "installed the project's packages",
+  repairClose: "closed the ticket, because it was already done",
+  repairRetry: "tried again",
+  repairStronger: "went on with a stronger model",
+  repairSplit: "asked for the ticket to be split into smaller ones",
+  repairFailed: "could not apply the repair",
+  asksPerson: "I am asking because only you can decide this.",
+  asksPermission: "I am asking because the repair needs your permission.",
+  asksBudget: "I am asking because the ticket has used all it may spend by itself.",
+  asksTries: "I am asking because the automatic repairs were not enough.",
+  asksNothing: "I am asking because no agent found a safe repair.",
   repoFolderLabel: "Repository folder",
   repoFolderPlaceholder: "~/projects/my-app",
   repoFolderHint: "You can use ~ for your home folder or an absolute path.",
@@ -1260,6 +1369,21 @@ const en: Record<MessageKey, string> = {
   yourBranch: "Your branch",
   yourBranchHint: "Work arrives here when you accept a merge.",
   chooseBranch: "Choose a branch",
+  addKindLabel: "What to add",
+  addExisting: "Existing repository",
+  addNew: "New project",
+  newLocationLabel: "Location",
+  newLocationPlaceholder: "~/projects",
+  newLocationHint: "The folder the project is created in. It must exist.",
+  newFolderLabel: "Folder name",
+  newFolderHint: "If it already exists, it must be empty.",
+  newPathPreview: "It will be created at {path}",
+  newBranchHint: "It is created in the new repository. Work arrives here when you accept a merge.",
+  createProject: "Create project",
+  createAndPlan: "Create and plan",
+  newIdeaLabel: "What do you want to build? (optional)",
+  newIdeaHint: "If you say it, the factory makes the list of tickets and shows it to you before it creates any.",
+  newPlanTitle: "Plan of {name}",
   checksLabel: "Checks",
   checksHintAdd: "Commands that must succeed before every review, for example tests. They run isolated.",
   addCheck: "Add check",
@@ -1328,6 +1452,7 @@ const en: Record<MessageKey, string> = {
   pipelinesWork: "For tickets",
   pipelinesResearch: "For research",
   pipelinesMerge: "For merges",
+  pipelinesSubdivide: "Subdivision",
   pipelineBuiltin: "built-in",
   pipelineDefault: "default",
   pipelineUnusable: "can't be used",
@@ -1340,9 +1465,11 @@ const en: Record<MessageKey, string> = {
   pipelineKindWork: "Work tickets",
   pipelineKindResearch: "Research",
   pipelineKindMerge: "Branch merges",
+  pipelineKindSubdivide: "Subdivision",
   pipelineKindWorkHelp: "Plans, builds, reviews and integrates a ticket's work.",
   pipelineKindResearchHelp: "Researches the repository and delivers a report.",
   pipelineKindMergeHelp: "Merges branches, resolves conflicts and reviews before integrating.",
+  pipelineKindSubdivideHelp: "Splits a ticket that is too large into subtickets.",
   pipelineStartFrom: "Start from",
   pipelineBlank: "Blank",
   newPipelineIdHintPre: "Saved as ",
@@ -1374,6 +1501,7 @@ const en: Record<MessageKey, string> = {
   aboutIntegrate: "Commits what was approved and adds it to the integration branch. Always the end.",
   aboutMerge: "Joins the integration branch with yours in a separate copy.",
   aboutReport: "Delivers the report. Always the end.",
+  aboutSplit: "Queues the subtickets the splitter made. Always the end.",
   aboutGroup: "These agents work at the same time. If one rejects, the work comes back with all observations together.",
   agentLabel: "Agent",
   agentMissing: "{id} (no longer exists)",
@@ -1408,6 +1536,7 @@ const en: Record<MessageKey, string> = {
   pieceIntegrate: "Integrate",
   pieceMerge: "Merge branches",
   pieceReport: "Report",
+  pieceSplit: "Split",
   pieceApprovalShort: "Your OK",
   pieceQuestionShort: "Question",
   pieceConditionShort: "Condition",
@@ -1597,6 +1726,12 @@ const en: Record<MessageKey, string> = {
   ticketResearchDone: "Research finished. The report is in the activity of its last stage.",
   ticketMergeDonePrefix: "The merge finished",
   ticketMergeDoneSuffix: ". The result waits for your OK on the merge screen.",
+  ticketSplitDone: "Split into {n} subtickets",
+  ticketSplitReason: "Reason: {reason}",
+  ticketSplitChildren: "Subtickets",
+  ticketSubdivideNotice: "Being split into subtickets. Reason: {reason}",
+  ticketSubdivideNoticeNoReason: "Being split into subtickets.",
+  ticketOrigin: "Comes from ticket {id}",
   ticketDonePrefix: "It landed in",
   ticketSeeMerge: "View merge",
   ticketStart: "Start",
@@ -1731,6 +1866,13 @@ const en: Record<MessageKey, string> = {
   mergeReadySame: "Your branch has nothing new, so there are no conflicts: it is the same thing that already passed checks and reviews.",
   mergeReadyAcceptPre: " When you accept, ",
   mergeReadyAcceptPost: " moves to this result. Nothing is pushed.",
+  mergeKeepsOne: "You have {n} file with uncommitted changes. Those changes stay in your folder, uncommitted, on top of the result.",
+  mergeKeepsMany: "You have {n} files with uncommitted changes. Those changes stay in your folder, uncommitted, on top of the result.",
+  mergeJoin: "Let DevOps join them",
+  mergeJoinExplain: "DevOps joins your changes with the merge in a copy. Your files are not touched until you accept the result, and your changes stay uncommitted. The models see all your changes in files that git tracks, not only the ones listed.",
+  mergeJoinReady: "DevOps joined your uncommitted changes with the merge and reviewed the result. The project's checks did not run, because your changes may be half done.",
+  mergeJoinTitle: "Join your uncommitted changes with the merge into {target}",
+  mergeYourChanges: "your uncommitted changes",
   mergeBlockedDefault: "It can't be merged right now.",
   mergeDoManual: "Do it by hand",
   mergeApply: "Merge to {branch}",
@@ -1913,6 +2055,7 @@ const en: Record<MessageKey, string> = {
   pipelinesForWork: "For tickets",
   pipelinesForResearch: "For research",
   pipelinesForMerge: "For merges",
+  pipelinesForSubdivide: "For splitting",
   saveProjectSettings: "Save settings",
   backWithoutSaving: "Back without saving",
   removeProject: "Remove project",
@@ -2099,12 +2242,35 @@ const en: Record<MessageKey, string> = {
   newTicketWhy: "Why?",
   newTicketResearchName: "Research",
   newTicketResearchAbout: "An answer, without touching files",
+  newTicketPlanName: "Plan an app",
+  newTicketPlanAbout: "You describe an app or a large part of one, and the factory makes the tickets that build it",
+  newTicketPlanDescription: "What do you want to build?",
+  newTicketPlanPlaceholder: "An app for several people to share the costs of a house…",
+  newTicketPlanMust: "What it has to do",
+  newTicketPlanMustPlaceholder: "See how much each person owes",
+  newTicketPlanMustAdd: "Add another",
+  newTicketPlanStack: "Technology",
+  newTicketPlanStackPlaceholder: "The factory chooses when you say nothing",
+  newTicketPlanScope: "What stays out",
+  pipelinesPlan: "To plan an app",
+  ticketWaitsFor: "Waits until this one ends:",
+  ticketPlanDone: "The plan is under way: {n} tickets",
+  planTitle: "The list of tickets is ready",
+  planHelp: "Nothing has been created yet. If you accept it, the tickets run in this order and each one waits for the one before.",
+  planManual: "The project is in manual mode: it will also ask for your OK on each ticket. In automatic, it goes on by itself.",
+  planTickets: "Tickets of the plan",
+  planChecks: "Checks that the project will use:",
+  planAccept: "Create the {n} tickets",
+  planChange: "Ask for changes",
+  planWhatChange: "What has to change in the list?",
+  planSendBack: "Make the list again",
   newTicketResearchDescription: "What is it about?",
   newTicketResearchQuestion: "What question must be answered?",
   newTicketHypotheses: "Hypotheses to check",
   newTicketAddHypothesis: "Add hypothesis",
   newTicketScope: "How far to search?",
   newTicketResearchMotivation: "Why do you want to know?",
+  newTicketComplexityLarge: "This request may be too large for a single ticket. You can still create it; if the lead reaches the same conclusion when planning, it splits it into subtickets automatically.",
   errorDisconnected: "No connection to the factory service.",
   errorNotFound: "It no longer exists. It may have been deleted elsewhere.",
   errorBadState: "That can't be done anymore: the state changed while you were looking. Check it and try again.",
@@ -2131,6 +2297,11 @@ const en: Record<MessageKey, string> = {
   errorGeneric: "Something failed.",
   repoNotGit: "That folder is not a git repository. Choose one that is.",
   repoNoCommits: "The repository has no commits. Make at least one and try again.",
+  repoNotEmpty: "That path already exists and is not an empty folder. Choose another name or location.",
+  repoIsRepo: "That folder is already a git repository. Add it as an existing repository or choose another name.",
+  repoLocation: "The location can't be used: it must be an existing folder, given as an absolute path or starting with ~.",
+  repoFolderName: "The folder name is not valid: it cannot be empty, contain slashes or be \".\", \"..\" or \".git\".",
+  repoCreateFailed: "The project could not be created: {detail}",
   repoLfs: "The repository uses Git LFS or other filters (`filter=`), and the factory does not accept them.",
   repoBare: "It is a bare repository, with no files. Choose a normal clone.",
   repoDuplicate: "That repository is already added as a project.",
@@ -2138,10 +2309,12 @@ const en: Record<MessageKey, string> = {
   mergeErrNothing: "There is no new work to merge.",
   mergeErrNoTarget: "The project has no target branch. Choose one in the project settings.",
   mergeErrTargetMoved: "Your branch moved since this merge was prepared. Prepare it again.",
-  mergeErrDirty: "You have uncommitted changes on your branch. Commit or stash them and try again.",
+  mergeErrDirty: "Your uncommitted changes touch the same lines as the merge in these files.",
   mergeErrUntracked: "The merge would overwrite files of yours that git doesn't know. Move them and try again.",
   mergeErrInProgress: "Your repository has a merge, rebase or similar half done. Finish it and try again.",
   mergeErrFailed: "Git could not do the merge.",
+  mergeErrHalf: "The merge stopped while it was writing, and some files may be half written. Check them before you press the button again. Your changes are kept in {ref}. To bring back a file: git restore --source={ref} -- file",
+  mergeErrChangesGone: "The uncommitted changes that DevOps joined are not in your folder any more. Bring them back to use this result, or discard it and accept the original merge.",
   relativeNow: "just now",
   relativeSeconds: "in seconds",
   tokensMil: "{n}k",
@@ -2202,6 +2375,7 @@ const en: Record<MessageKey, string> = {
   stateWaitingApproval: "waiting for your OK",
   stateNeedsYou: "needs you",
   stateDone: "done",
+  stateSplit: "Split",
   stateFailed: "failed",
   stateCancelled: "cancelled",
   stateWaitingModels: "waiting for models",
@@ -2294,6 +2468,8 @@ const en: Record<MessageKey, string> = {
   questionProvidersUnavailableTitle: "No models available",
   questionProvidersUnavailableHelp: "No model for this stage could be used. In Settings, check that the key is set or that you are signed in to Claude Code. When ready, retry.",
   questionProvidersUnavailableQuick: "Retry",
+  questionSplitDepthTitle: "The split depth limit was reached",
+  questionSplitDepthHelp: "The lead wants to split this ticket again, but it is already at the maximum depth. Leave an instruction so it plans it as one ticket, or abandon it.",
   questionIntegrateErrorTitle: "The work could not be integrated",
   questionIntegrateErrorHelp: "Integration did not return a commit. Retry; if it happens again, look at the detail.",
   questionIntegrateErrorQuick: "Retry",
@@ -2339,11 +2515,13 @@ const MESSAGES: Record<Lang, Record<MessageKey, string>> = { es, en };
 const ES_ROLES = {
   lead: "Líder", product: "Producto", architect: "Arquitectura", design: "Diseño", build: "Construcción",
   qa: "QA", security: "Seguridad", release: "Release", review: "Revisión", chat: "Chat", intake: "Recepción",
+  splitter: "División",
 } as const;
 type RoleKey = keyof typeof ES_ROLES;
 const EN_ROLES: Record<RoleKey, string> = {
   lead: "Lead", product: "Product", architect: "Architecture", design: "Design", build: "Build",
   qa: "QA", security: "Security", release: "Release", review: "Review", chat: "Chat", intake: "Intake",
+  splitter: "Splitter",
 };
 const ES_ACCESS = { read: "lee", verify: "lee y corre comandos", write: "lee, escribe y corre comandos" } as const;
 type AccessKey = keyof typeof ES_ACCESS;
@@ -2353,9 +2531,9 @@ const EN_ACCESS: Record<AccessKey, string> = {
 const ES_PRIORITY = { high: "alta", normal: "normal", low: "baja" } as const;
 type PriorityKey = keyof typeof ES_PRIORITY;
 const EN_PRIORITY: Record<PriorityKey, string> = { high: "high", normal: "normal", low: "low" };
-const ES_TEMPLATE = { free: "libre", feature: "feature", bug: "bug", refactor: "refactor", research: "investigación" } as const;
+const ES_TEMPLATE = { free: "libre", feature: "feature", bug: "bug", refactor: "refactor", research: "investigación", plan: "plan de app" } as const;
 type TemplateKey = keyof typeof ES_TEMPLATE;
-const EN_TEMPLATE: Record<TemplateKey, string> = { free: "free", feature: "feature", bug: "bug", refactor: "refactor", research: "research" };
+const EN_TEMPLATE: Record<TemplateKey, string> = { free: "free", feature: "feature", bug: "bug", refactor: "refactor", research: "research", plan: "app plan" };
 type SeverityView = { text: string; tone: "bad" | undefined };
 const ES_SEVERITY: Record<"blocker" | "critical" | "major" | "minor" | "info", SeverityView> = {
   blocker: { text: "bloqueante", tone: "bad" }, critical: { text: "crítico", tone: "bad" }, major: { text: "importante", tone: "bad" },
@@ -2382,6 +2560,8 @@ const BUILTIN_DESCRIPTIONS = {
     "merge-reviewer": "Revisa los cambios del merge y decide si se puede integrar.",
     chat: "Arma tickets a partir de la conversación y pide confirmación antes de crear nada.",
     intake: "Hace preguntas sobre el pedido para completar el ticket antes de planificarlo.",
+    splitter: "Parte un ticket demasiado grande en subtickets que se sostienen solos.",
+    planner: "Convierte la descripción de una app en la lista ordenada de tickets que la construye.",
   },
   en: {
     lead: "Plans the ticket, assigns tasks and decides when each agent is needed.",
@@ -2399,17 +2579,19 @@ const BUILTIN_DESCRIPTIONS = {
     "merge-reviewer": "Reviews merge changes and decides whether it can be integrated.",
     chat: "Builds tickets from the conversation and asks for confirmation before creating anything.",
     intake: "Asks questions about the request to complete the ticket before planning it.",
+    splitter: "Splits a ticket that is too large into subtickets that stand on their own.",
+    planner: "Turns the description of an app into the ordered list of tickets that builds it.",
   },
 } as const;
 const BUILTIN_PIPELINES = {
-  es: { classic: "Clásica", default: "Estándar", research: "Investigación", devops: "DevOps" },
-  en: { classic: "Classic", default: "Standard", research: "Research", devops: "DevOps" },
+  es: { classic: "Clásica", default: "Estándar", research: "Investigación", devops: "DevOps", plan: "Plan de app" },
+  en: { classic: "Classic", default: "Standard", research: "Research", devops: "DevOps", plan: "App plan" },
 } as const;
 
 const QUESTION_KINDS = [
   "round_limit", "conflict_limit", "moved_limit", "diff_too_large", "no_changes", "tree_changed",
   "commit_refused", "retry", "invalid_verdict", "checks_blocked", "check_unavailable", "workspace_error",
-  "providers_unavailable", "integrate_error", "blocked", "merge_stuck",
+  "providers_unavailable", "integrate_error", "blocked", "merge_stuck", "split_depth",
 ] as const;
 type QuestionKind = (typeof QUESTION_KINDS)[number];
 const QUESTION_CAMEL: Record<QuestionKind, string> = {
@@ -2417,7 +2599,7 @@ const QUESTION_CAMEL: Record<QuestionKind, string> = {
   no_changes: "NoChanges", tree_changed: "TreeChanged", commit_refused: "CommitRefused", retry: "Retry",
   invalid_verdict: "InvalidVerdict", checks_blocked: "ChecksBlocked", check_unavailable: "CheckUnavailable", workspace_error: "WorkspaceError",
   providers_unavailable: "ProvidersUnavailable", integrate_error: "IntegrateError", blocked: "Blocked",
-  merge_stuck: "MergeStuck",
+  merge_stuck: "MergeStuck", split_depth: "SplitDepth",
 };
 const QUESTION_QUICK_TEXT: Partial<Record<QuestionKind, string>> = {
   round_limit: "retry", conflict_limit: "retry", moved_limit: "retry", diff_too_large: "ok",
@@ -2502,6 +2684,20 @@ const ISSUE_EN: [RegExp, string | ((m: RegExpMatchArray) => string)][] = [
   [/^La investigación no puede terminar sin pasar por un agente obligatorio\.$/, "Research cannot finish without passing through a required agent."],
   [/^El nodo merge es solo para pipelines de merge\.$/, "The merge node is only for merge pipelines."],
   [/^El nodo report es solo para pipelines de investigación\.$/, "The report node is only for research pipelines."],
+  [/^La entrada de una pipeline de subdivisión tiene que ser el splitter\.$/, "A subdivide pipeline must start with the splitter."],
+  [/^Un plan solo tiene agentes que leen, una aprobación y el nodo split\.$/, "A plan only has agents that read, one approval and the split node."],
+  [/^Un plan tiene un solo planner, una sola aprobación y un solo nodo split\.$/, "A plan has exactly one planner, one approval and one split node."],
+  [/^La lista de tickets tiene que pasar por la aprobación, que la acepta o la devuelve al planner\.$/, "The list of tickets must go through the approval, which accepts it or sends it back to the planner."],
+  [/^Tiene que haber un solo agente en una pipeline de subdivisión\.$/, "A subdivide pipeline must have exactly one agent."],
+  [/^La subdivisión tiene que terminar en un solo nodo split\.$/, "Subdivision must finish at exactly one split node."],
+  [/^La subdivisión no puede tener nodos de aprobación\.$/, "Subdivision cannot have approval nodes."],
+  [/^La subdivisión no puede hacer preguntas\.$/, "Subdivision cannot ask questions."],
+  [/^La subdivisión no usa el nodo integrate\.$/, "Subdivision does not use the integrate node."],
+  [/^La subdivisión no puede tener condiciones\.$/, "Subdivision cannot have conditions."],
+  [/^La subdivisión no puede tener grupos\.$/, "Subdivision cannot have groups."],
+  [/^La subdivisión no puede tener agentes que escriban\.$/, "Subdivision cannot have writing agents."],
+  [/^La subdivisión no puede tener checks\.$/, "Subdivision cannot have checks."],
+  [/^La subdivisión no tiene fixer\.$/, "Subdivision has no fixer."],
   [/^Tiene que haber un solo nodo integrate\.$/, "There must be exactly one integrate node."],
   [/^El nodo terminal tiene que llamarse integrate\.$/, "The terminal node must be named integrate."],
   [/^La pipeline de merge tiene que tener un solo nodo merge\.$/, "A merge pipeline must have exactly one merge node."],
@@ -2658,6 +2854,7 @@ export function createText(lang: Lang) {
       case "running": return { text: t("stateWorking"), tone: "run", icon: "spin" };
       case "needs_you": return { text: row.question_kind === "approval" ? t("stateWaitingApproval") : t("stateNeedsYou"), tone: "call", icon: "bell" };
       case "done": return { text: t("stateDone"), tone: "ok", icon: "check" };
+      case "split": return { text: t("stateSplit"), tone: "ok", icon: "pipe" };
       case "failed": return { text: t("stateFailed"), tone: "bad", icon: "cross" };
       case "cancelled": return { text: t("stateCancelled"), tone: undefined, icon: "skip" };
       case "queued":
@@ -2690,6 +2887,8 @@ export function createText(lang: Lang) {
       const key = Number(n) === 1 ? "ticketTitleMergeBranchesOne" : "ticketTitleMergeBranchesMany";
       return t(key, { n, target: branches[2]! });
     }
+    const join = /^Unir tus cambios sin commitear con el merge en (.+)$/.exec(title);
+    if (join) return t("mergeJoinTitle", { target: join[1]! });
     const factory = /^Merge de (.+) con (.+)$/.exec(title);
     if (factory) return t("ticketTitleMergeFactory", { left: factory[1]!, right: factory[2]! });
     return title;
@@ -2701,6 +2900,7 @@ export function createText(lang: Lang) {
       case "integrate": case "commit": case "sync": return t("pieceIntegrate");
       case "merge": return t("pieceMerge");
       case "report": return t("pieceReport");
+      case "split": return t("pieceSplit");
       case "approval": return t("pieceApprovalShort");
       case "question": case "ask": return t("pieceQuestionShort");
       case "condition": return t("pieceConditionShort");
@@ -2801,7 +3001,7 @@ export function createText(lang: Lang) {
   };
   const agentDescription = (doc: Pick<AgentDoc, "id" | "description">, builtin = false) => builtinDescription(doc, builtin);
   const issueText = (issue: IssueLike): string => translateIssue(lang, issue);
-  const mergeReason = (reason: string): string => t(`mergeErr${{ nothing: "Nothing", no_target: "NoTarget", target_moved: "TargetMoved", target_rewritten: "TargetRewritten", dirty: "Dirty", untracked: "Untracked", in_progress: "InProgress", failed: "Failed", branches: "Branches", too_many: "TooMany" }[reason] ?? "Failed"}` as MessageKey);
+  const mergeReason = (reason: string): string => t(`mergeErr${{ nothing: "Nothing", no_target: "NoTarget", target_moved: "TargetMoved", target_rewritten: "TargetRewritten", dirty: "Dirty", untracked: "Untracked", in_progress: "InProgress", failed: "Failed", branches: "Branches", too_many: "TooMany", changes_gone: "ChangesGone" }[reason] ?? "Failed"}` as MessageKey);
   const branchReason = (reason: string): string => {
     const names = { encoding: "Encoding", name: "Name", symbolic: "Symbolic", not_commit: "NotCommit", missing: "Missing", moved: "Moved", integration: "Integration", ticket: "Ticket", destination: "Destination", duplicate: "Duplicate", contained: "Contained", unrelated: "Unrelated", filters: "Filters" } as const;
     const key = names[reason as keyof typeof names];
@@ -2817,8 +3017,8 @@ export function createText(lang: Lang) {
       case "INVALID_PARAMS":
       case "INVALID_DOCUMENT": return t("errorInvalidData", { issues: issues(error).join("; ") });
       case "IN_USE": return t("errorInUse", { by: ((error.data.by as string[]) ?? []).join(", ") });
-      case "REPO": return t(`repo${({ not_git: "NotGit", no_commits: "NoCommits", lfs: "Lfs", bare: "Bare", duplicate: "Duplicate", branch: "Branch" } as Record<string, string>)[reason] ?? "NotGit"}` as MessageKey) || t("errorRepoDefault");
-      case "MERGE": return mergeReason(reason);
+      case "REPO": return t(`repo${({ not_git: "NotGit", no_commits: "NoCommits", lfs: "Lfs", bare: "Bare", duplicate: "Duplicate", branch: "Branch", not_empty: "NotEmpty", is_repo: "IsRepo", location: "Location", folder_name: "FolderName", create_failed: "CreateFailed" } as Record<string, string>)[reason] ?? "NotGit"}` as MessageKey, { detail: String(error.data.detail ?? "") }) || t("errorRepoDefault");
+      case "MERGE": return error.data.saved ? t("mergeErrHalf", { ref: String(error.data.saved) }) : mergeReason(reason);
       case "KEYS": return reason === "bad_value" ? t("errorKeyBad") : t("errorKeyStore");
       case "READ": return t("errorRead");
       case "WRITE": return t("errorWrite");

@@ -575,6 +575,7 @@ def test_change_requests_leave_every_target_state_untouched(
                                          "question": "Ok?", "context": {}}}, "after_approval"),
         ("done", {}, "new_ticket"),
         ("running", {"stage": "integrate"}, "new_ticket"),
+        ("split", {}, "new_ticket"),
     ]
     targets = []
     for index, (state, extra, outcome) in enumerate(states):
@@ -610,6 +611,18 @@ def test_change_requests_leave_every_target_state_untouched(
     change = api.queue.changes(done_id)[-1]
     assert change.state == "moved" and change.new_ticket_id == result["ticket_id"]
     assert ExternalStore(api.queue).get(moved["request_id"])["state"] == "confirmed"
+
+    # Confirm on a split ticket also creates a new ticket and settles the request.
+    split_id, _ = targets[7]
+    with _external(api, "chat") as ext:
+        moved_split = _change(ext, split_id, "Follow up after the split")
+    count_before = len(api.queue.list(project_id=pid))
+    split_result = api.call("request.confirm", id=moved_split["request_id"], start=False)
+    assert split_result["ticket_id"] != split_id
+    assert len(api.queue.list(project_id=pid)) == count_before + 1
+    split_change = api.queue.changes(split_id)[-1]
+    assert split_change.state == "moved" and split_change.new_ticket_id == split_result["ticket_id"]
+    assert ExternalStore(api.queue).get(moved_split["request_id"])["state"] == "confirmed"
 
 
 def test_confirm_ticket_start_flag_and_change_on_done(api: Api, tmp_path: Path) -> None:
@@ -691,7 +704,7 @@ def test_old_database_gains_requests_table_and_schema_version(tmp_path: Path) ->
         conn.executescript(db._MIGRATION_V1)
     conn = db.open(path)
     try:
-        assert conn.execute("PRAGMA user_version").fetchone()[0] == 1
+        assert conn.execute("PRAGMA user_version").fetchone()[0] == db.SCHEMA_VERSION
         columns = [
             str(row[1]) for row in conn.execute("PRAGMA table_info(requests)")
         ]

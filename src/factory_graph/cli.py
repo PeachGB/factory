@@ -168,6 +168,9 @@ def _queue(config: Config, state_dir: Path) -> TicketQueue:
         config.limits.followups_per_ticket,
         config.limits.followup_depth,
         crash_claims=config.limits.crash_claims,
+        subtickets_per_split=config.limits.subtickets_per_split,
+        tickets_per_plan=config.limits.tickets_per_plan,
+        split_depth=config.limits.split_depth,
     )
 
 
@@ -275,6 +278,7 @@ def _config_dict(config: Config) -> dict[str, Any]:
             "extra_ro_paths": list(config.sandbox.extra_ro_paths),
             "command_timeout_s": config.sandbox.command_timeout_s,
             "max_output_chars": config.sandbox.max_output_chars,
+            "agent_command_timeout_s": config.sandbox.agent_command_timeout_s,
         },
         "limits": dataclasses.asdict(config.limits),
         "service": dataclasses.asdict(config.service),
@@ -373,6 +377,7 @@ def _print_status(
     if ticket.result is not None:
         runs = None
         notes = None
+        children = None
         summary = ticket.result
         if isinstance(ticket.result, dict):
             raw_runs = ticket.result.get("runs")
@@ -381,13 +386,30 @@ def _print_status(
             raw_notes = ticket.result.get("notes")
             if raw_notes:
                 notes = raw_notes
+            raw_children = ticket.result.get("children")
+            if isinstance(raw_children, list):
+                children = raw_children
             summary = {
                 key: value
                 for key, value in ticket.result.items()
-                if key != "runs" and key != "notes"
+                if key not in ("runs", "notes", "children")
             }
         if summary:
             _print_safe(f"result: {json.dumps(summary, sort_keys=True)}")
+        if children is not None:
+            for child in children:
+                if isinstance(child, dict):
+                    child_id = child.get("id")
+                    child_title = child.get("title")
+                    line = " ".join(
+                        part for part in (
+                            str(child_id) if child_id is not None else "",
+                            str(child_title) if child_title is not None else "",
+                        ) if part
+                    )
+                    _print_safe(f"child: {line}".rstrip())
+                elif isinstance(child, str):
+                    _print_safe(f"child: {child}")
         if runs is not None:
             for run in runs:
                 _print_safe(f"run: {_run_line(run)}")

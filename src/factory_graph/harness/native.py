@@ -14,6 +14,7 @@ from typing import Any, Protocol
 
 from ..contracts import (
     Access,
+    Advice,
     Capabilities,
     HarnessDeps,
     ModelRef,
@@ -39,6 +40,16 @@ MAX_TOKENS = 64_000
 COMPACT_AFTER_TOKENS = 150_000
 MAX_REMINDERS = 2
 MAX_INVALID_FINISHING = 3
+REQUEST_TIMEOUT_S = 600
+# What a new segment gets of what was already read, so that the agent does not start reading again.
+MAX_READS = 120
+MAX_READ_CHARS = 300
+MAX_READS_CHARS = 12_000
+MAX_EXCERPTS = 8
+MAX_EXCERPT_CHARS = 1_500
+# A role with write access whose context filled up this many times without one changed file is stopped.
+MAX_IDLE_COMPACTIONS = 3
+_READ_TOOLS = frozenset({"read_file", "list_dir", "search", "app_read"})
 INTERRUPTED_TEXT = "interrupted: outcome unknown, inspect the state"
 
 
@@ -56,6 +67,7 @@ class ToolOutcome:
     is_error: bool = False
     finished: dict[str, Any] | None = None
     note: str | None = None
+    stop: str | None = None         # why the whole run has to end here; a person is asked
 
 
 class ToolBox(Protocol):
@@ -79,6 +91,13 @@ def _redact_value(value: Any, redact: Callable[[str], str]) -> Any:
     return value
 
 
+def _excerpt(text: str) -> str:
+    if len(text) <= MAX_EXCERPT_CHARS:
+        return text
+    tail = MAX_EXCERPT_CHARS // 3       # a file is known by its start, a test run by its end
+    return f"{text[:MAX_EXCERPT_CHARS - tail]}\n[...]\n{text[-tail:]}"
+
+
 def _usage_dict(usage: Usage) -> dict[str, int]:
     return {
         "input_tokens": usage.input_tokens,
@@ -98,6 +117,21 @@ def _usage_from_dict(value: Mapping[str, Any] | None) -> Usage:
 
 def _no_progress(event: Progress) -> None:
     return None
+
+
+def _no_tree(cwd: Path) -> str | None:
+    return None
+
+
+def _no_advice(request: RoleRequest, done: str) -> Advice | None:
+    return None
+
+
+STOPPED = "stopped by the factory while it was working: "      # a person has to act (watch.py)
+
+
+def stopped_text(reason: str) -> str:
+    return STOPPED + reason
 
 
 class _UnavailableClient:
@@ -132,6 +166,9 @@ class NativeHarness:
         compact_after_tokens: int | None = None,
         max_tokens: int = MAX_TOKENS,
         progress: Callable[[Progress], None] | None = None,
+        request_timeout_s: float = REQUEST_TIMEOUT_S,
+        tree: Callable[[Path], str | None] = _no_tree,
+        advise: Callable[[RoleRequest, str], Advice | None] = _no_advice,
     ) -> None:
         self.client_for = client_for
         self.toolbox_for = toolbox_for
@@ -141,6 +178,9 @@ class NativeHarness:
         self.compact_after_tokens = compact_after_tokens
         self.max_tokens = max_tokens
         self.progress_hook: Callable[[Progress], None] = progress or _no_progress
+        self.request_timeout_s = request_timeout_s
+        self.tree = tree
+        self.advise = advise
 
     def capabilities(self) -> Capabilities:
         return Capabilities(
@@ -174,6 +214,7 @@ class NativeHarness:
                 )
             if state is None:
                 state = self._new_state(request)
+                state["start_tree"] = self._tree(request)
                 self._persist(path, state)
             else:
                 stored = state.get("result")
@@ -182,6 +223,7 @@ class NativeHarness:
                 if isinstance(stored, dict):
                     state["result"] = None
 
+            self._continue_turns_if_needed(path, state, request)
             active = state["segments"][-1]
             if (active["provider"] != request.model.provider
                     or active["model"] != request.model.model):
@@ -221,6 +263,7 @@ class NativeHarness:
                 )
                 if result is not None:
                     return result
+                self._continue_turns_if_needed(path, state, request)
 
             while True:
                 if self.clock() >= deadline:
@@ -230,7 +273,7 @@ class NativeHarness:
                     )
                 if state["turns"] >= request.max_turns:
                     return self._finish(
-                        path, state, request, Status.FAILED,
+                        path, state, request, Status.TURNS,
                         error=f"max turns exceeded ({request.max_turns})",
                     )
                 active = state["segments"][-1]
@@ -241,12 +284,13 @@ class NativeHarness:
                 )
                 if (active["last_input_tokens"] > threshold
                         and active["messages"]):
-                    self._start_segment(
-                        state, request,
+                    result = self._compact(
+                        path, state, request,
                         f"input tokens {active['last_input_tokens']} exceeded "
                         f"compact_after_tokens {threshold}",
                     )
-                    self._persist(path, state)
+                    if result is not None:
+                        return result
                     active = state["segments"][-1]
                 remaining = deadline - self.clock()
                 if remaining <= 0:
@@ -276,7 +320,7 @@ class NativeHarness:
                         request.model,
                         self.max_tokens,
                         request.session_id,
-                        remaining,
+                        min(remaining, self.request_timeout_s),     # with its retries
                     )
                 except ContextTooLong as exc:
                     if state["context_failures"] >= 1:
@@ -285,8 +329,9 @@ class NativeHarness:
                             error=f"context too long twice in a row: {exc}",
                         )
                     state["context_failures"] += 1
-                    self._start_segment(state, request, f"context too long: {exc}")
-                    self._persist(path, state)
+                    result = self._compact(path, state, request, f"context too long: {exc}")
+                    if result is not None:
+                        return result
                     continue
                 except ModelUnavailable as exc:
                     state["turns"] -= 1
@@ -403,6 +448,18 @@ class NativeHarness:
                 error=self.redact(f"session file error: {type(exc).__name__}: {exc}"),
             )
 
+    def _continue_turns_if_needed(
+        self, path: Path, state: dict[str, Any], request: RoleRequest,
+    ) -> None:
+        if (
+            state.get("pending") is None
+            and state.get("result") is None
+            and int(state.get("turns") or 0) >= request.max_turns
+        ):
+            self._start_segment(state, request, "turn limit continuation")
+            state["turns"] = 0
+            self._persist(path, state)
+
     def _progress(
         self, request: RoleRequest, kind: str, data: Mapping[str, Any],
     ) -> None:
@@ -430,6 +487,8 @@ class NativeHarness:
                 "last_input_tokens": 0,
             }],
             "notes": [],
+            "reads": [],
+            "excerpts": [],
             "last_texts": [],
             "turns": 0,
             "reminders": 0,
@@ -440,9 +499,49 @@ class NativeHarness:
             "result": None,
         }
 
-    def _start_segment(self, state: dict[str, Any], request: RoleRequest, reason: str) -> None:
+    def _tree(self, request: RoleRequest) -> str | None:
+        if request.access is not Access.WRITE:
+            return None
+        try:
+            return self.tree(request.cwd)
+        except Exception:
+            return None
+
+    def _compact(
+        self, path: Path, state: dict[str, Any], request: RoleRequest, reason: str,
+    ) -> RoleResult | None:
+        """A new segment because the context is full, or the end of a run that only reads.
+
+        The worktree decides, not the tools used: a command can write too. Sessions from before this check, and
+        worktrees whose content cannot be told, have no start and are never stopped."""
+        idle = 0
+        start = state.get("start_tree")
+        now = self._tree(request) if start is not None else None
+        if now is not None and now != start:
+            state["start_tree"] = None          # it wrote: from here on it may read as much as it needs
+        elif now is not None:
+            idle = state["idle_compactions"] = int(state.get("idle_compactions") or 0) + 1
+        if idle >= MAX_IDLE_COMPACTIONS:
+            return self._finish(
+                path, state, request, Status.FAILED,
+                error=f"no progress: the context filled up {idle} times and the agent has not changed any file; "
+                      "it only read and searched",
+            )
+        advice = self.advise(request, "\n".join(self._already_seen(state))) if idle == 1 else None
+        if advice is not None and advice.decision == "ask":
+            return self._finish(path, state, request, Status.FAILED, error=stopped_text(advice.summary))
+        self._start_segment(
+            state, request, reason, idle=idle, guidance=advice.guidance if advice is not None else None,
+        )
+        self._persist(path, state)
+        return None
+
+    def _start_segment(
+        self, state: dict[str, Any], request: RoleRequest, reason: str, *, idle: int = 0,
+        guidance: str | None = None,
+    ) -> None:
         state["pending"] = None
-        task = self._handoff_task(state, reason)
+        task = self._handoff_task(state, reason, idle, guidance)
         state["segments"].append({
             "provider": request.model.provider,
             "model": request.model.model,
@@ -451,13 +550,24 @@ class NativeHarness:
             "last_input_tokens": 0,
         })
 
-    def _handoff_task(self, state: dict[str, Any], reason: str) -> str:
-        lines = [
-            state["task"],
-            "",
-            f"New segment handoff ({self.redact(reason)}). Earlier history is not included.",
-            "Work already done:",
-        ]
+    def _remember(self, state: dict[str, Any], call: Mapping[str, Any], text: str) -> None:
+        """Apart from the notes, which are for what cannot be repeated: writes and commands."""
+        name = call["name"]
+        if name not in _READ_TOOLS and name != "run_command":
+            return
+        arguments = _redact_value(call.get("arguments") or {}, self.redact)
+        what = utf8_safe(
+            f"{name} {json.dumps(arguments, ensure_ascii=False, sort_keys=True)}"
+        )[:MAX_READ_CHARS]
+        if name in _READ_TOOLS:         # a command has its note
+            reads = [item for item in state.get("reads") or [] if item != what]
+            state["reads"] = [*reads, what][-MAX_READS:]
+        excerpts = [item for item in state.get("excerpts") or [] if item["what"] != what]
+        state["excerpts"] = [*excerpts, {"what": what, "text": _excerpt(text)}][-MAX_EXCERPTS:]
+
+    @staticmethod
+    def _already_seen(state: Mapping[str, Any]) -> list[str]:
+        lines = ["Work already done:"]
         notes = state.get("notes") or []
         if notes:
             lines.extend(f"- {note}" for note in notes[-200:])
@@ -467,6 +577,47 @@ class NativeHarness:
         if texts:
             lines.append("Last assistant text(s):")
             lines.extend(texts[-3:])
+        reads: list[str] = []
+        room = MAX_READS_CHARS
+        for item in reversed(state.get("reads") or []):
+            room -= len(item)
+            if room < 0:
+                break
+            reads.append(f"- {item}")
+        if reads:
+            lines.append("Already read or searched, oldest first:")
+            lines.extend(reversed(reads))
+        excerpts = state.get("excerpts") or []
+        if excerpts:
+            lines.append("Latest results, cut short. A file may have changed since:")
+            for item in excerpts:
+                lines.extend((f"<<< {item['what']}", item["text"], ">>>"))
+        if reads or excerpts:
+            lines.append(
+                "Do not explore the project again. Read again only the part you need for your next step."
+            )
+        return lines
+
+    def _handoff_task(
+        self, state: dict[str, Any], reason: str, idle: int = 0, guidance: str | None = None,
+    ) -> str:
+        lines = [
+            state["task"],
+            "",
+            f"New segment handoff ({self.redact(reason)}). Earlier history is not included.",
+            *self._already_seen(state),
+        ]
+        if idle:
+            lines.append(
+                "You have not changed any file yet, and your context is already used up"
+                + (" for the second time" if idle == 2 else "")
+                + ". Start implementing now: make the first edit with what you know, and read one file at a time "
+                "only when an edit needs it."
+                + (" If it fills up again without a changed file, the run is stopped."
+                   if idle == MAX_IDLE_COMPACTIONS - 1 else "")
+            )
+        if guidance:
+            lines.append(f"Another agent looked at your work so far and suggests: {self.redact(guidance)}")
         lines.append("check git_diff first; do not redo finished work")
         return "\n".join(lines)
 
@@ -528,6 +679,8 @@ class NativeHarness:
             text = utf8_safe(self.redact(outcome.text or ""))
             if outcome.note:
                 state["notes"].append(utf8_safe(self.redact(outcome.note)))
+            if not outcome.is_error:
+                self._remember(state, call, text)
             finished = None
             if outcome.finished is not None and not outcome.is_error:
                 finished = utf8_safe(
@@ -543,6 +696,8 @@ class NativeHarness:
                 ),
             }
             self._persist(path, state)
+            if outcome.stop:
+                return self._finish(path, state, request, Status.FAILED, error=stopped_text(outcome.stop))
 
         tool_results: list[dict[str, Any]] = []
         finished_output: dict[str, Any] | None = None
@@ -624,7 +779,7 @@ class NativeHarness:
                 if error is not None else None
             ),
         )
-        if status != Status.LIMIT:
+        if status not in (Status.LIMIT, Status.TURNS):
             state["result"] = {
                 "status": result.status.value,
                 "text": result.text,
@@ -718,6 +873,13 @@ def _provider_max_tokens(
     return value
 
 
+def _provider_request_timeout(provider: str, settings: Mapping[str, Any]) -> int:
+    value = settings.get("request_timeout_s", REQUEST_TIMEOUT_S)
+    if isinstance(value, bool) or not isinstance(value, int) or value <= 0:
+        raise ValueError(f"provider {provider!r}: request_timeout_s must be a positive integer")
+    return value
+
+
 def _make_toolbox(request: RoleRequest, deps: HarnessDeps) -> ToolBox:
     from .tools import create_toolbox
 
@@ -730,6 +892,7 @@ def create(provider: str, settings: Mapping[str, Any], deps: HarnessDeps) -> Nat
     if kind not in ("anthropic", "openai"):
         raise ValueError(f"provider {provider!r}: kind must be 'anthropic' or 'openai'")
     max_tokens = _provider_max_tokens(provider, kind, settings)
+    request_timeout_s = _provider_request_timeout(provider, settings)
     supports_reasoning_effort = settings.get("supports_reasoning_effort", False)
     if type(supports_reasoning_effort) is not bool:
         raise ValueError(
@@ -818,4 +981,7 @@ def create(provider: str, settings: Mapping[str, Any], deps: HarnessDeps) -> Nat
         redact=deps.redact,
         max_tokens=max_tokens,
         progress=deps.progress,
+        request_timeout_s=request_timeout_s,
+        tree=deps.tree,
+        advise=deps.watch.idle if deps.watch is not None else _no_advice,
     )

@@ -78,10 +78,12 @@ base_url = "https://opencode.ai/inference/go/openai/v1"
 api_key_env = "OPENCODE_API_KEY"
 session_header = "x-opencode-session"   # required by OpenCode Go
 # supports_reasoning_effort = true       # send the role's effort; off by default, some endpoints reject it
+# request_timeout_s = 600                # one request with its retries; native providers only
 
 [harness]
 max_handovers = 2
 limit_cooldown_s = 600      # also how long a ticket waits when every provider is down
+watch_after_s = 300         # a command of a writing role that runs longer is looked at by a reading one; 0: never
 
 [harnesses]                 # name -> "module:factory"; a new harness is one module + one line
 native = "factory_graph.harness.native:create"
@@ -96,7 +98,8 @@ access = "read"
 mode = "required"           # or "off": explicit, unsafe, commands run as you
 network = false
 extra_ro_paths = []         # toolchains outside /usr, e.g. "~/.cargo/bin"
-command_timeout_s = 600
+command_timeout_s = 600     # the project's checks; a project may set its own
+agent_command_timeout_s = 900  # one command of an agent, when that is shorter than the limit above
 max_output_chars = 30000
 
 [limits]
@@ -339,7 +342,18 @@ provider's raw messages.
 
 When the last request's input tokens pass `compact_after_tokens` (150k), or on `ContextTooLong`, start a
 new segment in the same session: original task + a mechanical handoff (files written, commands run with
-exit codes, last texts) + "check git_diff first; do not redo finished work". No history is edited.
+exit codes, last texts, the files and searches already read, the latest results cut short) + "check git_diff
+first; do not redo finished work". Reads are kept apart from the notes, once each, and both lists have a limit.
+No history is edited.
+
+A role with write access that has not changed the worktree since its session started is told to start
+implementing at its first two compactions, and fails with "no progress" at the third. The worktree decides, by its
+tree id: a command can write too. When the tree cannot be told (unresolved conflict, a repository inside the
+worktree, a session from an older version) nobody is stopped.
+
+One request gets at most `request_timeout_s` (600), retries included, and never more than the time the role has
+left. When that limit passes first it is a LIMIT, not permanent, and the next model takes over; when the role's
+time is over it is a TIMEOUT.
 
 Anthropic client: `messages.stream(...)`+`get_final_message()`, `max_tokens=64000`, adaptive thinking,
 `output_config.effort`, top-level `cache_control` ephemeral, `eager_input_streaming` on each tool.

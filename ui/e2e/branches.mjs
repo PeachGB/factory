@@ -4,7 +4,7 @@
 import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
 import { randomUUID } from "node:crypto";
-import { mkdirSync, mkdtempSync, writeFileSync } from "node:fs";
+import { mkdirSync, mkdtempSync, readFileSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { chromium } from "playwright-core";
@@ -37,7 +37,8 @@ branch("base", "base.txt", "base\n");                                   // a des
 branch("florida", "florida.txt", "de florida\n");                      // clean, for the accept
 branch("peleara", "demo/merge-de-2-ramas-en-main.md", "de la rama\n"); // conflicts with main
 branch("estancada", "estancada.txt", "estancada\n");                   // goes stale
-branch("sucia", "sucia.txt", "sucia\n");                               // blocked by a dirty checkout
+branch("sucia", "sucia.txt", "sucia\n");                               // merged with uncommitted changes in another file
+branch("chocada", "README.md", "# Web de la rama\n");                  // the same line as the uncommitted changes
 branch("descartada", "descartada.txt", "descartada\n");                // discarded
 branch("marcada", "demo/merge-de-1-rama-en-main.md", "de la rama\n<!-- demo-round -->A\n"); // unresolvable
 branch("trabajada", "demo/merge-de-3-ramas-en-main.md", "de la rama\n<!-- demo-round -->A\n"); // unresolvable in a 3-branch merge
@@ -268,21 +269,39 @@ try {
   const renewedId = page.evaluate(() => location.hash.split("/").pop());
   await waitMerge(await renewedId, ["ready"], "the renewed merge");
 
-  // --- blocked because the checkout is dirty ---------------------------------------------------------
+  // --- uncommitted changes in other files: one press, and they stay ------------------------------------
   const dirtyId = await createAndFollow("sucia");
   await waitMerge(dirtyId, ["ready"], "sucia to be ready");
   writeFileSync(join(repo, "README.md"), "# Web editado\n");
-  const dirtyText = () => page.getByText("Tenés cambios sin commitear en tu rama").waitFor();
+  const keepsText = () => page.getByText("Tenés 1 archivo con cambios sin commitear").waitFor();
   await page.reload();
-  await dirtyText();
+  await keepsText();
+  await bothThemes("09-keeps-changes", keepsText);
+  await page.getByRole("button", { name: "Mergear a main" }).click();
+  await waitMerge(dirtyId, ["merged"], "the accept with uncommitted changes");
+  assert.equal(readFileSync(join(repo, "README.md"), "utf8"), "# Web editado\n");
+  assert.equal(execFileSync("git", ["-C", repo, "status", "--porcelain", "-uno"], { env: gitEnv, encoding: "utf8" }), " M README.md\n");
+
+  // --- the same lines: DevOps joins them in a ticket, and nothing of the user's moves ---------------------
+  const clashId = await createAndFollow("chocada");
+  await waitMerge(clashId, ["ready"], "chocada to be ready");
+  const clashText = () => page.getByText("Tus cambios sin commitear tocan las mismas líneas").waitFor();
+  await page.reload();
+  await clashText();
   await page.locator(".branch-card li").getByText("README.md").waitFor();
-  await bothThemes("09-blocked-dirty", dirtyText);
-  await page.getByRole("button", { name: "Mergear a main" }).click();
-  await page.locator(".notice-bad").getByText("Tenés cambios sin commitear").waitFor();
-  await shot("10-dirty-accept-error-light");
+  assert.equal(await page.getByRole("button", { name: "Mergear a main" }).count(), 0, "no button that cannot work");
+  await bothThemes("10-same-lines", clashText);
+  await page.getByRole("button", { name: "Que DevOps los una" }).click();
+  await page.waitForFunction((old) => /\/t\//.test(location.hash) && !location.hash.endsWith(old), clashId);
+  const joinId = await page.evaluate(() => location.hash.split("/").pop());
+  await page.locator(".branch-card h2").filter({ hasText: "Unir tus cambios sin commitear" }).waitFor();
+  await shot("10-joining-light");
+  assert.equal(readFileSync(join(repo, "README.md"), "utf8"), "# Web editado\n", "the user's files did not move");
+  await page.getByRole("button", { name: "Descartar", exact: true }).click();
+  await page.getByRole("button", { name: "Sí, descartar" }).click();
+  await waitMerge(joinId, ["discarded"], "the discard of the join");
+  await rpc("branch_merge.discard", { ticket_id: clashId });
   execFileSync("git", ["-C", repo, "checkout", "--", "README.md"], { env: gitEnv });
-  await page.getByRole("button", { name: "Mergear a main" }).click();
-  await waitMerge(dirtyId, ["merged"], "the accept after cleaning up");
 
   // --- discarded while it runs -------------------------------------------------------------------------
   const dropId = await createAndFollow("descartada");

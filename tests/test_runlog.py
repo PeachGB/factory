@@ -450,3 +450,25 @@ def test_events_of_a_ticket_carry_its_project_and_stage_is_kept(tmp_path: Path) 
     with sqlite3.connect(path) as conn:
         assert conn.execute("SELECT project_id FROM events").fetchall() == [("web",)]
         assert conn.execute("SELECT stage FROM tickets").fetchall() == [("build",)]
+
+
+def test_the_tree_of_a_running_run_follows_the_work_and_survives_a_resume(tmp_path: Path) -> None:
+    rec = _recorder(tmp_path)
+    path = tmp_path / "queue.db"
+    key = "t1-g0-build-1-0"
+
+    def tree() -> str:
+        return _rows(path, "SELECT tree FROM runs WHERE key = ?", (key,))[0]["tree"]
+
+    _start(rec)
+    rec.progress(Progress(f"{key}.h1", "tree", {"tree": "def456"}))
+    assert tree() == "def456"
+    rec.run_started(
+        key=key, ticket_id="t1", generation=0, node="build", agent="a", role="build", round=1, tree=None,
+    )
+    assert tree() == "def456"
+    rec.run_finished(key, state="ok")
+    rec.progress(Progress(key, "tree", {"tree": "late"}))
+    assert tree() == "def456"
+    rec.close()
+    assert "tree" not in {row["kind"] for row in _rows(path, "SELECT kind FROM events")}

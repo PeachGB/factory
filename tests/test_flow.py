@@ -184,13 +184,10 @@ def test_manual_ticket_is_tried_rejected_approved_and_merged_by_the_user(flow: F
     assert ready["state"] == "ready" and ready["merge_sha"] == done["result"]["sha"]
     assert git(flow.repo, "rev-parse", "main") == before                      # still only prepared
     (flow.repo / "README.md").write_text("editando\n")
-    kind, data = flow.error("merge.apply", ticket_id=ready["ticket_id"], merge_sha=ready["merge_sha"])
-    assert kind == "MERGE" and data["reason"] == "dirty" and data["files"] == ["README.md"]
-    assert (flow.repo / "README.md").read_text() == "editando\n"
-    git(flow.repo, "checkout", "--", "README.md")
     applied = flow("merge.apply", ticket_id=ready["ticket_id"], merge_sha=ready["merge_sha"])
     assert applied["state"] == "merged" and git(flow.repo, "rev-parse", "main") == ready["merge_sha"]
-    assert list((flow.repo / "demo").glob("*.md")) and git(flow.repo, "status", "--porcelain") == ""
+    assert list((flow.repo / "demo").glob("*.md")) and git(flow.repo, "status", "--porcelain").strip() == "M README.md"
+    assert (flow.repo / "README.md").read_text() == "editando\n"                 # theirs, and still uncommitted
     assert flow("merge.status", project_id=pid)["ahead"] == 0
 
 
@@ -537,3 +534,67 @@ def test_chat_stop_kills_the_real_claude_model_process(tmp_path: Path) -> None:
         flow.until(lambda: not _process_alive(model_pid), "the model process to be killed", timeout=10)
     finally:
         flow.stop()
+
+
+def test_a_project_that_repairs_itself_only_calls_when_nothing_else_is_left(flow: Flow) -> None:
+    project = flow.project(mode="auto", on_stop="fix")
+    stuck = flow.ticket(project, "Uno [fail]")
+
+    def asks() -> dict[str, Any] | None:
+        ticket = flow("ticket.get", id=stuck)["ticket"]
+        return ticket if ticket["state"] == "needs_you" and ticket["asks"] else None
+
+    ticket = flow.until(asks, "the user to be asked", 120)
+    steps = [r["step"] for r in ticket["repairs"]]
+    assert ticket["asks"] == "tries" and steps == ["fix", "stronger", "split"]
+    assert all(r["what"] and r["why"] and r["did"] is not None for r in ticket["repairs"])
+
+    def codes() -> list[str]:
+        with sqlite3.connect(flow.state / "queue.db") as db:
+            return [json.loads(row[0])["code"] for row in db.execute(
+                "SELECT data FROM events WHERE kind = 'notice' AND ticket_id = ? ORDER BY seq", (stuck,))]
+
+    flow.until(lambda: "ticket_needs_you" in codes(), "the notice")         # written just after the stop
+    assert codes() == ["ticket_fixing"] * len(steps) + ["ticket_needs_you"]
+
+
+def test_checks_are_never_replaced_without_the_user(flow: Flow) -> None:
+    project = flow.project(mode="auto", on_stop="fix", checks=["sleep 30 # [faster]"], check_timeout_s=10)
+    ticket = flow.reach(flow.ticket(project, "Uno"), "needs_you")
+    time.sleep(1)
+    assert flow("ticket.get", id=ticket["id"])["ticket"]["state"] == "needs_you"
+    assert ticket["asks"] == "permission" and ticket["repairs"] == []
+    assert flow("project.list")["projects"][0]["doc"]["checks"] == ["sleep 30 # [faster]"]
+
+
+def test_a_plan_is_accepted_once_and_its_tickets_run_in_order(flow: Flow, tmp_path: Path) -> None:
+    project = flow("project.create", location=str(tmp_path), folder="notas", name="Notas", mode="auto")
+    plan = flow.ticket(project, "Notas", template="plan")
+    asked = flow.reach(plan, "needs_you")
+    assert asked["kind"] == "plan" and asked["question"]["kind"] == "approval"
+    shown = [t["title"] for t in asked["question"]["context"]["plan"]["tickets"]]
+    assert len(flow("ticket.list", limit=10)["tickets"]) == 1
+    flow("ticket.approve", id=plan, interrupt_id=asked["question"]["interrupt_id"], tree=asked["question"]["context"]["tree"])
+    ended = flow.reach(plan, "split")
+    one, two = (c["id"] for c in ended["result"]["children"])
+    assert [c["title"] for c in ended["result"]["children"]] == shown
+    waiting = flow("ticket.get", id=two)["ticket"]
+    assert waiting["state"] != "queued" or waiting["waits_for"] in (None, {"id": one, "title": shown[0]})
+    for ticket in (one, two):
+        flow.until(lambda t=ticket: flow("ticket.get", id=t)["ticket"]["state"] == "done", f"{ticket} to end", 120)
+    with sqlite3.connect(flow.state / "queue.db") as db:
+        when = dict(db.execute("SELECT ticket_id || kind, MIN(seq) FROM events WHERE kind IN ('claimed', 'done') GROUP BY ticket_id, kind"))
+    assert when[two + "claimed"] > when[one + "done"]
+
+
+def test_a_project_created_from_scratch_runs_a_ticket_and_merges_it(flow: Flow, tmp_path: Path) -> None:
+    project = flow("project.create", location=str(tmp_path), folder="nuevo", name="Nuevo", mode="auto")
+    pid, repo = project["doc"]["id"], tmp_path / "nuevo"
+    ticket = flow.ticket(project, "Primero")
+    done = flow.reach(ticket, "done")
+    flow.idle()
+    ready = flow("merge.prepare", project_id=pid)
+    assert ready["state"] == "ready" and ready["merge_sha"] == done["result"]["sha"]
+    applied = flow("merge.apply", ticket_id=ready["ticket_id"], merge_sha=ready["merge_sha"])
+    assert applied["state"] == "merged" and git(repo, "rev-parse", "main") == ready["merge_sha"]
+    assert list((repo / "demo").glob("*.md")) and git(repo, "status", "--porcelain") == ""

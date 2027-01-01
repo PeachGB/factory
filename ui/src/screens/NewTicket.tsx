@@ -1,6 +1,6 @@
 import { useEffect, useRef, useState } from "react";
 import { call, useAction, useQuery } from "../api/client";
-import type { Preflight, Project } from "../api/types.gen";
+import type { Complexity, Preflight, Project } from "../api/types.gen";
 import { go } from "../app/route";
 import { useText, type TFunction } from "../text";
 import { Lines } from "../ui/Lines";
@@ -8,7 +8,7 @@ import { RoleIcon } from "../ui/RoleIcon";
 import { Button, Check, Segments, TextArea, TextField } from "../ui/kit";
 import { ErrorNote } from "../ui/kit-extra";
 
-type Template = "feature" | "bug" | "refactor" | "research";
+type Template = "feature" | "bug" | "refactor" | "research" | "plan";
 type FieldSpec = { key: string; label: string; required?: boolean; list?: boolean; placeholder?: string; add?: string; one?: boolean };
 
 export function formsFor(t: TFunction): Record<Template, { name: string; about: string; fields: FieldSpec[] }> {
@@ -29,6 +29,11 @@ export function formsFor(t: TFunction): Record<Template, { name: string; about: 
       { key: "description", label: t("newTicketResearchDescription"), required: true }, { key: "question", label: t("newTicketResearchQuestion"), required: true, one: true },
       { key: "hypotheses", label: t("newTicketHypotheses"), list: true, add: t("newTicketAddHypothesis") }, { key: "scope", label: t("newTicketScope"), one: true },
       { key: "motivation", label: t("newTicketResearchMotivation") }, context] },
+    plan: { name: t("newTicketPlanName"), about: t("newTicketPlanAbout"), fields: [
+      { key: "description", label: t("newTicketPlanDescription"), required: true, placeholder: t("newTicketPlanPlaceholder") },
+      { key: "must", label: t("newTicketPlanMust"), list: true, placeholder: t("newTicketPlanMustPlaceholder"), add: t("newTicketPlanMustAdd") },
+      { key: "stack", label: t("newTicketPlanStack"), one: true, placeholder: t("newTicketPlanStackPlaceholder") },
+      { key: "scope", label: t("newTicketPlanScope") }, context] },
   };
 }
 
@@ -103,6 +108,19 @@ export function NewTicket({ project }: { project: Project }) {
   );
 }
 
+export function ComplexitySuggestion({ complexity }: { complexity?: Complexity | null }) {
+  const { t } = useText();
+  if (complexity?.level !== "large") return null;
+  return (
+    <div className="notice notice-call" role="status">
+      <div className="grow stack">
+        <p>{t("newTicketComplexityLarge")}</p>
+        <p className="muted wrap-anywhere">{complexity.why}</p>
+      </div>
+    </div>
+  );
+}
+
 type Choice = { text: string; decide: boolean };
 
 function Review({ job, title, busy, start, setStart, error, onBack, onSend }: {
@@ -134,6 +152,7 @@ function Review({ job, title, busy, start, setStart, error, onBack, onSend }: {
   return (
     <form className="form-page" onSubmit={(e) => { e.preventDefault(); if (!open.length) send(); }}>
       <header><Button kind="quiet" small icon="left" onClick={onBack}>{t("newTicketBack")}</Button><h1 className="wrap-anywhere">{title}</h1></header>
+      <ComplexitySuggestion complexity={found.complexity} />
       <section className="stack"><h2>{t("newTicketUnderstood")}</h2><ul className="bullets">{found.understood.map((item, i) => <li key={i}>{item}</li>)}</ul></section>
       {found.questions.length > 0 && (
         <section className="stack"><h2>{t("newTicketDecisions")}</h2>

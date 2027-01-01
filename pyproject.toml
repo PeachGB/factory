@@ -30,4 +30,4 @@ packages = ["src/factory_graph"]
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]
-addopts = "-q"
+addopts = "-q --dist worksteal"

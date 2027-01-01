@@ -19,9 +19,10 @@ export async function call<M extends Method>(method: M, params: Params<M>): Prom
 
 /** Everything the lists need. The noisy kinds (tool, text, usage) are read only by the screen that shows them. */
 const SUMMARY_KINDS = [
-  "created", "claimed", "needs_you", "answered", "released", "done", "failed", "cancelled", "cancel_requested", "new_generation",
-  "secure_error", "stage", "run_started", "run_finished", "run_model", "checks", "change", "project", "document", "settings", "job", "chat",
-  "merge", "try", "notice", "retried", "priority", "started", "interrupted", "warning",
+  "created", "claimed", "needs_you", "answered", "released", "done", "split", "split_requested", "failed", "cancelled",
+  "cancel_requested", "new_generation", "secure_error", "stage", "run_started", "run_finished", "run_model", "checks",
+  "change", "project", "document", "settings", "job", "chat", "merge", "try", "notice", "retried", "priority",
+  "started", "interrupted", "warning", "turn_continued",
 ];
 
 type Listener = (events: Event[]) => void;

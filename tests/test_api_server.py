@@ -592,7 +592,7 @@ def test_sync_handler_runs_in_thread_and_async_answers_out_of_order(
                 "workers": [],
                 "jobs": 0,
                 "socket": str(path),
-                "db_version": 1,
+                "db_version": 2,
                 "unscheduled_repos": [],
             }
 
@@ -610,7 +610,7 @@ def test_sync_handler_runs_in_thread_and_async_answers_out_of_order(
             client = RpcClient(path, timeout=3.0)
             try:
                 status = await _call(client, "system.status", {})
-                assert status["db_version"] == 1
+                assert status["db_version"] == 2
                 assert seen and seen[0] != main_thread
             finally:
                 await _close(client)

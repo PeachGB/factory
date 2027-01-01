@@ -229,10 +229,73 @@ def test_pipeline_delete_is_in_use_by_default_and_project(env: Env) -> None:
     store.delete_pipeline("mine")
 
 
+def test_subdivide_builtin_is_reserved_listed_and_in_use(env: Env) -> None:
+    store = env.store
+    rows = {row.id: row for row in store.list_pipelines()}
+    assert rows["subdivide"].builtin
+    assert rows["subdivide"].kind == "subdivide"
+    assert _errors(rows["subdivide"].issues) == []
+
+    with pytest.raises(BuiltIn):
+        store.save_pipeline(_custom_pipeline(store, "subdivide", "subdivide"))
+    with pytest.raises(BuiltIn):
+        store.delete_pipeline("subdivide")
+
+    doc = _custom_pipeline(store, "subdivide", "mine-split")
+    digest, _ = store.save_pipeline(doc)
+    assert digest == docstore.document_hash(doc)
+    cfg = env.cfg
+    dp = cfg.default_pipelines
+    env.set_cfg(
+        cfg.__class__(
+            providers=cfg.providers,
+            harness=cfg.harness,
+            harnesses=cfg.harnesses,
+            roles=cfg.roles,
+            sandbox=cfg.sandbox,
+            limits=cfg.limits,
+            git=cfg.git,
+            repos=cfg.repos,
+            service=cfg.service,
+            default_pipelines=dp.__class__(
+                work=dp.work, research=dp.research, merge=dp.merge,
+                subdivide="mine-split",
+            ),
+        )
+    )
+    with pytest.raises(InUse) as exc:
+        store.delete_pipeline("mine-split")
+    assert exc.value.users == ["default_pipelines.subdivide"]
+
+    env.set_cfg(cfg)
+    project = ProjectDoc(
+        schema=1,
+        id="proj",
+        name="Proj",
+        repo=str(env.base / "repo"),
+        mode="manual",
+        checks=[],
+        extra_ro_paths=[],
+        integration_branch="factory/integration",
+        target_branch="main",
+        pipeline="default",
+        research_pipeline="research",
+        devops_pipeline="devops",
+        subdivide_pipeline="mine-split",
+        try_network=False,
+    )
+    store.write_json_unlocked("projects", "proj", project)
+    with pytest.raises(InUse) as exc:
+        store.delete_pipeline("mine-split")
+    assert exc.value.users == ["proj"]
+    store._delete_json_unlocked("projects", "proj")
+    store.delete_pipeline("mine-split")
+
+
 def test_agents_builtin_override_delete_and_restore(env: Env) -> None:
     store = env.store
     rows = {row.id: row for row in store.list_agents()}
-    assert len(rows) == 15
+    assert len(rows) == 17
     assert rows["build"].builtin and not rows["build"].modified
     original, original_hash, builtin, issues = store.get_agent("build")
     assert builtin and _errors(issues) == []

@@ -101,6 +101,25 @@ def limit(
     )
 
 
+def test_turns_does_not_hand_over_to_another_model(tmp_path: Path) -> None:
+    p1 = ModelRef("anthropic", "claude-x")
+    p2 = ModelRef("opencode-go", "glm-y")
+    turns = RoleResult(
+        status=Status.TURNS,
+        text="partial answer",
+        error="max turns exceeded (20)",
+        session_id="s1",
+    )
+    h1 = StubHarness([turns])
+    h2 = StubHarness([ok("never used", "glm-y")])
+    fallback = FallbackHarness([(p1, h1), (p2, h2)], 2, 600)
+    result = fallback.run(make_request(tmp_path))
+    assert result.status is Status.TURNS
+    assert len(h1.requests) == 1
+    assert len(h2.requests) == 0
+    assert result.handovers == ()
+
+
 def test_limit_hands_over_with_new_session_and_takeover_note(tmp_path: Path) -> None:
     p1 = ModelRef("anthropic", "claude-x")
     p2 = ModelRef("opencode-go", "glm-y")
@@ -834,3 +853,40 @@ def test_deadline_passed_model_unavailable_is_timeout_not_cooldown(
     assert "wall clock" in (result.error or "")
     assert shared == {}
     assert len(h2.requests) == 0
+
+
+def _hanging_chain(tmp_path: Path, now: list[float]) -> tuple[FallbackHarness, MiniClient]:
+    """A first provider that uses up all the time it gets and says nothing."""
+    class Hung(MiniClient):
+        def complete(self, *args: Any, **kwargs: Any) -> Reply:
+            limit = kwargs.get("timeout_s", args[-1] if args else None)
+            now[0] += limit
+            raise ModelUnavailable(f"p1: request timed out after {limit}s")
+
+    second = MiniClient([_tool_reply("r1", "submit_report", {"summary": "done"})])
+    chain = [
+        (ref, NativeHarness(
+            lambda _ref, client=client: client, lambda req: MiniBox([0]), tmp_path / "sessions",
+            lambda text: text, clock=lambda: now[0], request_timeout_s=30,
+        ))
+        for ref, client in ((ModelRef("p1", "m1"), Hung([])), (ModelRef("p2", "m2"), second))
+    ]
+    return FallbackHarness(chain, 2, 600, records_dir=tmp_path / "handovers", clock=lambda: now[0]), second
+
+
+def test_a_request_without_an_answer_moves_on_to_the_next_model(tmp_path: Path) -> None:
+    now = [0.0]
+    fallback, second = _hanging_chain(tmp_path, now)
+    result = fallback.run(make_request(tmp_path))          # 60 s for the role, 30 s for one request
+    assert result.status == Status.OK
+    assert now[0] == 30.0
+    assert len(second.calls) == 1
+    assert "timed out after 30s" in result.handovers[0]
+
+
+def test_a_request_that_uses_up_the_time_of_the_role_is_still_a_timeout(tmp_path: Path) -> None:
+    now = [0.0]
+    fallback, second = _hanging_chain(tmp_path, now)
+    result = fallback.run(replace(make_request(tmp_path), timeout_s=20))
+    assert result.status == Status.TIMEOUT
+    assert second.calls == [] and result.handovers == ()

@@ -659,6 +659,7 @@ class DocStore:
                 continue
             if pipeline_id in (
                 doc.pipeline, doc.research_pipeline, doc.devops_pipeline,
+                doc.subdivide_pipeline,
             ):
                 users.append(project_id)
         return users
@@ -871,7 +872,7 @@ class DocStore:
                     if isinstance(data, dict):
                         if isinstance(data.get("name"), str):
                             name = data["name"]
-                        if data.get("kind") in ("work", "research", "merge"):
+                        if data.get("kind") in ("work", "research", "merge", "subdivide", "plan"):
                             kind = data["kind"]
                 rows.append(
                     PipelineRow(
@@ -947,7 +948,7 @@ class DocStore:
                 raise NotFound("pipeline", pipeline_id)
             users = self._project_ids_using_pipeline(pipeline_id)
             defaults = self.config().default_pipelines
-            for key in ("work", "research", "merge"):
+            for key in ("work", "research", "merge", "subdivide"):
                 if getattr(defaults, key) == pipeline_id:
                     users.append(f"default_pipelines.{key}")
             if users:

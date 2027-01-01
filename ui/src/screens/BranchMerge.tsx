@@ -6,7 +6,8 @@ import { useText, visible } from "../text";
 import { Icon, type IconName } from "../ui/Icon";
 import { Button, Tag } from "../ui/kit";
 import { Confirm, ErrorNote } from "../ui/kit-extra";
-import { canAccept, noticeChoice, preparingTitle, sourceView, staleReason } from "./branchOrder";
+import { JoinButton } from "./Merge";
+import { canAccept, joinsChanges, noticeChoice, preparingTitle, sourceView, staleReason, UNCOMMITTED } from "./branchOrder";
 
 const shortSha = (sha: string) => sha.slice(0, 12);
 
@@ -47,25 +48,28 @@ export function BranchMergeCard({ project, merge, ticketState, reload }: { proje
   if (merge.state === "ready") {
     const shown = merge.merge_sha ?? null;
     const accept = canAccept(merge);
-    const readyText = project.doc.checks.length ? t("branchReady") : t("branchReadyNoChecks");
+    const readyText = joinsChanges(merge.sources) ? t("mergeJoinReady") : project.doc.checks.length ? t("branchReady") : t("branchReadyNoChecks");
     return (
       <section className="call branch-card">
         <div className="grow stack">
           <h2>{t("mergeReadyTitle")}</h2>
           <p className="wrap-anywhere">{readyText}</p>
           <Sources sources={merge.sources} ticketState={ticketState} checked={merge.checked} />
+          {!!merge.kept && <p className="wrap-anywhere">{t(merge.kept === 1 ? "mergeKeepsOne" : "mergeKeepsMany", { n: merge.kept })}</p>}
           {stop && <div className="stack">
             <p className="wrap-anywhere"><strong>{stop.reason ? mergeReason(stop.reason) : t("mergeBlockedDefault")}</strong></p>
             {!!stop.files?.length && <ul className="bullets mono">{stop.files.slice(0, 20).map((f) => <li key={f} className="wrap-anywhere">{visible(f)}</li>)}</ul>}
-            {stop.command && <details><summary>{t("mergeDoManual")}</summary><pre className="well output">{visible(stop.command)}</pre></details>}
+            {stop.command && stop.reason !== "dirty" && <details><summary>{t("mergeDoManual")}</summary><pre className="well output">{visible(stop.command)}</pre></details>}
           </div>}
           {shown && <p className="small muted wrap-anywhere">{t("branchResult")} <code className="wrap-anywhere selectable">{shown}</code></p>}
           {!merge.checked && <Checking reload={reload} />}
+          {stop?.reason === "dirty" && <p className="wrap-anywhere">{t("mergeJoinExplain")}</p>}
           <div className="row">
-            <Button kind="call" icon="merge" className="btn-wrap" busy={act.busy} disabled={!accept}
+            {stop?.reason === "dirty" && shown ? <JoinButton project={id} ticket={merge.ticket_id} sha={shown} busy={act.busy} run={refresh} />
+            : <Button kind="call" icon="merge" className="btn-wrap" busy={act.busy} disabled={!accept}
               onClick={() => { if (shown && accept) refresh(() => call("branch_merge.apply", { ticket_id: merge.ticket_id, merge_sha: shown })); }}>
               {t("mergeApply", { branch: visible(merge.target_branch) })}
-            </Button>
+            </Button>}
             {discard}
           </div>
           <ErrorNote error={act.error} />
@@ -75,12 +79,12 @@ export function BranchMergeCard({ project, merge, ticketState, reload }: { proje
   }
 
   const title = preparingTitle(merge.sources, merge.checked);
-  const mergeTitle = merge.sources.length === 1
+  const mergeTitle = joinsChanges(merge.sources) ? t("mergeJoinTitle", { target: visible(merge.target_branch) }) : merge.sources.length === 1
     ? t("ticketTitleMergeBranchesOne", { n: 1, target: visible(merge.target_branch) })
     : t("ticketTitleMergeBranchesMany", { n: merge.sources.length, target: visible(merge.target_branch) });
   const step = title.kind === "merge" ? mergeTitle
     : title.kind === "step"
-      ? <>{t("branchStep", { i: title.index + 1, n: merge.sources.length })}: <code className="wrap-anywhere">{visible(title.name)}</code></>
+      ? joinsChanges(merge.sources) ? mergeTitle : <>{t("branchStep", { i: title.index + 1, n: merge.sources.length })}: <code className="wrap-anywhere">{visible(title.name)}</code></>
       : t("branchFinishing");
   return (
     <section className="sheet branch-card">
@@ -133,7 +137,7 @@ function Sources({ sources, ticketState, checked }: { sources: BranchMergeSource
         return (
           <li key={source.name} className="stack branch-source">
             <span className="row">
-              <code className="grow wrap-anywhere">{visible(source.name)}</code>
+              {source.name === UNCOMMITTED ? <span className="grow wrap-anywhere">{t("mergeYourChanges")}</span> : <code className="grow wrap-anywhere">{visible(source.name)}</code>}
               <span className="mono small muted num">{shortSha(source.sha)}</span>
               {icon && label && <Tag tone={tone} icon={icon}>{label}</Tag>}
             </span>
@@ -160,7 +164,7 @@ export function BranchMergeNotices({ project }: { project: Project }) {
 function BranchMergeNotice({ merge, projectId, hasChecks, reload }: { merge: BranchMerge; projectId: string; hasChecks: boolean; reload: () => void }) {
   const { t, mergeReason } = useText();
   const choice = noticeChoice(merge, merge.sources, hasChecks);
-  const names = merge.sources.slice(0, 2).map((source) => visible(source.name));
+  const names = merge.sources.slice(0, 2).map((source) => source.name === UNCOMMITTED ? t("mergeYourChanges") : visible(source.name));
   const extra = merge.sources.length - names.length;
   const branches = names.length === 0 ? visible(merge.target_branch)
     : names.length === 1 ? names[0]!
@@ -169,6 +173,7 @@ function BranchMergeNotice({ merge, projectId, hasChecks, reload }: { merge: Bra
   const prefix = t("branchNoticePrefix", { branches, target: visible(merge.target_branch) });
   let content: ReactNode;
   switch (choice.text) {
+    case "branchReady": case "branchReadyNoChecks": content = t(joinsChanges(merge.sources) ? "mergeJoinReady" : choice.text); break;
     case "staleReason": content = mergeReason(merge.blocked?.reason ?? ""); break;
     case "branchNeedsYou": content = t("branchNeedsYou", { name: visible(choice.sourceName ?? "") }); break;
     case "branchStep": content = <>{t("branchStep", { i: choice.sourceIndex + 1, n: merge.sources.length })}: <code className="wrap-anywhere">{visible(choice.sourceName ?? "")}</code></>; break;

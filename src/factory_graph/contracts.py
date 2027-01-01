@@ -10,9 +10,9 @@ from contextlib import AbstractContextManager
 from dataclasses import dataclass, field
 from enum import StrEnum
 from pathlib import Path
-from typing import Any, Callable, Literal, Mapping, Protocol, Sequence, runtime_checkable
+from typing import Annotated, Any, Callable, Literal, Mapping, Protocol, Sequence, runtime_checkable
 
-from pydantic import BaseModel, ConfigDict, Field, model_serializer
+from pydantic import BaseModel, ConfigDict, Field, model_serializer, model_validator
 
 
 # --- harness ---------------------------------------------------------------
@@ -32,6 +32,8 @@ class Output(StrEnum):
     REPLY = "reply"
     PREFLIGHT = "preflight"
     DIAGNOSIS = "diagnosis"
+    SPLIT = "split"
+    ADVICE = "advice"
 
 
 class Status(StrEnum):
@@ -39,6 +41,7 @@ class Status(StrEnum):
     FAILED = "failed"    # ran and could not produce a valid result; retrying on another model is not implied
     LIMIT = "limit"      # this model/provider is unavailable now (usage limit, billing, outage, no key)
     TIMEOUT = "timeout"
+    TURNS = "turns"      # reached max_turns with no valid finishing output; not wall clock, not the provider, not a bad result
 
 
 @dataclass(frozen=True)
@@ -92,7 +95,7 @@ class RoleResult:
 class Progress:
     """One advisory progress event from a harness."""
     session_id: str
-    kind: Literal["tool", "text", "usage", "model"]
+    kind: Literal["tool", "text", "usage", "model", "tree"]
     data: Mapping[str, Any]
 
 
@@ -132,22 +135,53 @@ class FollowUp(_Strict):
     details: str
 
 
+class SplitRequest(_Strict):
+    """The lead's judgement that this ticket cannot be landed in one run."""
+    reason: str = Field(min_length=1, max_length=4000)
+
+
 class Plan(_Strict):
     summary: str = Field(min_length=1)
-    acceptance_criteria: list[str] = Field(min_length=1)
-    roles: list[OptionalRole]              # build and review always run and are not listed
-    build_task: str = Field(min_length=1)
-    commit_message: str = Field(min_length=1)
+    split: SplitRequest | None = None
+    acceptance_criteria: list[str] | None = None      # required unless split is set
+    roles: list[OptionalRole] = []
+    build_task: str | None = None                     # required unless split is set
+    commit_message: str | None = None                 # required unless split is set
     question: str | None = None            # set only when a human decision is needed first
     follow_ups: list[FollowUp] = Field(default_factory=list, max_length=5)
     assumptions: list[str] = Field(default_factory=list)
+
+    @model_validator(mode="after")
+    def _plan_or_split(self) -> "Plan":
+        if self.split is not None:
+            if any((self.acceptance_criteria, self.build_task, self.commit_message,
+                    self.question, self.follow_ups)):
+                raise ValueError(
+                    "a split plan must not carry build_task, acceptance_criteria, "
+                    "commit_message, question or follow_ups"
+                )
+        else:
+            for name in ("acceptance_criteria", "build_task", "commit_message"):
+                if not getattr(self, name):
+                    raise ValueError(f"missing {name} without a split")
+        return self
 
     @model_serializer(mode="wrap")
     def _drop_empty_assumptions(self, handler, info):
         # Keep old plan payloads stable when the new optional field is empty.
         data = handler(self)
-        if isinstance(data, dict) and not self.assumptions:
-            data.pop("assumptions", None)
+        if isinstance(data, dict):
+            if self.split is not None:
+                for key in (
+                    "acceptance_criteria", "roles", "build_task", "commit_message",
+                    "question", "follow_ups", "assumptions",
+                ):
+                    if not data.get(key):
+                        data.pop(key, None)
+            else:
+                data.pop("split", None)
+                if not self.assumptions:
+                    data.pop("assumptions", None)
         return data
 
 
@@ -170,12 +204,18 @@ class Verdict(_Strict):
         return self.verdict == "accept" and not any(f.severity in ("blocker", "major") for f in self.findings)
 
 
+class TooBig(_Strict):
+    why: str = Field(min_length=1, max_length=2000)
+    parts: list[str] = Field(default_factory=list, max_length=8)
+
+
 class Report(_Strict):
     summary: str = Field(min_length=1)
     files_changed: list[str]
     checks_run: list[str]
     risks: list[str]
     follow_ups: list[FollowUp] = Field(default_factory=list, max_length=5)
+    too_big: TooBig | None = None       # only from an agent that writes code, before it changes a file
 
 
 class PreflightQuestion(_Strict):
@@ -184,10 +224,16 @@ class PreflightQuestion(_Strict):
     suggestion: str
 
 
+class Complexity(_Strict):
+    level: Literal["small", "medium", "large"]
+    why: str = Field(min_length=1, max_length=600)
+
+
 class Preflight(_Strict):
     understood: list[str] = Field(max_length=8)
     assumptions: list[str] = Field(max_length=8)
     questions: list[PreflightQuestion] = Field(max_length=5)
+    complexity: Complexity | None = None
 
 
 ProposalKind = Literal[
@@ -224,6 +270,25 @@ class Diagnosis(_Strict):
     already_done: bool = False                                     # nothing to change: the project has it
 
 
+class Advice(_Strict):
+    """What to do with an agent that seems stuck while it works. watch.py acts on it."""
+    decision: Literal["wait", "cut", "ask"]
+    summary: str = Field(min_length=1, max_length=600)
+    guidance: str | None = Field(default=None, max_length=2000)    # for the agent that seems stuck
+
+
+class SubticketSpec(_Strict):
+    title: str = Field(min_length=1, max_length=200)
+    details: str = Field(min_length=1)
+    acceptance: list[str] = Field(min_length=1, max_length=20)
+
+
+class Split(_Strict):
+    reason: str = Field(min_length=1, max_length=4000)
+    subtickets: list[SubticketSpec] = Field(min_length=1, max_length=40)     # the engine applies the real limit
+    checks: list[Annotated[str, Field(min_length=1, max_length=500)]] = Field(default_factory=list, max_length=5)
+
+
 OUTPUT_MODELS: dict[Output, type[_Strict]] = {
     Output.PLAN: Plan,
     Output.VERDICT: Verdict,
@@ -231,6 +296,8 @@ OUTPUT_MODELS: dict[Output, type[_Strict]] = {
     Output.REPLY: Reply,
     Output.PREFLIGHT: Preflight,
     Output.DIAGNOSIS: Diagnosis,
+    Output.ADVICE: Advice,
+    Output.SPLIT: Split,
 }
 
 
@@ -369,12 +436,25 @@ class CommandResult:
 
 class Checks(Protocol):
     def run(self, command: str, cwd: Path, access: Access, timeout_s: int) -> CommandResult: ...
+    # With HarnessDeps.watch, the one of HarnessDeps also takes `on_output`, a function that gets the output as it comes.
 
 
 class FollowUps(Protocol):
     def add(self, parent_id: str, key: str, title: str, details: str) -> str:
         """Add a ticket once per (parent_id, key); returns its id. ValueError when over a limit."""
         ...
+
+
+class Subtickets(Protocol):
+    def add(self, parent_id: str, key: str, title: str, details: str) -> str:
+        """Add one subticket once per (parent_id, key); returns its id.
+        ValueError when over a limit."""
+        ...
+
+
+class NullSubtickets:
+    def add(self, parent_id: str, key: str, title: str, details: str) -> str:
+        raise ValueError("subtickets are not configured")
 
 
 class RecorderPort(Protocol):
@@ -448,6 +528,19 @@ def _no_progress(event: Progress) -> None:
     return None
 
 
+class Watcher(Protocol):
+    """watch.py. For roles that may write; None as the advice means go on."""
+    def command(
+        self, request: RoleRequest, command: str, recent: Sequence[str],
+        run: Callable[[Callable[[bytes], None] | None], CommandResult],
+    ) -> tuple[CommandResult, Advice | None]: ...
+    def idle(self, request: RoleRequest, done: str) -> Advice | None: ...
+
+
+def _no_tree(cwd: Path) -> str | None:
+    return None
+
+
 @dataclass(frozen=True)
 class HarnessDeps:
     """Everything a harness may use. app.py builds it; a harness imports no other wiring."""
@@ -458,6 +551,8 @@ class HarnessDeps:
     checks: Checks                           # the sandboxed command runner
     progress: Callable[[Progress], None] = _no_progress
     app_read: Callable[[Mapping[str, Any]], str] | None = None   # only the chat has it: reads the app, never writes
+    tree: Callable[[Path], str | None] = _no_tree    # the worktree's content as one id; None when it cannot be told
+    watch: Watcher | None = None             # looks at a write role that seems stuck
 
 
 class HarnessFactory(Protocol):

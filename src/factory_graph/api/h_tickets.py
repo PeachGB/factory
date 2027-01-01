@@ -25,8 +25,8 @@ def _question_kind(ticket: Ticket) -> str | None:
 def row(ticket: Ticket) -> dict[str, Any]:
     return {
         "id": ticket.id, "project_id": ticket.project_id, "title": ticket.title, "kind": ticket.kind,
-        "template": ticket.template, "priority": ticket.priority, "state": ticket.state, "start": ticket.start,
-        "stage": ticket.stage, "question_kind": _question_kind(ticket), "created_at": ticket.created_at,
+        "template": ticket.template, "priority": ticket.priority, "state": ticket.state, "phase": ticket.phase,
+        "start": ticket.start, "stage": ticket.stage, "question_kind": _question_kind(ticket), "created_at": ticket.created_at,
         "updated_at": ticket.updated_at, "parent_id": ticket.parent_id, "not_before": ticket.not_before,
         "error": ticket.error,
     }
@@ -83,6 +83,8 @@ def view(queue: TicketQueue, ticket: Ticket, ticket_runs: Sequence[Mapping[str, 
         } for c in queue.changes(ticket.id)],
         "generation": ticket.generation,
         "attempts": ticket.attempts,
+        "waits_for": queue.waits_for(ticket.id),
+        "repairs": [{k: r[k] for k in ("at", "step", "kind", "what", "why", "did")} for r in queue.repairs(ticket.id)[0]],
     }
 
 
@@ -263,7 +265,7 @@ def ticket_priority(ctx: RequestContext, params: s.TicketPriorityParams) -> Any:
 
 def _predict(ctx: RequestContext, ticket: Ticket) -> str:
     """What the engine will do with a change (section 8). It decides again when it reads it."""
-    if ticket.state == "done" or ticket.kind == "merge" or (ticket.state == "running" and ticket.stage == "integrate"):
+    if ticket.state in ("done", "split") or ticket.kind == "merge" or (ticket.state == "running" and ticket.stage == "integrate"):
         return "new_ticket"
     stages = ctx.context.queue.read_events(ticket_id=ticket.id, kinds=["stage"], limit=1, latest=True)
     return "reopened" if stages and stages[-1].data.get("round") else "added"
@@ -281,7 +283,7 @@ def change(
     change = queue.add_change(ticket.id, params.text.strip(), now=params.now, also=also)
     current = queue.get(ticket.id) or ticket
     target = ticket.id
-    if current.state == "done":
+    if current.state in ("done", "split"):
         target = str(queue.add_change_ticket(ticket.id, change.id, change.text))
     elif params.now and current.state == "running":
         ctx.context.scheduler.interrupt(ticket.id)
@@ -340,11 +342,27 @@ def ticket_fix(ctx: RequestContext, params: s.TicketFixParams) -> Any:
     return _changed(ctx, fixed)
 
 
+def _use_checks(ctx: RequestContext, ticket: Ticket, checks: list[str]) -> None:
+    """A project without checks takes the ones of the plan that the user accepts: the first ticket makes them pass."""
+    stored = ctx.context.projects.get(str(ticket.project_id))
+    if not checks or stored.doc.checks:
+        return
+    ctx.context.projects.update(stored.doc.model_copy(update={"checks": checks}), stored.hash)
+    with ctx.context.queue.transaction() as conn:
+        ctx.context.queue.append_event(
+            conn, None, "project", {"id": stored.doc.id, "action": "updated"}, project_id=stored.doc.id,
+        )
+
+
 def _decide(ctx: RequestContext, params: Any, decision: str, text: str) -> Any:
     ticket = _ticket(ctx, params.id, "needs_you")
     question = ticket.question or {}
-    if question.get("kind") != "approval" or (question.get("context") or {}).get("tree") != params.tree:
+    context = question.get("context") or {}
+    if question.get("kind") != "approval" or context.get("tree") != params.tree \
+            or question.get("interrupt_id") != params.interrupt_id:
         raise RpcError("CONFLICT", "that result is not the one waiting for approval")
+    if decision == "approve" and context.get("plan"):
+        _use_checks(ctx, ticket, [str(c) for c in context["plan"].get("checks") or []])
     return _changed(ctx, ctx.context.queue.answer(
         ticket.id, text, interrupt_id=params.interrupt_id, decision=decision,
     ))

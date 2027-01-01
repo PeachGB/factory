@@ -36,6 +36,7 @@ ROLE_OUTPUTS = {
     "review": Output.VERDICT,
     "chat": Output.REPLY,
     "intake": Output.PREFLIGHT,
+    "splitter": Output.SPLIT,
 }
 ROLE_ACCESS = {
     "lead": Access.READ,
@@ -49,6 +50,7 @@ ROLE_ACCESS = {
     "review": Access.READ,
     "chat": Access.READ,
     "intake": Access.READ,
+    "splitter": Access.READ,
 }
 FINISH_TOOL = {
     "lead": "submit_plan",
@@ -62,6 +64,7 @@ FINISH_TOOL = {
     "review": "submit_verdict",
     "chat": "submit_reply",
     "intake": "submit_preflight",
+    "splitter": "submit_split",
 }
 
 
@@ -104,6 +107,12 @@ def test_defaults_shape_roles_providers_and_new_settings(tmp_path: Path) -> None
     )
     assert cfg.roles["chat"].models == (ModelRef("opencode-go", "glm-5.3"), sonnet_fallback)
     assert cfg.roles["intake"].models == (ModelRef("opencode-go", "glm-5.3"), sonnet_fallback)
+    assert cfg.roles["splitter"].models == claude_chain
+    assert cfg.roles["splitter"].effort == "high"
+    assert cfg.roles["splitter"].access is Access.READ
+    assert cfg.roles["splitter"].output is Output.SPLIT
+    assert cfg.roles["splitter"].max_turns == 300
+    assert cfg.roles["splitter"].timeout_s == 7200
     for role in cfg.roles.values():
         assert len({model.provider for model in role.models}) >= 2
     assert all(model.provider != "anthropic" for role in cfg.roles.values() for model in role.models)
@@ -135,12 +144,15 @@ def test_defaults_shape_roles_providers_and_new_settings(tmp_path: Path) -> None
     }
     assert cfg.harness.max_handovers == 2
     assert cfg.harness.limit_cooldown_s == 600
+    assert cfg.harness.max_turn_continuations == 2
+    assert cfg.harness.watch_after_s == 300
     assert not hasattr(cfg.harness, "default")
 
     assert cfg.sandbox.mode == "required"
     assert cfg.sandbox.network is False
     assert cfg.sandbox.extra_ro_paths == ()
     assert cfg.sandbox.command_timeout_s == 600
+    assert cfg.sandbox.agent_command_timeout_s == 900
     assert cfg.sandbox.max_output_chars == 30000
     assert cfg.limits == Limits(
         build_rounds=3,
@@ -150,13 +162,25 @@ def test_defaults_shape_roles_providers_and_new_settings(tmp_path: Path) -> None
         max_diff_chars=200000,
         crash_claims=3,
         limit_waits=24,
+        subtickets_per_split=4,
+        split_depth=2,
     )
     assert cfg.git.integration_branch == "dev"
     assert cfg.repos == {}
     assert cfg.service == ServiceConfig(max_parallel=2, event_days=30, notify=True)
     assert cfg.default_pipelines == DefaultPipelines(
-        work="default", research="research", merge="devops",
+        work="default", research="research", merge="devops", subdivide="subdivide",
     )
+
+
+def test_default_pipelines_subdivide_defaults_and_overrides(tmp_path: Path) -> None:
+    assert load(None, _env(tmp_path)).default_pipelines.subdivide == "subdivide"
+    cfg = _load_text(tmp_path, '[default_pipelines]\nsubdivide = "mine"\n')
+    assert cfg.default_pipelines.subdivide == "mine"
+    assert cfg.default_pipelines.work == "default"
+    snapshot = load_settings(tmp_path / "user.toml", _env(tmp_path))
+    assert snapshot.defaults["default_pipelines"]["subdivide"] == "subdivide"
+    assert snapshot.values["default_pipelines"]["subdivide"] == "mine"
 
 
 def test_deep_merge_overrides_and_list_replacement(tmp_path: Path) -> None:
@@ -356,6 +380,7 @@ models = ["claude-code/sonnet"]
     [
         ("[bogus]\nx = 1\n", "bogus"),
         ('[harness]\ndefault = "native"\n', "harness.default"),
+        ("[harness]\nmax_turn_continuations = -1\n", "harness.max_turn_continuations"),
         ("[limits]\nunknown = 1\n", "limits.unknown"),
         ('[sandbox]\nnetwork = "no"\n', "sandbox.network"),
         ("[limits]\nbuild_rounds = true\n", "limits.build_rounds"),
@@ -365,6 +390,8 @@ models = ["claude-code/sonnet"]
         ('[roles.wizard]\nmodels = ["opencode-go/glm-5.3"]\naccess = "read"\n', "roles.wizard"),
         ('[roles.review]\naccess = "write"\n', "roles.review.access"),
         ('[roles.lead]\naccess = "verify"\n', "roles.lead.access"),
+        ('[roles.splitter]\naccess = "verify"\n', "roles.splitter.access"),
+        ('[roles.splitter]\naccess = "write"\n', "roles.splitter.access"),
         ('[roles.qa]\naccess = "write"\n', "roles.qa.access"),
         ('[roles.lead]\naccess = "admin"\n', "roles.lead.access"),
         ('[roles.lead]\nharness = "native"\n', "roles.lead.harness"),
@@ -381,6 +408,7 @@ models = ["claude-code/sonnet"]
         ('[service]\nnotify = "yes"\n', "service.notify"),
         ("[service]\nunknown = 1\n", "service.unknown"),
         ('[default_pipelines]\nwork = ""\n', "default_pipelines.work"),
+        ('[default_pipelines]\nsubdivide = ""\n', "default_pipelines.subdivide"),
         ("[default_pipelines]\nunknown = 1\n", "default_pipelines.unknown"),
         ('[harnesses]\ncustom = "nocolon"\n', "harnesses.custom"),
         ('[sandbox]\nmode = "maybe"\n', "sandbox.mode"),
@@ -685,9 +713,9 @@ def test_owned_files_have_no_forbidden_references() -> None:
     prompt_names = {
         path.name for path in resources.files("factory_graph").joinpath("prompts").iterdir()
     }
-    extra_agents = {"researcher", "resolver", "merge-tester", "merge-reviewer"}
+    extra_agents = {"researcher", "resolver", "merge-tester", "merge-reviewer", "planner"}
     assert prompt_names == {
-        "contract.md", "diagnose.md", *[f"{role}.md" for role in ROLE_OUTPUTS], *[f"{name}.md" for name in extra_agents],
+        "contract.md", "diagnose.md", "advise.md", *[f"{role}.md" for role in ROLE_OUTPUTS], *[f"{name}.md" for name in extra_agents],
     }
 
 
@@ -720,7 +748,7 @@ def test_settings_json_layer_defaults_then_settings_then_config(tmp_path: Path) 
     assert cfg.limits.conflict_rounds == 2
     assert cfg.service == ServiceConfig(max_parallel=4, event_days=30, notify=False)
     assert cfg.default_pipelines == DefaultPipelines(
-        work="custom", research="research", merge="devops",
+        work="custom", research="research", merge="devops", subdivide="subdivide",
     )
     assert cfg.sandbox.network is True
     assert cfg.sandbox.extra_ro_paths == ("~/.cargo/bin",)
@@ -839,3 +867,16 @@ def test_reasoning_effort_support_is_opt_in_and_only_for_openai(tmp_path: Path) 
     for provider, value in (("opencode-go", '"yes"'), ("anthropic", "true"), ("claude-code", "true")):
         with pytest.raises(config_module.ConfigError, match="supports_reasoning_effort"):
             _load_text(tmp_path, f"[providers.{provider}]\nsupports_reasoning_effort = {value}\n")
+
+
+def test_request_timeout_is_a_setting_of_native_providers(tmp_path: Path) -> None:
+    path = tmp_path / "config.toml"
+    entry = '[providers.mine]\nkind = "openai"\nbase_url = "https://x.invalid/v1"\napi_key_env = "K"\n'
+    path.write_text(entry + "request_timeout_s = 90\n", encoding="utf-8")
+    assert dict(load(path, {"HOME": str(tmp_path)}).providers["mine"])["request_timeout_s"] == 90
+    path.write_text(entry + "request_timeout_s = 0\n", encoding="utf-8")
+    with pytest.raises(ConfigError, match="request_timeout_s"):
+        load(path, {"HOME": str(tmp_path)})
+    path.write_text("[providers.claude-code]\nharness = \"claude-code\"\nrequest_timeout_s = 90\n", encoding="utf-8")
+    with pytest.raises(ConfigError, match="request_timeout_s"):
+        load(path, {"HOME": str(tmp_path)})

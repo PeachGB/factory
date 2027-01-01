@@ -121,7 +121,8 @@
             "release",
             "review",
             "chat",
-            "intake"
+            "intake",
+            "splitter"
           ],
           "title": "Role",
           "type": "string"
@@ -557,6 +558,11 @@
           "title": "Checked",
           "type": "boolean"
         },
+        "kept": {
+          "default": 0,
+          "title": "Kept",
+          "type": "integer"
+        },
         "merge_sha": {
           "anyOf": [
             {
@@ -609,7 +615,8 @@
             "needs_you",
             "failed",
             "done",
-            "cancelled"
+            "cancelled",
+            "split"
           ],
           "title": "Ticket State",
           "type": "string"
@@ -666,6 +673,11 @@
           "title": "Checked",
           "type": "boolean"
         },
+        "kept": {
+          "default": 0,
+          "title": "Kept",
+          "type": "integer"
+        },
         "merge_sha": {
           "anyOf": [
             {
@@ -718,7 +730,8 @@
             "needs_you",
             "failed",
             "done",
-            "cancelled"
+            "cancelled",
+            "split"
           ],
           "title": "Ticket State",
           "type": "string"
@@ -789,6 +802,11 @@
           "title": "Checked",
           "type": "boolean"
         },
+        "kept": {
+          "default": 0,
+          "title": "Kept",
+          "type": "integer"
+        },
         "merge_sha": {
           "anyOf": [
             {
@@ -841,7 +859,8 @@
             "needs_you",
             "failed",
             "done",
-            "cancelled"
+            "cancelled",
+            "split"
           ],
           "title": "Ticket State",
           "type": "string"
@@ -978,6 +997,11 @@
           "title": "Checked",
           "type": "boolean"
         },
+        "kept": {
+          "default": 0,
+          "title": "Kept",
+          "type": "integer"
+        },
         "merge_sha": {
           "anyOf": [
             {
@@ -1030,7 +1054,8 @@
             "needs_you",
             "failed",
             "done",
-            "cancelled"
+            "cancelled",
+            "split"
           ],
           "title": "Ticket State",
           "type": "string"
@@ -1978,6 +2003,32 @@
       "title": "ClaudeStatus",
       "type": "object"
     },
+    "Complexity": {
+      "additionalProperties": false,
+      "properties": {
+        "level": {
+          "enum": [
+            "small",
+            "medium",
+            "large"
+          ],
+          "title": "Level",
+          "type": "string"
+        },
+        "why": {
+          "maxLength": 600,
+          "minLength": 1,
+          "title": "Why",
+          "type": "string"
+        }
+      },
+      "required": [
+        "level",
+        "why"
+      ],
+      "title": "Complexity",
+      "type": "object"
+    },
     "ConditionNode": {
       "additionalProperties": false,
       "properties": {
@@ -2236,7 +2287,11 @@
             "started",
             "interrupted",
             "warning",
-            "run_model"
+            "run_model",
+            "turn_continued",
+            "split",
+            "split_requested",
+            "auto_fix"
           ],
           "title": "Kind",
           "type": "string"
@@ -2776,7 +2831,8 @@
                 "needs_you",
                 "failed",
                 "done",
-                "cancelled"
+                "cancelled",
+                "split"
               ],
               "type": "string"
             },
@@ -3260,7 +3316,8 @@
                 "release",
                 "review",
                 "chat",
-                "intake"
+                "intake",
+                "splitter"
               ],
               "type": "string"
             },
@@ -3293,7 +3350,8 @@
             "release",
             "review",
             "chat",
-            "intake"
+            "intake",
+            "splitter"
           ],
           "title": "Role",
           "type": "string"
@@ -4337,6 +4395,11 @@
           "title": "Integration Sha",
           "type": "string"
         },
+        "kept": {
+          "default": 0,
+          "title": "Kept",
+          "type": "integer"
+        },
         "merge_sha": {
           "anyOf": [
             {
@@ -4425,6 +4488,11 @@
           "pattern": "^[0-9a-f]{40}(?:[0-9a-f]{24})?$",
           "title": "Integration Sha",
           "type": "string"
+        },
+        "kept": {
+          "default": 0,
+          "title": "Kept",
+          "type": "integer"
         },
         "merge_sha": {
           "anyOf": [
@@ -4617,10 +4685,23 @@
             "failed",
             "branches",
             "target_rewritten",
-            "too_many"
+            "too_many",
+            "changes_gone"
           ],
           "title": "Reason",
           "type": "string"
+        },
+        "saved": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Saved"
         }
       },
       "required": [
@@ -4654,6 +4735,121 @@
         "state"
       ],
       "title": "MergeEventData",
+      "type": "object"
+    },
+    "MergeJoinParams": {
+      "additionalProperties": false,
+      "properties": {
+        "merge_sha": {
+          "pattern": "^[0-9a-f]{40}(?:[0-9a-f]{24})?$",
+          "title": "Merge Sha",
+          "type": "string"
+        },
+        "ticket_id": {
+          "pattern": "^[a-z][a-z0-9-]{0,31}$",
+          "title": "Ticket Id",
+          "type": "string"
+        }
+      },
+      "required": [
+        "ticket_id",
+        "merge_sha"
+      ],
+      "title": "MergeJoinParams",
+      "type": "object"
+    },
+    "MergeJoinResult": {
+      "additionalProperties": false,
+      "properties": {
+        "blocked": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/MergeBlocked"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null
+        },
+        "checked": {
+          "title": "Checked",
+          "type": "boolean"
+        },
+        "kept": {
+          "default": 0,
+          "title": "Kept",
+          "type": "integer"
+        },
+        "merge_sha": {
+          "anyOf": [
+            {
+              "pattern": "^[0-9a-f]{40}(?:[0-9a-f]{24})?$",
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Merge Sha"
+        },
+        "sources": {
+          "items": {
+            "$ref": "#/$defs/BranchMergeSource"
+          },
+          "title": "Sources",
+          "type": "array"
+        },
+        "state": {
+          "enum": [
+            "preparing",
+            "ready",
+            "merged",
+            "stale",
+            "discarded"
+          ],
+          "title": "State",
+          "type": "string"
+        },
+        "target_branch": {
+          "title": "Target Branch",
+          "type": "string"
+        },
+        "target_sha": {
+          "pattern": "^[0-9a-f]{40}(?:[0-9a-f]{24})?$",
+          "title": "Target Sha",
+          "type": "string"
+        },
+        "ticket_id": {
+          "pattern": "^[a-z][a-z0-9-]{0,31}$",
+          "title": "Ticket Id",
+          "type": "string"
+        },
+        "ticket_state": {
+          "enum": [
+            "queued",
+            "running",
+            "needs_you",
+            "failed",
+            "done",
+            "cancelled",
+            "split"
+          ],
+          "title": "Ticket State",
+          "type": "string"
+        }
+      },
+      "required": [
+        "ticket_id",
+        "state",
+        "ticket_state",
+        "target_branch",
+        "target_sha",
+        "sources",
+        "checked"
+      ],
+      "title": "MergeJoinResult",
       "type": "object"
     },
     "MergeNode": {
@@ -4710,6 +4906,11 @@
           "pattern": "^[0-9a-f]{40}(?:[0-9a-f]{24})?$",
           "title": "Integration Sha",
           "type": "string"
+        },
+        "kept": {
+          "default": 0,
+          "title": "Kept",
+          "type": "integer"
         },
         "merge_sha": {
           "anyOf": [
@@ -4898,6 +5099,8 @@
             "ticket_done",
             "ticket_needs_you",
             "ticket_failed",
+            "ticket_split",
+            "ticket_fixing",
             "providers_unavailable",
             "project_paused",
             "merge_ready"
@@ -4969,6 +5172,11 @@
           "title": "Research",
           "type": "string"
         },
+        "subdivide": {
+          "pattern": "^[a-z][a-z0-9-]{0,31}$",
+          "title": "Subdivide",
+          "type": "string"
+        },
         "work": {
           "pattern": "^[a-z][a-z0-9-]{0,31}$",
           "title": "Work",
@@ -4978,7 +5186,8 @@
       "required": [
         "work",
         "research",
-        "merge"
+        "merge",
+        "subdivide"
       ],
       "title": "PipelineDefaults",
       "type": "object"
@@ -5036,7 +5245,9 @@
           "enum": [
             "work",
             "research",
-            "merge"
+            "merge",
+            "subdivide",
+            "plan"
           ],
           "title": "Kind",
           "type": "string"
@@ -5069,7 +5280,8 @@
                 "integrate": "#/$defs/IntegrateNode",
                 "merge": "#/$defs/MergeNode",
                 "question": "#/$defs/QuestionNode",
-                "report": "#/$defs/ReportNode"
+                "report": "#/$defs/ReportNode",
+                "split": "#/$defs/SplitNode"
               },
               "propertyName": "type"
             },
@@ -5100,6 +5312,9 @@
               },
               {
                 "$ref": "#/$defs/ReportNode"
+              },
+              {
+                "$ref": "#/$defs/SplitNode"
               }
             ]
           },
@@ -5277,7 +5492,9 @@
           "enum": [
             "work",
             "research",
-            "merge"
+            "merge",
+            "subdivide",
+            "plan"
           ],
           "title": "Kind",
           "type": "string"
@@ -5364,7 +5581,9 @@
           "enum": [
             "work",
             "research",
-            "merge"
+            "merge",
+            "subdivide",
+            "plan"
           ],
           "title": "Kind",
           "type": "string"
@@ -5456,6 +5675,17 @@
           "maxItems": 8,
           "title": "Assumptions",
           "type": "array"
+        },
+        "complexity": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/Complexity"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null
         },
         "questions": {
           "items": {
@@ -5683,6 +5913,51 @@
       "title": "ProjectCounts",
       "type": "object"
     },
+    "ProjectCreateParams": {
+      "additionalProperties": false,
+      "properties": {
+        "checks": {
+          "items": {
+            "type": "string"
+          },
+          "title": "Checks",
+          "type": "array"
+        },
+        "folder": {
+          "title": "Folder",
+          "type": "string"
+        },
+        "location": {
+          "title": "Location",
+          "type": "string"
+        },
+        "mode": {
+          "default": "manual",
+          "enum": [
+            "manual",
+            "auto"
+          ],
+          "title": "Mode",
+          "type": "string"
+        },
+        "name": {
+          "title": "Name",
+          "type": "string"
+        },
+        "target_branch": {
+          "default": "main",
+          "title": "Target Branch",
+          "type": "string"
+        }
+      },
+      "required": [
+        "location",
+        "folder",
+        "name"
+      ],
+      "title": "ProjectCreateParams",
+      "type": "object"
+    },
     "ProjectDoc": {
       "additionalProperties": false,
       "properties": {
@@ -5752,6 +6027,15 @@
           "default": null,
           "title": "Network"
         },
+        "on_stop": {
+          "default": "ask",
+          "enum": [
+            "ask",
+            "fix"
+          ],
+          "title": "On Stop",
+          "type": "string"
+        },
         "pipeline": {
           "pattern": "^[a-z][a-z0-9-]{0,31}$",
           "title": "Pipeline",
@@ -5770,6 +6054,12 @@
           "const": 1,
           "title": "Schema",
           "type": "integer"
+        },
+        "subdivide_pipeline": {
+          "default": "subdivide",
+          "pattern": "^[a-z][a-z0-9-]{0,31}$",
+          "title": "Subdivide Pipeline",
+          "type": "string"
         },
         "target_branch": {
           "anyOf": [
@@ -5881,6 +6171,15 @@
           "default": null,
           "title": "Network"
         },
+        "on_stop": {
+          "default": "ask",
+          "enum": [
+            "ask",
+            "fix"
+          ],
+          "title": "On Stop",
+          "type": "string"
+        },
         "pipeline": {
           "pattern": "^[a-z][a-z0-9-]{0,31}$",
           "title": "Pipeline",
@@ -5899,6 +6198,12 @@
           "const": 1,
           "title": "Schema",
           "type": "integer"
+        },
+        "subdivide_pipeline": {
+          "default": "subdivide",
+          "pattern": "^[a-z][a-z0-9-]{0,31}$",
+          "title": "Subdivide Pipeline",
+          "type": "string"
         },
         "target_branch": {
           "anyOf": [
@@ -7086,9 +7391,72 @@
       "title": "ReloadEventData",
       "type": "object"
     },
+    "Repair": {
+      "additionalProperties": false,
+      "description": "What the service did by itself with a stop.",
+      "properties": {
+        "at": {
+          "pattern": "^\\d{4}-\\d{2}-\\d{2}T\\d{2}:\\d{2}:\\d{2}(?:\\.\\d{6})?(?:\\+00:00|Z)$",
+          "title": "At",
+          "type": "string"
+        },
+        "did": {
+          "items": {
+            "type": "string"
+          },
+          "title": "Did",
+          "type": "array"
+        },
+        "kind": {
+          "title": "Kind",
+          "type": "string"
+        },
+        "step": {
+          "enum": [
+            "look",
+            "fix",
+            "stronger",
+            "split",
+            "failed"
+          ],
+          "title": "Step",
+          "type": "string"
+        },
+        "what": {
+          "title": "What",
+          "type": "string"
+        },
+        "why": {
+          "title": "Why",
+          "type": "string"
+        }
+      },
+      "required": [
+        "at",
+        "step",
+        "kind",
+        "what",
+        "why",
+        "did"
+      ],
+      "title": "Repair",
+      "type": "object"
+    },
     "RepoErrorData": {
       "additionalProperties": false,
       "properties": {
+        "detail": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Detail"
+        },
         "reason": {
           "enum": [
             "not_git",
@@ -7096,7 +7464,12 @@
             "lfs",
             "bare",
             "duplicate",
-            "branch"
+            "branch",
+            "not_empty",
+            "is_repo",
+            "location",
+            "folder_name",
+            "create_failed"
           ],
           "title": "Reason",
           "type": "string"
@@ -7505,7 +7878,8 @@
                 "release",
                 "review",
                 "chat",
-                "intake"
+                "intake",
+                "splitter"
               ],
               "type": "string"
             },
@@ -7689,7 +8063,8 @@
                 "release",
                 "review",
                 "chat",
-                "intake"
+                "intake",
+                "splitter"
               ],
               "type": "string"
             },
@@ -8084,6 +8459,27 @@
       "title": "SkillText",
       "type": "object"
     },
+    "SplitNode": {
+      "additionalProperties": false,
+      "properties": {
+        "id": {
+          "pattern": "^[a-z][a-z0-9-]{0,31}$",
+          "title": "Id",
+          "type": "string"
+        },
+        "type": {
+          "const": "split",
+          "title": "Type",
+          "type": "string"
+        }
+      },
+      "required": [
+        "id",
+        "type"
+      ],
+      "title": "SplitNode",
+      "type": "object"
+    },
     "StageEventData": {
       "additionalProperties": false,
       "properties": {
@@ -8418,6 +8814,25 @@
     "Ticket": {
       "additionalProperties": false,
       "properties": {
+        "asks": {
+          "anyOf": [
+            {
+              "enum": [
+                "person",
+                "permission",
+                "budget",
+                "tries",
+                "nothing"
+              ],
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Asks"
+        },
         "assumptions": {
           "items": {
             "type": "string"
@@ -8482,7 +8897,8 @@
           "enum": [
             "work",
             "research",
-            "merge"
+            "merge",
+            "plan"
           ],
           "title": "Kind",
           "type": "string"
@@ -8512,6 +8928,15 @@
           ],
           "default": null,
           "title": "Parent Id"
+        },
+        "phase": {
+          "default": "work",
+          "enum": [
+            "work",
+            "subdivide"
+          ],
+          "title": "Phase",
+          "type": "string"
         },
         "pipeline": {
           "anyOf": [
@@ -8576,6 +9001,13 @@
           "default": null,
           "title": "Question Kind"
         },
+        "repairs": {
+          "items": {
+            "$ref": "#/$defs/Repair"
+          },
+          "title": "Repairs",
+          "type": "array"
+        },
         "result": {
           "anyOf": [
             {
@@ -8617,7 +9049,8 @@
             "needs_you",
             "failed",
             "done",
-            "cancelled"
+            "cancelled",
+            "split"
           ],
           "title": "State",
           "type": "string"
@@ -8628,7 +9061,8 @@
             "feature",
             "bug",
             "refactor",
-            "research"
+            "research",
+            "plan"
           ],
           "title": "Template",
           "type": "string"
@@ -8641,6 +9075,17 @@
           "pattern": "^\\d{4}-\\d{2}-\\d{2}T\\d{2}:\\d{2}:\\d{2}(?:\\.\\d{6})?(?:\\+00:00|Z)$",
           "title": "Updated At",
           "type": "string"
+        },
+        "waits_for": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/WaitsFor"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null
         }
       },
       "required": [
@@ -8660,7 +9105,8 @@
         "checks",
         "changes",
         "generation",
-        "attempts"
+        "attempts",
+        "repairs"
       ],
       "title": "Ticket",
       "type": "object"
@@ -8745,7 +9191,8 @@
           "enum": [
             "work",
             "research",
-            "merge"
+            "merge",
+            "plan"
           ],
           "title": "Kind",
           "type": "string"
@@ -8775,6 +9222,15 @@
           ],
           "default": null,
           "title": "Parent Id"
+        },
+        "phase": {
+          "default": "work",
+          "enum": [
+            "work",
+            "subdivide"
+          ],
+          "title": "Phase",
+          "type": "string"
         },
         "priority": {
           "enum": [
@@ -8838,7 +9294,8 @@
             "needs_you",
             "failed",
             "done",
-            "cancelled"
+            "cancelled",
+            "split"
           ],
           "title": "State",
           "type": "string"
@@ -8849,7 +9306,8 @@
             "feature",
             "bug",
             "refactor",
-            "research"
+            "research",
+            "plan"
           ],
           "title": "Template",
           "type": "string"
@@ -8933,7 +9391,8 @@
           "enum": [
             "work",
             "research",
-            "merge"
+            "merge",
+            "plan"
           ],
           "title": "Kind",
           "type": "string"
@@ -8963,6 +9422,15 @@
           ],
           "default": null,
           "title": "Parent Id"
+        },
+        "phase": {
+          "default": "work",
+          "enum": [
+            "work",
+            "subdivide"
+          ],
+          "title": "Phase",
+          "type": "string"
         },
         "priority": {
           "enum": [
@@ -9026,7 +9494,8 @@
             "needs_you",
             "failed",
             "done",
-            "cancelled"
+            "cancelled",
+            "split"
           ],
           "title": "State",
           "type": "string"
@@ -9037,7 +9506,8 @@
             "feature",
             "bug",
             "refactor",
-            "research"
+            "research",
+            "plan"
           ],
           "title": "Template",
           "type": "string"
@@ -9110,7 +9580,8 @@
           "enum": [
             "work",
             "research",
-            "merge"
+            "merge",
+            "plan"
           ],
           "title": "Kind",
           "type": "string"
@@ -9140,6 +9611,15 @@
           ],
           "default": null,
           "title": "Parent Id"
+        },
+        "phase": {
+          "default": "work",
+          "enum": [
+            "work",
+            "subdivide"
+          ],
+          "title": "Phase",
+          "type": "string"
         },
         "priority": {
           "enum": [
@@ -9203,7 +9683,8 @@
             "needs_you",
             "failed",
             "done",
-            "cancelled"
+            "cancelled",
+            "split"
           ],
           "title": "State",
           "type": "string"
@@ -9214,7 +9695,8 @@
             "feature",
             "bug",
             "refactor",
-            "research"
+            "research",
+            "plan"
           ],
           "title": "Template",
           "type": "string"
@@ -9355,7 +9837,8 @@
             "feature",
             "bug",
             "refactor",
-            "research"
+            "research",
+            "plan"
           ],
           "title": "Template",
           "type": "string"
@@ -9381,6 +9864,25 @@
     "TicketCreateResult": {
       "additionalProperties": false,
       "properties": {
+        "asks": {
+          "anyOf": [
+            {
+              "enum": [
+                "person",
+                "permission",
+                "budget",
+                "tries",
+                "nothing"
+              ],
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Asks"
+        },
         "assumptions": {
           "items": {
             "type": "string"
@@ -9445,7 +9947,8 @@
           "enum": [
             "work",
             "research",
-            "merge"
+            "merge",
+            "plan"
           ],
           "title": "Kind",
           "type": "string"
@@ -9475,6 +9978,15 @@
           ],
           "default": null,
           "title": "Parent Id"
+        },
+        "phase": {
+          "default": "work",
+          "enum": [
+            "work",
+            "subdivide"
+          ],
+          "title": "Phase",
+          "type": "string"
         },
         "pipeline": {
           "anyOf": [
@@ -9539,6 +10051,13 @@
           "default": null,
           "title": "Question Kind"
         },
+        "repairs": {
+          "items": {
+            "$ref": "#/$defs/Repair"
+          },
+          "title": "Repairs",
+          "type": "array"
+        },
         "result": {
           "anyOf": [
             {
@@ -9580,7 +10099,8 @@
             "needs_you",
             "failed",
             "done",
-            "cancelled"
+            "cancelled",
+            "split"
           ],
           "title": "State",
           "type": "string"
@@ -9591,7 +10111,8 @@
             "feature",
             "bug",
             "refactor",
-            "research"
+            "research",
+            "plan"
           ],
           "title": "Template",
           "type": "string"
@@ -9604,6 +10125,17 @@
           "pattern": "^\\d{4}-\\d{2}-\\d{2}T\\d{2}:\\d{2}:\\d{2}(?:\\.\\d{6})?(?:\\+00:00|Z)$",
           "title": "Updated At",
           "type": "string"
+        },
+        "waits_for": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/WaitsFor"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null
         }
       },
       "required": [
@@ -9623,7 +10155,8 @@
         "checks",
         "changes",
         "generation",
-        "attempts"
+        "attempts",
+        "repairs"
       ],
       "title": "TicketCreateResult",
       "type": "object"
@@ -9677,7 +10210,8 @@
           "enum": [
             "work",
             "research",
-            "merge"
+            "merge",
+            "plan"
           ],
           "title": "Kind",
           "type": "string"
@@ -9707,6 +10241,15 @@
           ],
           "default": null,
           "title": "Parent Id"
+        },
+        "phase": {
+          "default": "work",
+          "enum": [
+            "work",
+            "subdivide"
+          ],
+          "title": "Phase",
+          "type": "string"
         },
         "priority": {
           "enum": [
@@ -9770,7 +10313,8 @@
             "needs_you",
             "failed",
             "done",
-            "cancelled"
+            "cancelled",
+            "split"
           ],
           "title": "State",
           "type": "string"
@@ -9781,7 +10325,8 @@
             "feature",
             "bug",
             "refactor",
-            "research"
+            "research",
+            "plan"
           ],
           "title": "Template",
           "type": "string"
@@ -9944,7 +10489,8 @@
           "enum": [
             "work",
             "research",
-            "merge"
+            "merge",
+            "plan"
           ],
           "title": "Kind",
           "type": "string"
@@ -9974,6 +10520,15 @@
           ],
           "default": null,
           "title": "Parent Id"
+        },
+        "phase": {
+          "default": "work",
+          "enum": [
+            "work",
+            "subdivide"
+          ],
+          "title": "Phase",
+          "type": "string"
         },
         "priority": {
           "enum": [
@@ -10037,7 +10592,8 @@
             "needs_you",
             "failed",
             "done",
-            "cancelled"
+            "cancelled",
+            "split"
           ],
           "title": "State",
           "type": "string"
@@ -10048,7 +10604,8 @@
             "feature",
             "bug",
             "refactor",
-            "research"
+            "research",
+            "plan"
           ],
           "title": "Template",
           "type": "string"
@@ -10162,7 +10719,8 @@
           "enum": [
             "work",
             "research",
-            "merge"
+            "merge",
+            "plan"
           ],
           "title": "Kind",
           "type": "string"
@@ -10192,6 +10750,15 @@
           ],
           "default": null,
           "title": "Parent Id"
+        },
+        "phase": {
+          "default": "work",
+          "enum": [
+            "work",
+            "subdivide"
+          ],
+          "title": "Phase",
+          "type": "string"
         },
         "priority": {
           "enum": [
@@ -10255,7 +10822,8 @@
             "needs_you",
             "failed",
             "done",
-            "cancelled"
+            "cancelled",
+            "split"
           ],
           "title": "State",
           "type": "string"
@@ -10266,7 +10834,8 @@
             "feature",
             "bug",
             "refactor",
-            "research"
+            "research",
+            "plan"
           ],
           "title": "Template",
           "type": "string"
@@ -10340,7 +10909,8 @@
                   "needs_you",
                   "failed",
                   "done",
-                  "cancelled"
+                  "cancelled",
+                  "split"
                 ],
                 "type": "string"
               },
@@ -10427,7 +10997,8 @@
             "feature",
             "bug",
             "refactor",
-            "research"
+            "research",
+            "plan"
           ],
           "title": "Template",
           "type": "string"
@@ -10515,7 +11086,8 @@
           "enum": [
             "work",
             "research",
-            "merge"
+            "merge",
+            "plan"
           ],
           "title": "Kind",
           "type": "string"
@@ -10545,6 +11117,15 @@
           ],
           "default": null,
           "title": "Parent Id"
+        },
+        "phase": {
+          "default": "work",
+          "enum": [
+            "work",
+            "subdivide"
+          ],
+          "title": "Phase",
+          "type": "string"
         },
         "priority": {
           "enum": [
@@ -10608,7 +11189,8 @@
             "needs_you",
             "failed",
             "done",
-            "cancelled"
+            "cancelled",
+            "split"
           ],
           "title": "State",
           "type": "string"
@@ -10619,7 +11201,8 @@
             "feature",
             "bug",
             "refactor",
-            "research"
+            "research",
+            "plan"
           ],
           "title": "Template",
           "type": "string"
@@ -10708,7 +11291,8 @@
           "enum": [
             "work",
             "research",
-            "merge"
+            "merge",
+            "plan"
           ],
           "title": "Kind",
           "type": "string"
@@ -10738,6 +11322,15 @@
           ],
           "default": null,
           "title": "Parent Id"
+        },
+        "phase": {
+          "default": "work",
+          "enum": [
+            "work",
+            "subdivide"
+          ],
+          "title": "Phase",
+          "type": "string"
         },
         "priority": {
           "enum": [
@@ -10801,7 +11394,8 @@
             "needs_you",
             "failed",
             "done",
-            "cancelled"
+            "cancelled",
+            "split"
           ],
           "title": "State",
           "type": "string"
@@ -10812,7 +11406,8 @@
             "feature",
             "bug",
             "refactor",
-            "research"
+            "research",
+            "plan"
           ],
           "title": "Template",
           "type": "string"
@@ -10885,7 +11480,8 @@
           "enum": [
             "work",
             "research",
-            "merge"
+            "merge",
+            "plan"
           ],
           "title": "Kind",
           "type": "string"
@@ -10915,6 +11511,15 @@
           ],
           "default": null,
           "title": "Parent Id"
+        },
+        "phase": {
+          "default": "work",
+          "enum": [
+            "work",
+            "subdivide"
+          ],
+          "title": "Phase",
+          "type": "string"
         },
         "priority": {
           "enum": [
@@ -10978,7 +11583,8 @@
             "needs_you",
             "failed",
             "done",
-            "cancelled"
+            "cancelled",
+            "split"
           ],
           "title": "State",
           "type": "string"
@@ -10989,7 +11595,8 @@
             "feature",
             "bug",
             "refactor",
-            "research"
+            "research",
+            "plan"
           ],
           "title": "Template",
           "type": "string"
@@ -11047,7 +11654,8 @@
           "enum": [
             "work",
             "research",
-            "merge"
+            "merge",
+            "plan"
           ],
           "title": "Kind",
           "type": "string"
@@ -11077,6 +11685,15 @@
           ],
           "default": null,
           "title": "Parent Id"
+        },
+        "phase": {
+          "default": "work",
+          "enum": [
+            "work",
+            "subdivide"
+          ],
+          "title": "Phase",
+          "type": "string"
         },
         "priority": {
           "enum": [
@@ -11140,7 +11757,8 @@
             "needs_you",
             "failed",
             "done",
-            "cancelled"
+            "cancelled",
+            "split"
           ],
           "title": "State",
           "type": "string"
@@ -11151,7 +11769,8 @@
             "feature",
             "bug",
             "refactor",
-            "research"
+            "research",
+            "plan"
           ],
           "title": "Template",
           "type": "string"
@@ -11224,7 +11843,8 @@
           "enum": [
             "work",
             "research",
-            "merge"
+            "merge",
+            "plan"
           ],
           "title": "Kind",
           "type": "string"
@@ -11254,6 +11874,15 @@
           ],
           "default": null,
           "title": "Parent Id"
+        },
+        "phase": {
+          "default": "work",
+          "enum": [
+            "work",
+            "subdivide"
+          ],
+          "title": "Phase",
+          "type": "string"
         },
         "priority": {
           "enum": [
@@ -11317,7 +11946,8 @@
             "needs_you",
             "failed",
             "done",
-            "cancelled"
+            "cancelled",
+            "split"
           ],
           "title": "State",
           "type": "string"
@@ -11328,7 +11958,8 @@
             "feature",
             "bug",
             "refactor",
-            "research"
+            "research",
+            "plan"
           ],
           "title": "Template",
           "type": "string"
@@ -11454,6 +12085,25 @@
     "TicketUpdateResult": {
       "additionalProperties": false,
       "properties": {
+        "asks": {
+          "anyOf": [
+            {
+              "enum": [
+                "person",
+                "permission",
+                "budget",
+                "tries",
+                "nothing"
+              ],
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Asks"
+        },
         "assumptions": {
           "items": {
             "type": "string"
@@ -11518,7 +12168,8 @@
           "enum": [
             "work",
             "research",
-            "merge"
+            "merge",
+            "plan"
           ],
           "title": "Kind",
           "type": "string"
@@ -11548,6 +12199,15 @@
           ],
           "default": null,
           "title": "Parent Id"
+        },
+        "phase": {
+          "default": "work",
+          "enum": [
+            "work",
+            "subdivide"
+          ],
+          "title": "Phase",
+          "type": "string"
         },
         "pipeline": {
           "anyOf": [
@@ -11612,6 +12272,13 @@
           "default": null,
           "title": "Question Kind"
         },
+        "repairs": {
+          "items": {
+            "$ref": "#/$defs/Repair"
+          },
+          "title": "Repairs",
+          "type": "array"
+        },
         "result": {
           "anyOf": [
             {
@@ -11653,7 +12320,8 @@
             "needs_you",
             "failed",
             "done",
-            "cancelled"
+            "cancelled",
+            "split"
           ],
           "title": "State",
           "type": "string"
@@ -11664,7 +12332,8 @@
             "feature",
             "bug",
             "refactor",
-            "research"
+            "research",
+            "plan"
           ],
           "title": "Template",
           "type": "string"
@@ -11677,6 +12346,17 @@
           "pattern": "^\\d{4}-\\d{2}-\\d{2}T\\d{2}:\\d{2}:\\d{2}(?:\\.\\d{6})?(?:\\+00:00|Z)$",
           "title": "Updated At",
           "type": "string"
+        },
+        "waits_for": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/WaitsFor"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null
         }
       },
       "required": [
@@ -11696,7 +12376,8 @@
         "checks",
         "changes",
         "generation",
-        "attempts"
+        "attempts",
+        "repairs"
       ],
       "title": "TicketUpdateResult",
       "type": "object"
@@ -11794,6 +12475,31 @@
       "title": "TryEventData",
       "type": "object"
     },
+    "TurnContinuedEventData": {
+      "additionalProperties": false,
+      "properties": {
+        "continuation": {
+          "minimum": 1,
+          "title": "Continuation",
+          "type": "integer"
+        },
+        "role": {
+          "title": "Role",
+          "type": "string"
+        },
+        "session_id": {
+          "title": "Session Id",
+          "type": "string"
+        }
+      },
+      "required": [
+        "role",
+        "session_id",
+        "continuation"
+      ],
+      "title": "TurnContinuedEventData",
+      "type": "object"
+    },
     "UnregisteredRepo": {
       "additionalProperties": false,
       "properties": {
@@ -11874,6 +12580,26 @@
         "cache_read_tokens"
       ],
       "title": "UsageEventData",
+      "type": "object"
+    },
+    "WaitsFor": {
+      "additionalProperties": false,
+      "properties": {
+        "id": {
+          "pattern": "^[a-z][a-z0-9-]{0,31}$",
+          "title": "Id",
+          "type": "string"
+        },
+        "title": {
+          "title": "Title",
+          "type": "string"
+        }
+      },
+      "required": [
+        "id",
+        "title"
+      ],
+      "title": "WaitsFor",
       "type": "object"
     },
     "WorkerInfo": {
@@ -12092,6 +12818,12 @@
     "settings": {
       "$ref": "#/$defs/SettingsEventData"
     },
+    "split": {
+      "$ref": "#/$defs/TicketEventData"
+    },
+    "split_requested": {
+      "$ref": "#/$defs/TicketEventData"
+    },
     "stage": {
       "$ref": "#/$defs/StageEventData"
     },
@@ -12106,6 +12838,9 @@
     },
     "try": {
       "$ref": "#/$defs/TryEventData"
+    },
+    "turn_continued": {
+      "$ref": "#/$defs/TurnContinuedEventData"
     },
     "usage": {
       "$ref": "#/$defs/UsageEventData"
@@ -12547,6 +13282,20 @@
         "$ref": "#/$defs/MergeDiscardResult"
       }
     },
+    "merge.join": {
+      "errors": [
+        "MERGE",
+        "BAD_STATE",
+        "CONFLICT"
+      ],
+      "mutates": true,
+      "params": {
+        "$ref": "#/$defs/MergeJoinParams"
+      },
+      "result": {
+        "$ref": "#/$defs/MergeJoinResult"
+      }
+    },
     "merge.prepare": {
       "errors": [
         "MERGE",
@@ -12647,6 +13396,19 @@
       "mutates": true,
       "params": {
         "$ref": "#/$defs/ProjectAddParams"
+      },
+      "result": {
+        "$ref": "#/$defs/ProjectAddResult"
+      }
+    },
+    "project.create": {
+      "errors": [
+        "REPO",
+        "INVALID_DOCUMENT"
+      ],
+      "mutates": true,
+      "params": {
+        "$ref": "#/$defs/ProjectCreateParams"
       },
       "result": {
         "$ref": "#/$defs/ProjectAddResult"

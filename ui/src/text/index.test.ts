@@ -254,12 +254,13 @@ describe("branch merge copy", () => {
   it("maps MERGE and branch reasons in both languages", () => {
     const es = createText("es");
     const en = createText("en");
-    for (const reason of ["branches", "target_rewritten", "too_many"]) {
+    for (const reason of ["branches", "target_rewritten", "too_many", "changes_gone"]) {
       expect(es.mergeReason(reason)).toBe(es.errorText(new ApiError("MERGE", { reason }, "")));
       expect(en.mergeReason(reason)).toBe(en.errorText(new ApiError("MERGE", { reason }, "")));
     }
     expect(es.mergeReason("branches")).toBe("Algunas ramas ya no se pueden elegir. Revisá las marcadas.");
     expect(en.mergeReason("too_many")).toBe("There are already 5 open branch merges. Finish or discard one.");
+    expect(es.errorText(new ApiError("MERGE", { reason: "failed", saved: "refs/x/1" }, ""))).toContain("refs/x/1");
     const reasons = ["encoding", "name", "symbolic", "not_commit", "missing", "moved", "integration", "ticket", "destination", "duplicate", "contained", "unrelated", "filters"];
     for (const reason of reasons) {
       expect(es.branchReason(reason), reason).not.toBe("");
@@ -347,6 +348,70 @@ describe("models and agent panel copy", () => {
     for (const [key, expectedEs, expectedEn] of cases) {
       expect(es.t(key), `es ${key}`).toBe(expectedEs);
       expect(en.t(key), `en ${key}`).toBe(expectedEn);
+    }
+  });
+});
+
+describe("split and subdivide copy", () => {
+  it("has Spanish and English text for every split surface", () => {
+    const es = createText("es");
+    const en = createText("en");
+    const cases: [Parameters<typeof es.t>[0], string, string][] = [
+      ["stateSplit", "Partido", "Split"],
+      ["ticketSplitDone", "Se partió en 2 subtickets", "Split into 2 subtickets"],
+      ["ticketSplitReason", "Motivo: dos partes", "Reason: two parts"],
+      ["ticketSplitChildren", "Subtickets", "Subtickets"],
+      ["ticketSubdivideNotice", "Se está partiendo en subtickets. Motivo: dos partes", "Being split into subtickets. Reason: two parts"],
+      ["ticketSubdivideNoticeNoReason", "Se está partiendo en subtickets.", "Being split into subtickets."],
+      ["ticketOrigin", "Viene del ticket t-1", "Comes from ticket t-1"],
+      ["pipelinesSubdivide", "Subdivisión", "Subdivision"],
+      ["pipelineKindSubdivide", "Subdivisión", "Subdivision"],
+      ["pipelineKindSubdivideHelp", "Parte un ticket demasiado grande en subtickets.", "Splits a ticket that is too large into subtickets."],
+      ["pipelinesForSubdivide", "Para subdividir", "For splitting"],
+      ["pieceSplit", "Partir", "Split"],
+      ["aboutSplit", "Carga los subtickets que armó el splitter. Es siempre el final.", "Queues the subtickets the splitter made. Always the end."],
+      ["questionSplitDepthTitle", "Se llegó al límite de subdivisiones", "The split depth limit was reached"],
+      ["questionSplitDepthHelp", "El lead quiere volver a partir este ticket, pero ya está en la profundidad máxima. Dejale una indicación para que lo planifique como un solo ticket, o abandonalo.", "The lead wants to split this ticket again, but it is already at the maximum depth. Leave an instruction so it plans it as one ticket, or abandon it."],
+    ];
+    for (const [key, expectedEs, expectedEn] of cases) {
+      expect(es.t(key, { n: 2, reason: "dos partes", id: "t-1" }), `es ${key}`).toBe(expectedEs);
+      expect(en.t(key, { n: 2, reason: "two parts", id: "t-1" }), `en ${key}`).toBe(expectedEn);
+    }
+    expect(es.pieceName("split")).toBe("Partir");
+    expect(en.pieceName("split")).toBe("Split");
+    expect(es.roleName("splitter")).toBe("División");
+    expect(en.roleName("splitter")).toBe("Splitter");
+    const question = es.question("split_depth");
+    expect(question?.title).toBe("Se llegó al límite de subdivisiones");
+    expect(question?.quick).toBeUndefined();
+    expect(en.question("split_depth")?.title).toBe("The split depth limit was reached");
+  });
+
+  it("maps the split state to its chip tone and icon", () => {
+    const es = createText("es");
+    const en = createText("en");
+    const row = { state: "split" as const, start: "auto" as const, question_kind: null, not_before: null };
+    expect(es.ticketState(row, false)).toEqual({ text: "Partido", tone: "ok", icon: "pipe" });
+    expect(en.ticketState(row, false)).toEqual({ text: "Split", tone: "ok", icon: "pipe" });
+  });
+
+  it("translates the subdivide pipeline validation issues in English", () => {
+    const en = createText("en");
+    const cases: [string, string][] = [
+      ["La entrada de una pipeline de subdivisión tiene que ser el splitter.", "A subdivide pipeline must start with the splitter."],
+      ["Tiene que haber un solo agente en una pipeline de subdivisión.", "A subdivide pipeline must have exactly one agent."],
+      ["La subdivisión tiene que terminar en un solo nodo split.", "Subdivision must finish at exactly one split node."],
+      ["La subdivisión no puede tener nodos de aprobación.", "Subdivision cannot have approval nodes."],
+      ["La subdivisión no puede hacer preguntas.", "Subdivision cannot ask questions."],
+      ["La subdivisión no usa el nodo integrate.", "Subdivision does not use the integrate node."],
+      ["La subdivisión no puede tener condiciones.", "Subdivision cannot have conditions."],
+      ["La subdivisión no puede tener grupos.", "Subdivision cannot have groups."],
+      ["La subdivisión no puede tener agentes que escriban.", "Subdivision cannot have writing agents."],
+      ["La subdivisión no puede tener checks.", "Subdivision cannot have checks."],
+      ["La subdivisión no tiene fixer.", "Subdivision has no fixer."],
+    ];
+    for (const [message, expected] of cases) {
+      expect(en.issueText({ message }), message).toBe(expected);
     }
   });
 });

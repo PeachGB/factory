@@ -62,7 +62,7 @@ export function slotStates(all: Stage[], ticket: Pick<Ticket, "state" | "stage" 
       const run = last.get(id);
       if (asking && (askNode === id || (ticket.question?.kind === "approval" && id === "approval"))) out[id] = "calling";
       else if (ticket.state === "running" && (run?.state === "running" || (stage === id && !run))) out[id] = "working";
-      else if (!run) out[id] = ticket.state === "done" ? (last.size && i < furthest ? "skipped" : "ok") : i < furthest && stage !== id ? "skipped" : "waiting";
+      else if (!run) out[id] = ticket.state === "done" || ticket.state === "split" ? (last.size && i < furthest ? "skipped" : "ok") : i < furthest && stage !== id ? "skipped" : "waiting";
       else if (run.state === "ok") out[id] = rejected(run) ? "rejected" : "ok";
       else out[id] = run.state === "interrupted" || run.state === "running" ? "waiting" : "failed";
     }

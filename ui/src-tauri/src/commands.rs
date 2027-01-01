@@ -118,11 +118,20 @@ fn dialog_strings(language: Option<&str>) -> (&'static str, &'static str, &'stat
     }
 }
 
+/// The title of the folder dialog: for a repository, or for where a new project goes.
+fn folder_title(language: Option<&str>, location: bool) -> &'static str {
+    match (location, is_english(language)) {
+        (false, _) => dialog_strings(language).0,
+        (true, true) => "Choose where to create the project folder",
+        (true, false) => "Elegí dónde crear la carpeta del proyecto",
+    }
+}
+
 #[tauri::command]
-pub async fn pick_repo(app: AppHandle, language: Option<String>) -> Result<Option<String>, Value> {
+pub async fn pick_repo(app: AppHandle, language: Option<String>, location: Option<bool>) -> Result<Option<String>, Value> {
     let (tx, rx) = oneshot::channel();
-    let (repo_title, _, _, _) = dialog_strings(language.as_deref());
-    app.dialog().file().set_title(repo_title).pick_folder(move |p| { let _ = tx.send(p); });
+    let title = folder_title(language.as_deref(), location.unwrap_or(false));
+    app.dialog().file().set_title(title).pick_folder(move |p| { let _ = tx.send(p); });
     let picked = rx.await.ok().flatten().and_then(|p| p.into_path().ok());
     Ok(picked.map(|p| p.to_string_lossy().into_owned()))
 }
@@ -604,6 +613,9 @@ exit 1"#;
         assert_eq!(dialog_strings(None).0, "Elegí la carpeta del repositorio");
         assert_eq!(dialog_strings(Some("en")).0, "Choose the repository folder");
         assert_eq!(dialog_strings(Some("en")).3, "Export");
+        assert_eq!(folder_title(None, false), "Elegí la carpeta del repositorio");
+        assert_eq!(folder_title(None, true), "Elegí dónde crear la carpeta del proyecto");
+        assert_eq!(folder_title(Some("en"), true), "Choose where to create the project folder");
         assert!(service_start_messages(Some("en")).0.starts_with("The service could not start."));
         assert!(service_start_messages(Some("en")).1.contains("unmask"));
         assert!(service_start_messages(None).0.starts_with("El servicio no pudo arrancar."));

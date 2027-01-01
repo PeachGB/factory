@@ -25,7 +25,7 @@ export const tauriTransport: Transport = {
   },
   openFolder: (kind, id) => invoke("open_folder", { kind, id }),
   openLink: (url) => invoke("open_link", { url }),
-  pickRepo: (language) => invoke("pick_repo", { language }),
+  pickRepo: (language, forLocation) => invoke("pick_repo", { language, location: forLocation }),
   pickImport: (language) => invoke("pick_import", { language }),
   saveExport: (kind, id, language) => invoke("save_export", { kind, id, language }),
   startService: (language) => invoke("start_service", { language }),

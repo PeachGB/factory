@@ -6,6 +6,7 @@ import json
 import os
 import re
 import shutil
+import tempfile
 import threading
 import time
 from collections.abc import Callable, Iterator, Mapping, Sequence
@@ -22,10 +23,11 @@ from langgraph.checkpoint.memory import InMemorySaver
 
 from . import graph, proc
 from . import config as config_module
-from .config import Config, load, load_prompt
+from .config import Config, advice_prompt, load, load_prompt
 from .contracts import (
     OUTPUT_MODELS,
     Access,
+    Advice,
     Checks,
     CommandResult,
     DiffResult,
@@ -36,6 +38,7 @@ from .contracts import (
     NullRecorder,
     Output,
     Progress,
+    RoleRequest,
     RoleResult,
     Status,
     Usage,
@@ -56,6 +59,7 @@ from .rescue import Rescue
 from .runlog import Recorder
 from .sandbox import SandboxRunner, SandboxSettings
 from .secrets import SecretStore
+from .watch import ADVICE_TIMEOUT_S, ADVICE_TURNS, Watch
 
 
 class AppError(RuntimeError):
@@ -199,6 +203,16 @@ class _QueueFollowUps:
         return self.queue.add_followup(parent_id, key, title, details)
 
 
+class _QueueSubtickets:
+    """The ticket queue's subtickets, as the engine sees them."""
+
+    def __init__(self, queue: TicketQueue) -> None:
+        self.queue = queue
+
+    def add(self, parent_id: str, key: str, title: str, details: str) -> str:
+        return self.queue.add_subticket(parent_id, key, title, details)
+
+
 class _MemoryFollowUps:
     def __init__(self) -> None:
         self.records: list[dict[str, str]] = []
@@ -215,6 +229,29 @@ class _MemoryFollowUps:
         return ticket_id
 
 
+class _MemorySubtickets:
+    def __init__(self) -> None:
+        self.records: list[dict[str, str]] = []
+
+    def add(self, parent_id: str, key: str, title: str, details: str) -> str:
+        ticket_id = f"dry-subticket-{len(self.records) + 1}"
+        self.records.append({
+            "parent_id": parent_id,
+            "key": key,
+            "title": title,
+            "details": details,
+            "ticket_id": ticket_id,
+        })
+        return ticket_id
+
+
+def _has_nested_git(root: Path) -> bool:
+    for folder, dirs, files in os.walk(root):
+        if folder != str(root) and (".git" in dirs or ".git" in files):
+            return True
+    return False
+
+
 class _NoChecks:
     def run(self, command: str, cwd: Path, access: Access, timeout_s: int) -> CommandResult:
         return CommandResult(
@@ -223,15 +260,20 @@ class _NoChecks:
 
 
 class _RoutingChecks:
+    """The commands of the agents. The project's own checks do not pass here and keep their longer limit."""
+
     def __init__(self, app: App) -> None:
         self.app = app
 
     def run(
         self, command: str, cwd: Path, access: Access, timeout_s: int,
+        on_output: Callable[[bytes], None] | None = None,
     ) -> CommandResult:
-        return self.app._checks_for_workspace(Path(cwd)).run(
-            command, cwd, access, timeout_s,
-        )
+        limit = min(timeout_s, self.app.config.sandbox.agent_command_timeout_s)
+        checks = self.app._checks_for_workspace(Path(cwd))
+        if on_output is not None and isinstance(checks, SandboxRunner):
+            return checks.run(command, cwd, access, limit, on_output=on_output)
+        return checks.run(command, cwd, access, limit)
 
 
 def _primary_ref(config: Config, role: str) -> ModelRef:
@@ -276,6 +318,7 @@ class App:
         self._sandbox_cache: dict[str, SandboxRunner] = {}
         self.rescue = None if rescue is None else rescue(self)
         self.plain_dirs: set[Path] = set()      # folders a job reads that are no ticket's worktree
+        self._last_trees: dict[Path, str] = {}
 
         self.secrets = SecretStore()
         key_names: set[str] = set()
@@ -296,6 +339,9 @@ class App:
         self.follow_ups = (
             _QueueFollowUps(queue) if queue is not None else _MemoryFollowUps()
         )
+        self.subtickets = (
+            _QueueSubtickets(queue) if queue is not None else _MemorySubtickets()
+        )
         self._harness_deps = HarnessDeps(
             state_dir=self.state_dir,
             secret=self.secrets.get,
@@ -304,6 +350,11 @@ class App:
             checks=_RoutingChecks(self),
             progress=self._progress,
             app_read=app_read,
+            tree=self._harness_tree,
+            watch=Watch(
+                after_s=config.harness.watch_after_s, ask=self._ask_advice, drop=self._drop_advice,
+                offline=self._offline, changes=self._last_changes, redact=self.secrets.redact,
+            ),
         )
         self._filter_harness, filter_providers = self._filter_for_harness(harness)
         self._providers = filter_providers
@@ -568,6 +619,72 @@ class App:
             info, path=path, max_chars=self.config.limits.max_diff_chars,
         )
 
+    def _harness_tree(self, cwd: Path) -> str | None:
+        """The worktree between two calls of its agent. A repository an agent made inside it (a test fixture) is
+        left alone: a snapshot would move it away while the agent still works with it."""
+        found = None if Path(cwd) in self.plain_dirs else self.workspace.lookup(cwd)
+        if found is None or _has_nested_git(Path(found[0].path)):
+            return None
+        try:
+            tree = self.workspace.snapshot(found[0])
+        except WorkspaceError:
+            return None
+        self._last_trees[Path(cwd)] = tree
+        return tree
+
+    # --- for watch.py: these run while a command of the agent is still writing in its worktree ---
+
+    def _offline(self, request: RoleRequest) -> bool:
+        checks = self._checks_for_workspace(request.cwd)
+        return isinstance(checks, SandboxRunner) and checks.mode == "required" and not checks.network
+
+    def _last_changes(self, request: RoleRequest) -> str:
+        found, tree = self.workspace.lookup(request.cwd), self._last_trees.get(Path(request.cwd))
+        diff_tree = getattr(self.workspace.inner, "diff_tree", None)
+        if found is None or tree is None or diff_tree is None:
+            return ""
+        diff = self.workspace.diff_tree(found[0], tree, max_chars=self.config.limits.max_diff_chars)
+        # Hidden before cutting: half a key no longer matches.
+        return "\n".join(diff.files[:100]) + "\n" + self.secrets.redact(diff.text)[:6_000]
+
+    def _ask_advice(self, request: RoleRequest, session: str, task: str) -> Advice | None:
+        roles = self.config.roles
+        key = min(roles, key=lambda k: (k != "lead", roles[k].access is Access.WRITE))
+        generation = re.search(r"-g(\d+)-", session)
+        recorder = self.recorder        # this may outlive the app, which must not open another one
+        recorder.run_started(
+            key=session, ticket_id=request.ticket_id, generation=int(generation[1]) if generation else 0,
+            node="diagnose", agent=None, role=None, round=0, tree=None,
+        )
+        result, advice = None, None
+        with tempfile.TemporaryDirectory(prefix="factory-graph-advice-") as name:
+            folder = Path(name).resolve()       # not the worktree, where the command is still running
+            self.plain_dirs.add(folder)
+            try:
+                result = self.role_harnesses[key].run(RoleRequest(
+                    ticket_id=request.ticket_id, role=key, instructions=advice_prompt(), task=task, cwd=folder,
+                    access=Access.READ, output=Output.ADVICE, session_id=session, model=self.primary_models[key],
+                    timeout_s=ADVICE_TIMEOUT_S, max_turns=ADVICE_TURNS,
+                ))
+                if result.status is Status.OK:
+                    advice = Advice.model_validate(result.output)
+            except Exception as exc:
+                error: str | None = f"{type(exc).__name__}: no valid advice"
+            else:
+                error = None if advice is not None else result.error or "no valid advice"
+            finally:
+                self.plain_dirs.discard(folder)
+        recorder.run_finished(
+            session, state="failed" if advice is None else "ok", model=result.model if result else None,
+            handovers=result.handovers if result else (), error=error,
+            output=advice.model_dump(mode="json") if advice is not None else None,
+            usage=result.usage if result else None,
+        )
+        return advice
+
+    def _drop_advice(self, session: str) -> None:
+        self.recorder.run_finished(session, state="interrupted", error="the command ended first")
+
     def prepare_workspace(
         self, ticket_id: str, title: str, repo: str | Path | None,
     ) -> WorkspaceInfo:
@@ -594,6 +711,8 @@ class App:
             approval_required=approval_required,
             escalated_harness_for=self.escalated_harnesses.get,
             rescue=self.rescue,
+            max_turn_continuations=self.config.harness.max_turn_continuations,
+            subtickets=self.subtickets,
         )
 
     def sandbox_self_test(self) -> CommandResult:
@@ -776,6 +895,7 @@ def dry_run(title: str, config: Config, *, details: str = "") -> dict[str, Any]:
     workspace = FakeWorkspace()
     fake = FakeHarness(script={("build", 0): _dry_run_build(workspace)})
     follow_ups = _MemoryFollowUps()
+    subtickets = _MemorySubtickets()
     deps = graph.GraphDeps(
         harness_for=lambda role: fake,
         model_for=lambda role: _primary_ref(config, role),
@@ -787,6 +907,7 @@ def dry_run(title: str, config: Config, *, details: str = "") -> dict[str, Any]:
         check_timeout_s=config.sandbox.command_timeout_s,
         roles=config.roles,
         redact=lambda text: text,
+        subtickets=subtickets,
     )
     compiled = graph.build_graph(deps, InMemorySaver())
     state = graph.initial_state("dry-run", 0, title, details, "dry-run", [])
@@ -802,4 +923,5 @@ def dry_run(title: str, config: Config, *, details: str = "") -> dict[str, Any]:
         "result": result,
         "requests": len(fake.requests),
         "follow_ups": follow_ups.records,
+        "subtickets": subtickets.records,
     }

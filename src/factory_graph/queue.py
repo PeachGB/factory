@@ -4,9 +4,10 @@ from __future__ import annotations
 import fcntl
 import json
 import os
+import re
 import secrets
 import sqlite3
-from collections.abc import Callable, Iterable, Sequence
+from collections.abc import Callable, Iterable, Mapping, Sequence
 from contextlib import AbstractContextManager, contextmanager
 from dataclasses import dataclass, field
 from datetime import datetime, timedelta, timezone
@@ -17,9 +18,20 @@ from typing import Any, Iterator
 from .db import connect as _db_connect, now as _now, open as _db_open, state_init_lock
 
 PRIORITIES = ("high", "normal", "low")
-STATES = ("queued", "running", "needs_you", "failed", "done", "cancelled")
-KINDS = ("work", "research", "merge")
-TEMPLATES = ("free", "feature", "bug", "refactor", "research")
+SAME_TITLE = 0.6            # how much of the words of two titles is the same, for one follow-up to stand for both
+_SMALL_WORDS = frozenset(
+    "a an and as at by for from in into is it its not of on only or that the to when where with "
+    "al con cuando de del donde el en es la las lo los no o para por que se si sin solo su un una y".split()
+)
+
+
+def _title_words(title: str) -> set[str]:
+    return set(re.findall(r"\w+", title.lower())) - _SMALL_WORDS
+
+
+STATES = ("queued", "running", "needs_you", "failed", "done", "cancelled", "split")
+KINDS = ("work", "research", "merge", "plan")
+TEMPLATES = ("free", "feature", "bug", "refactor", "research", "plan")
 STARTS = ("auto", "now", "hold")
 CHANGE_EFFECTS = ("added", "reopened", "new_ticket")
 MERGE_STATES = ("preparing", "ready", "merged", "stale", "discarded")
@@ -39,7 +51,7 @@ _FIELD_COLUMNS = {
     "cancel_requested", "question_json", "answer_json", "error", "result_json",
     "generation", "crashes", "waits", "not_before", "retry_requested",
     "kind", "template", "fields_json", "assumptions_json", "start",
-    "pipeline_hash", "stage", "client_key",
+    "pipeline_hash", "stage", "client_key", "phase",
 }
 _JSON_FIELDS = {
     "checks": "checks_json",
@@ -115,6 +127,7 @@ class Ticket:
     pipeline_hash: str | None = None
     stage: str | None = None
     client_key: str | None = None
+    phase: str = "work"
 
     def __str__(self) -> str:
         return self.id
@@ -203,8 +216,14 @@ class TicketQueue:
         followups_per_ticket: int = 5,
         followup_depth: int = 1,
         crash_claims: int = 3,
+        subtickets_per_split: int = 4,
+        tickets_per_plan: int = 20,
+        split_depth: int = 2,
     ) -> None:
-        if followups_per_ticket < 0 or followup_depth < 0 or crash_claims < 0:
+        if (
+            followups_per_ticket < 0 or followup_depth < 0 or crash_claims < 0
+            or subtickets_per_split < 0 or split_depth < 0
+        ):
             raise ValueError("queue limits must be non-negative")
         self.state_dir = Path(state_dir)
         self.state_dir.mkdir(mode=0o700, parents=True, exist_ok=True)
@@ -216,6 +235,9 @@ class TicketQueue:
         self.followups_per_ticket = followups_per_ticket
         self.followup_depth = followup_depth
         self.crash_claims = crash_claims
+        self.subtickets_per_split = subtickets_per_split
+        self.tickets_per_plan = tickets_per_plan
+        self.split_depth = split_depth
         self._init_db()
 
     def _init_db(self) -> None:
@@ -267,14 +289,15 @@ class TicketQueue:
             not_before=row["not_before"],
             retry_requested=bool(row["retry_requested"]),
             project_id=row["project_id"],
-            kind=row["kind"],
-            template=row["template"],
+            kind="plan" if row["plan"] else row["kind"],
+            template="plan" if row["plan"] else row["template"],
             fields=json.loads(row["fields_json"]),
             assumptions=json.loads(row["assumptions_json"]),
             start=row["start"],
             pipeline_hash=row["pipeline_hash"],
             stage=row["stage"],
             client_key=row["client_key"],
+            phase=row["phase"],
         )
 
     def _row_to_event(self, row: sqlite3.Row) -> Event:
@@ -615,15 +638,16 @@ class TicketQueue:
                 created_at, updated_at, attempts, cancel_requested,
                 question_json, answer_json, error, result_json,
                 generation, crashes, waits, not_before, retry_requested,
-                pipeline_hash, stage
+                pipeline_hash, stage, phase, plan
             ) VALUES (?, ?, ?, ?, ?, ?, 'queued', ?, ?, ?, ?, ?, ?, NULL,
                       0, NULL, ?, ?, ?, 0, 0, NULL, NULL, NULL, NULL,
-                      0, 0, 0, NULL, 0, NULL, NULL)
+                      0, 0, 0, NULL, 0, NULL, NULL, 'work', ?)
             """,
             (
                 ticket_id, title, details, repo, project_id, priority, start,
-                kind, template, _dumps(fields_dict), _dumps(assumptions_list),
-                _dumps(checks_list), client_key, now, now,
+                "research" if kind == "plan" else kind, "research" if template == "plan" else template,
+                _dumps(fields_dict), _dumps(assumptions_list),
+                _dumps(checks_list), client_key, now, now, int(kind == "plan"),
             ),
         )
         self._append_event(
@@ -705,10 +729,21 @@ class TicketQueue:
                 raise ValueError(
                     f"follow-up depth {depth} exceeds limit {self.followup_depth}",
                 )
-            # Change tickets share parent_id but are not follow-ups.
+            known = self._same_followup(conn, parent_row["project_id"], title)
+            if known is not None:
+                # One ticket for both, with what each one says: nothing that was reported is lost.
+                mark = f"Also reported by {parent} ({key}): {title}"
+                if mark not in known["details"]:
+                    conn.execute(
+                        "UPDATE tickets SET details = ?, updated_at = ? WHERE id = ?",
+                        (f"{known['details']}\n\n{mark}\n\n{details}".strip(), _now(), known["id"]),
+                    )
+                return known["id"]
+            # Change tickets and subtickets share parent_id but are not follow-ups.
             count = conn.execute(
                 "SELECT COUNT(*) FROM tickets WHERE parent_id = ? "
-                "AND (dedupe_key IS NULL OR dedupe_key NOT LIKE 'change:%')",
+                "AND (dedupe_key IS NULL OR (dedupe_key NOT LIKE 'change:%' "
+                "AND dedupe_key NOT LIKE 'split:%'))",
                 (parent,),
             ).fetchone()[0]
             if count >= self.followups_per_ticket:
@@ -738,6 +773,96 @@ class TicketQueue:
                 {"parent_id": parent, "key": key, "priority": "low"},
             )
             return ticket_id
+
+    @staticmethod
+    def _same_followup(conn: sqlite3.Connection, project_id: str | None, title: str) -> sqlite3.Row | None:
+        """A follow-up of the project that nobody has started and that says the same in almost the same words."""
+        words = _title_words(title)
+        if project_id is None or not words:
+            return None
+        for row in conn.execute(
+            "SELECT id, title, details FROM tickets WHERE project_id = ? AND state = 'queued' AND attempts = 0 "
+            "AND parent_id IS NOT NULL AND dedupe_key NOT LIKE 'change:%' AND dedupe_key NOT LIKE 'split:%' "
+            "ORDER BY created_at", (project_id,),
+        ):
+            other = _title_words(row["title"])
+            if other and len(words & other) / len(words | other) >= SAME_TITLE:
+                return row
+        return None
+
+    def add_subticket(
+        self, parent: str | Ticket, key: str, title: str, details: str,
+    ) -> str:
+        if not key:
+            raise ValueError("subticket key must not be empty")
+        parent = _ticket_id(parent)
+        with self._connect(immediate=True) as conn:
+            parent_row = conn.execute(
+                "SELECT * FROM tickets WHERE id = ?", (parent,),
+            ).fetchone()
+            if parent_row is None:
+                raise ValueError(f"unknown parent ticket: {parent}")
+            existing = conn.execute(
+                "SELECT id FROM tickets WHERE parent_id = ? AND dedupe_key = ?",
+                (parent, key),
+            ).fetchone()
+            if existing is not None:
+                return existing["id"]
+            depth = parent_row["depth"] + 1
+            if depth > self.split_depth:
+                raise ValueError(
+                    f"subticket depth {depth} exceeds limit {self.split_depth}",
+                )
+            count = conn.execute(
+                "SELECT COUNT(*) FROM tickets WHERE parent_id = ? "
+                "AND dedupe_key LIKE 'split:%'",
+                (parent,),
+            ).fetchone()[0]
+            limit = self.tickets_per_plan if parent_row["plan"] else self.subtickets_per_split
+            if count >= limit:
+                raise ValueError(f"subticket limit {limit} reached for {parent}")
+            ticket_id = self._new_id(conn)
+            now = _now()
+            start = "now" if parent_row["start"] == "now" else "auto"
+            priority = parent_row["priority"] if parent_row["plan"] else "high"
+            conn.execute(
+                """
+                INSERT INTO tickets(
+                    id, title, details, repo, project_id, priority, state,
+                    start, kind, template, fields_json, assumptions_json,
+                    checks_json, parent_id, depth, dedupe_key, client_key,
+                    created_at, updated_at, attempts, cancel_requested,
+                    question_json, answer_json, error, result_json,
+                    generation, crashes, waits, not_before, retry_requested,
+                    pipeline_hash, stage, phase
+                ) VALUES (?, ?, ?, ?, ?, ?, 'queued', ?, 'work', 'free',
+                          '{}', '[]', ?, ?, ?, ?, NULL, ?, ?, 0, 0, NULL, NULL,
+                          NULL, NULL, 0, 0, 0, NULL, 0, NULL, NULL, 'work')
+                """,
+                (
+                    ticket_id, title, details, parent_row["repo"],
+                    parent_row["project_id"], priority, start,
+                    parent_row["checks_json"], parent, depth, key, now, now,
+                ),
+            )
+            self._append_event(
+                conn, ticket_id, "created",
+                {"parent_id": parent, "key": key, "priority": priority},
+            )
+            return ticket_id
+
+    def verify_children(self, ticket_id: str, ids: Sequence[str]) -> set[str]:
+        wanted = list(dict.fromkeys(str(item) for item in ids))
+        if not wanted:
+            return set()
+        placeholders = ", ".join("?" for _ in wanted)
+        with self._connect() as conn:
+            rows = conn.execute(
+                f"SELECT id FROM tickets WHERE id IN ({placeholders}) "
+                "AND parent_id = ?",
+                (*wanted, _ticket_id(ticket_id)),
+            ).fetchall()
+        return {str(row["id"]) for row in rows}
 
     def _mutate(self, ticket_id: str, from_states: Iterable[str], to_state: str,
                 event_kind: str, event_data: dict[str, Any] | None = None,
@@ -864,8 +989,12 @@ class TicketQueue:
         interrupt_id: str | None = None,
         decision: str | None = None,
         skip: Iterable[str] | None = None,
+        how: str | None = None,
+        by_user: bool = True,
+        repair: Mapping[str, Any] | None = None,
     ) -> Ticket:
-        """`skip`, only with "fix": the changes of the card that the project's settings of now replace."""
+        """`skip`, only with "fix": the changes of the card that the project's settings of now replace. `how`, only
+        with "fix": "stronger" or "split". `repair`: what the service writes down when it answers by itself."""
         ticket_id = _ticket_id(ticket_id)
         if decision is not None and decision not in ("approve", "reject", "fix", "diagnose"):
             raise ValueError(f"unknown decision: {decision}")
@@ -890,6 +1019,8 @@ class TicketQueue:
                 answer["decision"] = decision
             if skip is not None:
                 answer["skip"] = list(skip)
+            if how is not None:
+                answer["how"] = how
             self._transition(
                 ticket_id, ("needs_you",), "queued", conn=conn,
                 answer=answer, error=None, cancel_requested=False,
@@ -898,10 +1029,38 @@ class TicketQueue:
             event_data: dict[str, Any] = {"interrupt_id": current}
             if decision is not None:
                 event_data["decision"] = decision
+            if not by_user:
+                event_data["auto"] = True
             self._append_event(conn, ticket_id, "answered", event_data)
+            if repair is not None:
+                self._append_event(conn, ticket_id, "auto_fix", repair)
             updated = self._get_on(conn, ticket_id)
         assert updated is not None
         return updated
+
+    def repairs(self, ticket_id: str | Ticket) -> tuple[list[dict[str, Any]], list[dict[str, Any]], int]:
+        """What the service did by itself: all of it, what came after the user last had a say, and the input tokens
+        spent since then."""
+        ticket_id = _ticket_id(ticket_id)
+        every: list[dict[str, Any]] = []
+        recent: list[dict[str, Any]] = []
+        since = ""
+        with self._connect() as conn:
+            for row in conn.execute(
+                "SELECT at, kind, data FROM events WHERE ticket_id = ? "
+                "AND kind IN ('auto_fix', 'answered', 'retried', 'new_generation') ORDER BY seq", (ticket_id,),
+            ):
+                data = json.loads(row["data"] or "{}")
+                if row["kind"] == "auto_fix":
+                    every.append({**data, "at": row["at"]})
+                    recent.append(every[-1])
+                elif not data.get("auto"):
+                    recent, since = [], row["at"]
+            spent = conn.execute(
+                "SELECT COALESCE(SUM(u.input_tokens), 0) FROM run_usage u JOIN runs r ON r.id = u.run_id "
+                "WHERE r.ticket_id = ? AND r.started_at >= ?", (ticket_id, since),
+            ).fetchone()[0]
+        return every, recent, int(spent)
 
     def retry(self, ticket_id: str | Ticket) -> Ticket:
         return self._mutate(
@@ -1108,9 +1267,9 @@ class TicketQueue:
         if mode not in ("auto", "manual"):
             raise ValueError(f"unknown project mode: {mode}")
         with self._connect() as conn:
-            row = conn.execute(
+            for row in conn.execute(
                 """
-                SELECT id FROM tickets
+                SELECT * FROM tickets
                 WHERE project_id = ?
                   AND (state = 'running'
                        OR (state = 'queued'
@@ -1124,11 +1283,41 @@ class TicketQueue:
                              ELSE 2
                          END,
                          created_at, rowid
-                LIMIT 1
                 """,
                 (project_id, now, mode),
-            ).fetchone()
-            return None if row is None else row["id"]
+            ).fetchall():
+                if row["state"] == "running" or self._goes_first(conn, row) is None:
+                    return row["id"]
+            return None
+
+    @staticmethod
+    def _goes_first(conn: sqlite3.Connection, row: sqlite3.Row) -> sqlite3.Row | None:
+        """The parts of a split or a plan run in order, each from the result of the one before. The first earlier
+        part, or part of that part, that has not ended."""
+        if not str(row["dedupe_key"] or "").startswith("split:"):
+            return None
+        return conn.execute(
+            """
+            WITH RECURSIVE earlier(id, state) AS (
+                SELECT id, state FROM tickets
+                WHERE parent_id = ? AND dedupe_key LIKE 'split:%'
+                  AND rowid < (SELECT rowid FROM tickets WHERE id = ?)
+                UNION
+                SELECT t.id, t.state FROM tickets t JOIN earlier e ON t.parent_id = e.id
+                WHERE e.state = 'split' AND t.dedupe_key LIKE 'split:%'
+            )
+            SELECT t.id, t.title FROM earlier e JOIN tickets t ON t.id = e.id
+            WHERE e.state NOT IN ('done', 'cancelled', 'split') ORDER BY t.rowid LIMIT 1
+            """,
+            (row["parent_id"], row["id"]),
+        ).fetchone()
+
+    def waits_for(self, ticket_id: str | Ticket) -> dict[str, str] | None:
+        """The ticket that has to end before this queued one starts."""
+        with self._connect() as conn:
+            row = conn.execute("SELECT * FROM tickets WHERE id = ?", (_ticket_id(ticket_id),)).fetchone()
+            first = self._goes_first(conn, row) if row is not None and row["state"] == "queued" else None
+            return None if first is None else {"id": first["id"], "title": first["title"]}
 
     def changes(self, ticket_id: str | Ticket) -> list[Change]:
         ticket_id = _ticket_id(ticket_id)
@@ -1264,7 +1453,7 @@ class TicketQueue:
             start = "now" if parent_row["start"] == "now" else "auto"
             title = " ".join(text.split())[:100] or "Change"
             # A wish about a merge or an answer is still new work.
-            kind = "work" if parent_row["kind"] == "merge" else parent_row["kind"]
+            kind = "work" if parent_row["kind"] == "merge" or parent_row["plan"] else parent_row["kind"]
             conn.execute(
                 """
                 INSERT INTO tickets(
@@ -1530,6 +1719,7 @@ class TicketQueue:
         sources: Sequence[Source],
         client_key: str,
         replaces: str | None = None,
+        checks: Iterable[str] | None = None,
     ) -> BranchMerge:
         project_id = str(project_id)
         repo = str(repo)
@@ -1558,7 +1748,7 @@ class TicketQueue:
                 details=details,
                 repo=repo,
                 priority="high",
-                checks=None,
+                checks=None if checks is None else list(checks),
                 project_id=project_id,
                 kind="merge",
                 template="free",
@@ -1750,7 +1940,8 @@ class Claim:
 
     def _finish(
         self, to_state: str, event_kind: str,
-        event_data: dict[str, Any] | None = None, **fields: Any,
+        event_data: dict[str, Any] | None = None, *,
+        cancel_fields: dict[str, Any] | None = None, **fields: Any,
     ) -> None:
         self._ensure_active()
         with self._queue._connect(immediate=True) as conn:
@@ -1773,6 +1964,7 @@ class Claim:
                         "start": "auto",
                         "not_before": None,
                         "cancel_requested": False,
+                        **(cancel_fields or {}),
                     }
             self._queue._transition(
                 self._ticket.id, ("running",), to_state, conn=conn, **fields,
@@ -1787,6 +1979,30 @@ class Claim:
         self._finish(
             "done", "done", {"result": result}, result=result, error=None,
             crashes=0, waits=0, retry_requested=False, start="auto",
+        )
+
+    def request_split(self, reason: str) -> None:
+        generation = self._ticket.generation
+        next_generation = generation + 1
+        self._finish(
+            "queued", "split_requested",
+            {"reason": reason, "generation": next_generation},
+            phase="subdivide", generation=next_generation, pipeline_hash=None,
+            result={"status": "split_requested", "reason": reason},
+            cancel_fields={
+                "phase": self._ticket.phase,
+                "generation": generation,
+                "pipeline_hash": self._ticket.pipeline_hash,
+            },
+        )
+
+    def split(self, result: Any) -> None:
+        data = result if isinstance(result, dict) else {}
+        self._finish(
+            "split", "split",
+            {"children": data.get("children"), "reason": data.get("reason")},
+            result=result, error=None, crashes=0, waits=0,
+            retry_requested=False, start="auto",
         )
 
     def needs_you(self, question: dict[str, Any], result: Any = None) -> None:

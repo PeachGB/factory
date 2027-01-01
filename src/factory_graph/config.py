@@ -18,7 +18,7 @@ from .contracts import Access, ModelRef, Output
 
 ROLES = (
     "lead", "product", "architect", "design", "build",
-    "qa", "security", "release", "review", "chat", "intake",
+    "qa", "security", "release", "review", "chat", "intake", "splitter",
 )
 
 ROLE_OUTPUT: dict[str, Output] = {
@@ -33,6 +33,7 @@ ROLE_OUTPUT: dict[str, Output] = {
     "review": Output.VERDICT,
     "chat": Output.REPLY,
     "intake": Output.PREFLIGHT,
+    "splitter": Output.SPLIT,
 }
 
 ROLE_DEFAULT_ACCESS: dict[str, Access] = {
@@ -47,6 +48,7 @@ ROLE_DEFAULT_ACCESS: dict[str, Access] = {
     "review": Access.READ,
     "chat": Access.READ,
     "intake": Access.READ,
+    "splitter": Access.READ,
 }
 
 _ACCESS_RANK = {Access.READ: 0, Access.VERIFY: 1, Access.WRITE: 2}
@@ -63,10 +65,11 @@ _SANDBOX_SETTINGS = {"network", "extra_ro_paths", "command_timeout_s", "max_outp
 _LIMIT_KEYS = {
     "build_rounds", "conflict_rounds", "followups_per_ticket", "followup_depth",
     "max_diff_chars", "crash_claims", "limit_waits",
+    "subtickets_per_split", "split_depth", "auto_input_tokens", "tickets_per_plan",
 }
-_HARNESS_KEYS = {"max_handovers", "limit_cooldown_s"}
+_HARNESS_KEYS = {"max_handovers", "limit_cooldown_s", "max_turn_continuations", "watch_after_s"}
 _SERVICE_KEYS = {"max_parallel", "event_days", "notify"}
-_PIPELINE_KEYS = {"work", "research", "merge"}
+_PIPELINE_KEYS = {"work", "research", "merge", "subdivide"}
 
 
 class ConfigError(ValueError):
@@ -84,6 +87,7 @@ class ProviderConfig(Mapping[str, Any]):
     binary: str | None = None
     max_output_tokens: int | None = None
     supports_reasoning_effort: bool | None = None
+    request_timeout_s: int | None = None
     extra: dict[str, Any] = field(default_factory=dict)
 
     def settings(self) -> dict[str, Any]:
@@ -91,6 +95,7 @@ class ProviderConfig(Mapping[str, Any]):
         for key in (
             "harness", "kind", "base_url", "api_key_env", "credentials",
             "session_header", "binary", "max_output_tokens", "supports_reasoning_effort",
+            "request_timeout_s",
         ):
             value = getattr(self, key)
             if value is not None:
@@ -112,6 +117,8 @@ class ProviderConfig(Mapping[str, Any]):
 class HarnessConfig:
     max_handovers: int = 2
     limit_cooldown_s: int = 600
+    max_turn_continuations: int = 2
+    watch_after_s: int = 300
 
 
 @dataclass(frozen=True)
@@ -133,6 +140,7 @@ class SandboxConfig:
     extra_ro_paths: tuple[str, ...]
     command_timeout_s: int
     max_output_chars: int
+    agent_command_timeout_s: int = 900
 
 
 @dataclass(frozen=True)
@@ -144,6 +152,10 @@ class Limits:
     max_diff_chars: int = 200000
     crash_claims: int = 3
     limit_waits: int = 24
+    subtickets_per_split: int = 4
+    split_depth: int = 2
+    auto_input_tokens: int = 30_000_000
+    tickets_per_plan: int = 20
 
 
 @dataclass(frozen=True)
@@ -170,6 +182,7 @@ class DefaultPipelines:
     work: str = "default"
     research: str = "research"
     merge: str = "devops"
+    subdivide: str = "subdivide"
 
 
 @dataclass(frozen=True)
@@ -502,7 +515,7 @@ def _parse_claude_code_provider(
     allowed = {"harness", "binary"}
     forbidden = {
         "kind", "base_url", "api_key_env", "credentials", "session_header",
-        "max_output_tokens", "supports_reasoning_effort",
+        "max_output_tokens", "supports_reasoning_effort", "request_timeout_s",
     }
     for key in entry:
         if key in allowed:
@@ -521,7 +534,7 @@ def _parse_native_provider(
 ) -> ProviderConfig:
     allowed = {
         "harness", "kind", "base_url", "api_key_env", "credentials",
-        "session_header", "max_output_tokens", "supports_reasoning_effort",
+        "session_header", "max_output_tokens", "supports_reasoning_effort", "request_timeout_s",
     }
     for key in entry:
         if key in allowed:
@@ -549,6 +562,11 @@ def _parse_native_provider(
         max_output_tokens = _expect_int(
             entry["max_output_tokens"], _join(path, "max_output_tokens"), minimum=1,
         )
+    request_timeout_s = None
+    if "request_timeout_s" in entry:
+        request_timeout_s = _expect_int(
+            entry["request_timeout_s"], _join(path, "request_timeout_s"), minimum=1,
+        )
     supports_reasoning_effort = None
     if "supports_reasoning_effort" in entry:
         key_path = _join(path, "supports_reasoning_effort")
@@ -557,21 +575,32 @@ def _parse_native_provider(
         supports_reasoning_effort = _expect_bool(entry["supports_reasoning_effort"], key_path)
     return ProviderConfig(
         harness=harness, kind=kind, max_output_tokens=max_output_tokens,
-        supports_reasoning_effort=supports_reasoning_effort, **fields,
+        supports_reasoning_effort=supports_reasoning_effort,
+        request_timeout_s=request_timeout_s, **fields,
     )
 
 
 def _parse_harness(value: Any) -> HarnessConfig:
     table = _require_table(value, "harness")
-    allowed = {"max_handovers", "limit_cooldown_s"}
-    _reject_unknown(table, allowed, "harness")
+    _reject_unknown(table, set(_HARNESS_KEYS), "harness")
     max_handovers = _expect_int(
         _require_key(table, "max_handovers", "harness"), "harness.max_handovers", minimum=0,
     )
     cooldown = _expect_int(
         _require_key(table, "limit_cooldown_s", "harness"), "harness.limit_cooldown_s", minimum=0,
     )
-    return HarnessConfig(max_handovers=max_handovers, limit_cooldown_s=cooldown)
+    max_turn_continuations = _expect_int(
+        _require_key(table, "max_turn_continuations", "harness"),
+        "harness.max_turn_continuations", minimum=0,
+    )
+    return HarnessConfig(
+        max_handovers=max_handovers,
+        limit_cooldown_s=cooldown,
+        max_turn_continuations=max_turn_continuations,
+        watch_after_s=_expect_int(
+            _require_key(table, "watch_after_s", "harness"), "harness.watch_after_s", minimum=0,
+        ),
+    )
 
 
 def _parse_model_ref(value: Any, path: str, providers: Mapping[str, ProviderConfig]) -> ModelRef:
@@ -685,7 +714,9 @@ def _parse_roles(
 
 def _parse_sandbox(value: Any, env: Mapping[str, str] | None) -> SandboxConfig:
     table = _require_table(value, "sandbox")
-    allowed = {"mode", "network", "extra_ro_paths", "command_timeout_s", "max_output_chars"}
+    allowed = {
+        "mode", "network", "extra_ro_paths", "command_timeout_s", "max_output_chars", "agent_command_timeout_s",
+    }
     _reject_unknown(table, allowed, "sandbox")
     mode = _expect_str(_require_key(table, "mode", "sandbox"), "sandbox.mode")
     if mode not in ("required", "off"):
@@ -703,12 +734,17 @@ def _parse_sandbox(value: Any, env: Mapping[str, str] | None) -> SandboxConfig:
         _require_key(table, "max_output_chars", "sandbox"),
         "sandbox.max_output_chars", minimum=1,
     )
+    agent_timeout = _expect_int(
+        _require_key(table, "agent_command_timeout_s", "sandbox"),
+        "sandbox.agent_command_timeout_s", minimum=1,
+    )
     return SandboxConfig(
         mode=mode,
         network=network,
         extra_ro_paths=extra_ro_paths,
         command_timeout_s=timeout,
         max_output_chars=max_output,
+        agent_command_timeout_s=agent_timeout,
     )
 
 
@@ -717,6 +753,7 @@ def _parse_limits(value: Any) -> Limits:
     allowed = {
         "build_rounds", "conflict_rounds", "followups_per_ticket", "followup_depth",
         "max_diff_chars", "crash_claims", "limit_waits",
+        "subtickets_per_split", "split_depth", "auto_input_tokens", "tickets_per_plan",
     }
     _reject_unknown(table, allowed, "limits")
     return Limits(
@@ -745,6 +782,22 @@ def _parse_limits(value: Any) -> Limits:
         limit_waits=_expect_int(
             _require_key(table, "limit_waits", "limits"),
             "limits.limit_waits", minimum=0,
+        ),
+        subtickets_per_split=_expect_int(
+            _require_key(table, "subtickets_per_split", "limits"),
+            "limits.subtickets_per_split", minimum=0,
+        ),
+        split_depth=_expect_int(
+            _require_key(table, "split_depth", "limits"),
+            "limits.split_depth", minimum=0,
+        ),
+        auto_input_tokens=_expect_int(
+            _require_key(table, "auto_input_tokens", "limits"),
+            "limits.auto_input_tokens", minimum=0,
+        ),
+        tickets_per_plan=_expect_int(
+            _require_key(table, "tickets_per_plan", "limits"),
+            "limits.tickets_per_plan", minimum=1,
         ),
     )
 
@@ -786,7 +839,7 @@ def _parse_default_pipelines(value: Any) -> DefaultPipelines:
             _require_key(table, key, "default_pipelines"),
             _join("default_pipelines", key),
         )
-        for key in ("work", "research", "merge")
+        for key in ("work", "research", "merge", "subdivide")
     }
     return DefaultPipelines(**values)
 
@@ -1019,6 +1072,10 @@ def _prompt_text(name: str) -> str:
 
 def load_contract() -> str:
     return _prompt_text("contract")
+
+
+def advice_prompt() -> str:
+    return load_contract().rstrip() + "\n\n" + _prompt_text("advise").lstrip()
 
 
 def load_prompt(role: str) -> str:

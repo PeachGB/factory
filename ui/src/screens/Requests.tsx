@@ -7,8 +7,9 @@ import { Button } from "../ui/kit";
 import { ErrorNote } from "../ui/kit-extra";
 
 const REQUEST_EVENTS = new Set([
-  "created", "claimed", "needs_you", "answered", "released", "done", "failed", "cancelled", "cancel_requested",
-  "new_generation", "stage", "change", "ticket", "retried", "priority", "started", "interrupted", "warning",
+  "created", "claimed", "needs_you", "answered", "released", "done", "split", "split_requested", "failed",
+  "cancelled", "cancel_requested", "new_generation", "stage", "change", "ticket", "retried", "priority",
+  "started", "interrupted", "warning", "turn_continued",
 ]);
 
 export function outcomeKey(

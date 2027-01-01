@@ -3,6 +3,8 @@ from __future__ import annotations
 
 import os
 import re
+import shutil
+import stat
 import unicodedata
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass
@@ -33,14 +35,16 @@ _PIPELINE_FIELDS = (
     ("pipeline", "work"),
     ("research_pipeline", "research"),
     ("devops_pipeline", "merge"),
+    ("subdivide_pipeline", "subdivide"),
 )
 
 
 class RepoError(Exception):
     """The repository cannot be used by a project. `reason` is API data."""
 
-    def __init__(self, reason: str, message: str | None = None) -> None:
+    def __init__(self, reason: str, message: str | None = None, *, detail: str | None = None) -> None:
         self.reason = reason
+        self.detail = detail
         super().__init__(message or f"repository error: {reason}")
 
 
@@ -280,6 +284,110 @@ def _branch_syntax_ok(name: str) -> bool:
     return not res.timed_out and res.exit_code == 0
 
 
+def failure_detail(exc: BaseException) -> str:
+    """One line for the user about why the system or git refused."""
+    if isinstance(exc, OSError) and exc.strerror:
+        text = f"{exc.strerror}: {exc.filename}" if exc.filename else exc.strerror
+    else:
+        text = str(exc)
+    return " ".join(text.split())[:500] or type(exc).__name__
+
+
+def _location(location: str) -> str:
+    """The real path of the existing folder where a new project goes."""
+    try:
+        if "\0" in location:
+            raise ValueError("NUL in the location")
+        expanded = config_module.expand_repo_path(location)
+        if not os.path.isabs(expanded):
+            raise ValueError("the location is not absolute")
+        real = os.path.realpath(expanded)
+        found = os.path.isdir(real)
+    except (OSError, ValueError):
+        found = False
+    if not found:
+        raise RepoError("location", "the location is not an existing folder")
+    return real
+
+
+def _check_folder_name(folder: str) -> None:
+    if (
+        folder in ("", ".", "..")
+        or folder.casefold() == ".git"
+        or "/" in folder
+        or any(unicodedata.category(char) in ("Cc", "Cs") for char in folder)
+        or len(os.fsencode(folder)) > 255
+    ):
+        raise RepoError("folder_name", f"invalid folder name: {folder!r}")
+
+
+def _check_target(target: Path) -> None:
+    """Only a folder that is missing or empty can hold a new project."""
+    try:
+        info = os.lstat(target)
+    except FileNotFoundError:
+        return
+    if not stat.S_ISDIR(info.st_mode):
+        raise RepoError("not_empty", "the path exists and is not a folder")
+    if os.path.lexists(target / ".git") or ((target / "HEAD").is_file() and (target / "objects").is_dir()):
+        raise RepoError("is_repo", "the folder is already a git repository")
+    with os.scandir(target) as entries:
+        if next(entries, None) is not None:
+            raise RepoError("not_empty", "the folder is not empty")
+
+
+class NewRepo:
+    """The folder and repository of a project being created. `undo` removes only what `create` made."""
+
+    def __init__(self, path: Path) -> None:
+        self.path = path
+        self._made_folder = False
+        self._made_git = False
+
+    def create(self, branch: str) -> None:
+        """A repository on `branch` with one commit of an empty tree. Nothing is ever added to it."""
+        try:
+            os.mkdir(self.path)
+            self._made_folder = True
+        except FileExistsError:
+            _check_target(self.path)
+        # Making .git ourselves claims the folder: whoever comes second is refused.
+        try:
+            os.mkdir(self.path / ".git")
+        except FileExistsError:
+            raise RepoError("is_repo", "the folder is already a git repository") from None
+        self._made_git = True
+        if os.listdir(self.path) != [".git"]:
+            raise RepoError("not_empty", "the folder is not empty")
+        self._git(["init", "--quiet", "--template=", f"--initial-branch={branch}"])
+        overrides = gitflow._read_driver_overrides(_git_prefix(self.path), self.path, _GIT_TIMEOUT_S)
+        for key, fallback in (("user.name", "factory-graph"), ("user.email", "factory-graph@localhost")):
+            res = _git(self.path, ["config", "--get", key], overrides=overrides)
+            if res.timed_out or res.exit_code != 0 or not gitflow._line(res.stdout).strip():
+                overrides.append((key, fallback))
+        self._git(
+            ["commit", "--quiet", "--allow-empty", "--no-verify", "--no-gpg-sign", "-m", "Initial commit"],
+            overrides,
+        )
+
+    def _git(self, args: list[str], overrides: Sequence[tuple[str, str]] = ()) -> None:
+        res = _git(self.path, args, overrides=overrides)
+        if res.timed_out:
+            raise gitflow.WorkspaceError(f"git {args[0]} timed out")
+        if res.exit_code != 0:
+            raise gitflow.WorkspaceError(f"git {args[0]} failed: {gitflow._short_error(res)}")
+
+    def undo(self) -> None:
+        """Never raises, so the error that led here is the one reported. Files of others stay."""
+        if self._made_git:
+            shutil.rmtree(self.path / ".git", ignore_errors=True)
+        if self._made_folder:
+            try:
+                os.rmdir(self.path)
+            except OSError:
+                pass
+
+
 class ProjectStore:
     """Project documents on top of a DocStore."""
 
@@ -353,30 +461,43 @@ class ProjectStore:
         target = _default_branch(Path(repo), branches, current_branch)
         if target == DEFAULT_INTEGRATION_BRANCH:
             target = None
-        defaults = self.store.config().default_pipelines
-        suggested = ProjectDoc(
-            schema=1,
-            id=doc_id,
-            name=name,
-            repo=repo,
-            mode="manual",
-            checks=[],
-            network=None,
-            extra_ro_paths=[],
-            integration_branch=DEFAULT_INTEGRATION_BRANCH,
-            target_branch=target,
-            pipeline=defaults.work,
-            research_pipeline=defaults.research,
-            devops_pipeline=defaults.merge,
-            try_command=None,
-            try_network=False,
-        )
+        suggested = self._new_doc(doc_id, name, repo, target)
         return ProjectProbeResult(
             repo=repo,
             branches=branches,
             current_branch=current_branch,
             dirty=dirty,
             suggested=suggested,
+        )
+
+    def _new_doc(
+        self,
+        doc_id: str,
+        name: str,
+        repo: str,
+        target_branch: str | None,
+        mode: str = "manual",
+        checks: Sequence[str] = (),
+    ) -> ProjectDoc:
+        """A document with the defaults of a new project."""
+        defaults = self.store.config().default_pipelines
+        return ProjectDoc(
+            schema=1,
+            id=doc_id,
+            name=name,
+            repo=repo,
+            mode=mode,
+            checks=list(checks),
+            network=None,
+            extra_ro_paths=[],
+            integration_branch=DEFAULT_INTEGRATION_BRANCH,
+            target_branch=target_branch,
+            pipeline=defaults.work,
+            research_pipeline=defaults.research,
+            devops_pipeline=defaults.merge,
+            subdivide_pipeline=defaults.subdivide,
+            try_command=None,
+            try_network=False,
         )
 
     def _pipeline_kind(self, pipeline_id: str) -> str | None:
@@ -594,6 +715,69 @@ class ProjectStore:
                 hash=document_hash(parsed_doc),
                 issues=issues,
             )
+
+    def create(
+        self,
+        *,
+        location: str,
+        folder: str,
+        name: str,
+        mode: str = "manual",
+        target_branch: str = "main",
+        checks: Sequence[str] = (),
+    ) -> tuple[StoredProject, NewRepo]:
+        """A new repository in `location`/`folder`, added as a project. Everything is checked before the
+        disk is touched. The NewRepo lets the caller take it back if what follows fails."""
+        parent = _location(location)
+        _check_folder_name(folder)
+        repo = os.path.join(parent, folder)
+        with self.store.locked():
+            doc_id = _unique_slug(
+                _slug(name if name.strip() else folder),
+                self._existing_ids() | self._historical_busy_ids(repo),
+            )
+            try:
+                doc = self._new_doc(doc_id, name, repo, target_branch, mode, checks)
+            except ValidationError as exc:
+                raise Invalid(_model_issues(exc)) from None
+            # Git keeps branches as files: one cannot be inside another. And it takes no branch "@".
+            if (
+                target_branch == "@"
+                or target_branch.startswith(DEFAULT_INTEGRATION_BRANCH + "/")
+                or DEFAULT_INTEGRATION_BRANCH.startswith(target_branch + "/")
+            ):
+                raise RepoError("branch", f"invalid branch name: {target_branch!r}")
+            self._raise_bad_branch(doc)
+            issues = self._validate_doc(doc, self.store.config())
+            if any(issue.severity == "error" for issue in issues):
+                raise Invalid(issues)
+            if self._duplicate_repo(repo):
+                raise RepoError("duplicate", "a project already uses this repository")
+
+            new = NewRepo(Path(repo))
+            writing = False
+            try:
+                _check_target(new.path)
+                new.create(target_branch)
+                writing = True
+                self.store.write_json_unlocked("projects", doc.id, doc)
+            except BaseException as exc:
+                if writing:     # the id was free, so whatever is there is ours
+                    try:
+                        self.store._delete_json_unlocked("projects", doc.id)
+                    except OSError:
+                        pass
+                new.undo()
+                if isinstance(exc, (OSError, gitflow.WorkspaceError)):
+                    detail = failure_detail(exc)
+                    raise RepoError("create_failed", f"could not create the project: {detail}", detail=detail) from exc
+                raise
+            return StoredProject(doc=doc, hash=document_hash(doc), issues=issues), new
+
+    def discard(self, project_id: str) -> None:
+        """Deletes the document of a project whose creation failed. Unlike `remove`, keeps no record."""
+        with self.store.locked():
+            self.store._delete_json_unlocked("projects", project_id)
 
     def update(
         self,

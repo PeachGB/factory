@@ -462,6 +462,7 @@ build_rounds = 4
     assert payload["service"] == {"max_parallel": 2, "event_days": 30, "notify": True}
     assert payload["default_pipelines"] == {
         "work": "default", "research": "research", "merge": "devops",
+        "subdivide": "subdivide",
     }
     assert payload["sandbox"]["mode"] == "required"
     assert "super-secret-config-value" not in result.stdout
@@ -783,6 +784,38 @@ headers = { Authorization = "Bearer nested-secret-value" }
     assert provider["token"] == "[REDACTED]"
     assert provider["api_key"] == "[REDACTED]"
     assert provider["headers"]["Authorization"] == "[REDACTED]"
+
+
+def test_status_prints_split_children_and_list_accepts_split_state(tmp_path: Path) -> None:
+    from factory_graph.queue import TicketQueue
+
+    env = _env(tmp_path)
+    state = tmp_path / "split-state"
+    queue = TicketQueue(state)
+    ticket = queue.add("big ticket", repo=str(tmp_path / "repo"))
+    first = queue.add_subticket(ticket.id, "split:s#0", "Parte uno", "detalle")
+    second = queue.add_subticket(ticket.id, "split:s#1", "Parte dos", "detalle")
+    with queue.claim(ticket.id) as claim:
+        claim.split({
+            "status": "split",
+            "reason": "muy grande",
+            "children": [
+                {"id": first, "title": "Parte uno"},
+                {"id": second, "title": "Parte dos"},
+            ],
+        })
+
+    status = _run(["status", ticket.id, "--state-dir", str(state)], env)
+    assert status.returncode == 0, status.stderr
+    lines = status.stdout.splitlines()
+    assert f"child: {first} Parte uno" in lines
+    assert f"child: {second} Parte dos" in lines
+    result_line = next(line for line in lines if line.startswith("result:"))
+    assert '"reason": "muy grande"' in result_line
+    assert '"status": "split"' in result_line
+    listed = _run(["list", "--state", "split", "--state-dir", str(state)], env)
+    assert listed.returncode == 0, listed.stderr
+    assert ticket.id in listed.stdout
 
 
 def test_status_prints_question_context_warning_on_its_own_line(tmp_path: Path) -> None:

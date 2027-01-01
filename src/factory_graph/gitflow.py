@@ -2585,6 +2585,15 @@ class GitWorkspace:
             tail += ["--", path]
         return self._diff_trees(ctx, tail, max_chars)
 
+    @_scoped
+    def diff_tree(self, ws: WorkspaceInfo, tree: str, max_chars: int = 200_000) -> DiffResult:
+        """From the start of the ticket to a snapshot taken before. It does not look at the worktree, which a
+        command may be changing."""
+        rec = self._validate_root(ws)
+        self._validate_tree(tree)
+        ctx = _Ctx(cwd=rec.repo, git_dir=rec.common_dir)
+        return self._diff_trees(ctx, [self._rev_tree(ctx, rec.base_sha), tree], max_chars)
+
     def _diff_trees(self, ctx: _Ctx, tail: list[str], max_chars: int) -> DiffResult:
         empty = self._empty_tree(ctx)
         base_args = [

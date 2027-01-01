@@ -34,7 +34,8 @@ def translate(exc: Exception) -> RpcError | None:
                 "message": "Es un documento incluido con la app: guardalo con otro id.",
             }])
         case projects.RepoError():
-            return RpcError("REPO", str(exc), reason=exc.reason)
+            extra = {} if exc.detail is None else {"detail": exc.detail}
+            return RpcError("REPO", str(exc), reason=exc.reason, **extra)
         case projects.BadState():
             return RpcError("BAD_STATE", str(exc), state=exc.state, allowed=list(exc.allowed))
         case queue.ConflictError():
