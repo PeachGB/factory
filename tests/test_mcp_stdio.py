@@ -1250,13 +1250,13 @@ def test_importtime_entry_mcp_skips_heavy_imports() -> None:
 def test_tool_schemas_match_templates_fields_and_contract() -> None:
     from factory_graph import mcp_stdio, templates
 
-    expected = {
-        field.key for fields in templates.FIELDS.values() for field in fields
-    }
+    # A plan is started from the app, not by an outside agent.
+    offered = [fields for template, fields in templates.FIELDS.items() if template != "plan"]
+    expected = {field.key for fields in offered for field in fields}
     assert set(mcp_stdio.FIELDS["properties"]) == expected
     assert mcp_stdio.FIELDS["required"] == ["description"]
     assert mcp_stdio.FIELDS["additionalProperties"] is False
-    for fields in templates.FIELDS.values():
+    for fields in offered:
         for field in fields:
             prop = mcp_stdio.FIELDS["properties"][field.key]
             if field.many:

@@ -200,6 +200,7 @@ Checks of this repository inside the factory's sandbox:
 
 Plans of an app:
 - The chat cannot create a project; the window can.
+- Outside agents (MCP) cannot ask for a plan.
 - A project cannot choose another pipeline for its plans; the agents of the built-in one can be edited.
 - The tickets run strictly one after another, also those that do not need each other.
 - An accepted list cannot be edited as a whole: its tickets are changed or cancelled one by one.
