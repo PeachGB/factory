@@ -161,11 +161,15 @@ most twice per run. A command that keeps retrying downloads without network is e
 **A ticket that is too big** is split by the lead. The builder can say so too, once it has read the code and before it
 changes a file: the ticket goes back to the lead, who splits it or plans it again. It happens once per ticket at most.
 
+**A project from scratch.** "Add project" also creates one: a folder, a git repository and an empty first commit. If you
+say there what you want to build, its plan starts at once and the project is automatic unless you choose manual.
+
 **An app from its description.** A ticket of the type "Plan an app" turns a description into the tickets that build it, in
 an empty project or in one that has code. The product agent sets what the first version does, the architect chooses the
 technology and the structure (or follows what is there), and the planner writes the list, 20 tickets at most
 (`limits.tickets_per_plan`). You read it once: accept it, or say what to change. Nothing exists before that. Then the
-tickets run in order, and each one waits for the one before. A project without checks takes the ones of the plan.
+tickets run in order, and each one waits for the one before. A project without checks takes the ones of the plan. In a
+manual project each ticket still asks for your OK before it is integrated.
 
 **When a ticket gets stuck** an agent finds out why. In the project's settings, "When a ticket gets stuck" says what
 follows: ask you (the default), or repair it. With the second one the factory applies the proposal by itself when it

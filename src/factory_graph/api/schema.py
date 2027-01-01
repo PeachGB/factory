@@ -97,6 +97,7 @@ BranchReason = Literal[
 ]
 RepoErrorReason = Literal[
     "not_git", "no_commits", "lfs", "bare", "duplicate", "branch",
+    "not_empty", "is_repo", "location", "folder_name", "create_failed",
 ]
 KeysErrorReason = Literal["unknown_name", "bad_value", "store_failed"]
 NoticeCode = Literal[
@@ -740,6 +741,15 @@ class ProjectAddParams(_Strict):
 
 class ProjectAddResult(Project):
     pass
+
+
+class ProjectCreateParams(_Strict):
+    location: str
+    folder: str
+    name: str
+    mode: Literal["manual", "auto"] = "manual"
+    target_branch: str = "main"
+    checks: list[str] = Field(default_factory=list)
 
 
 class ProjectUpdateParams(_Strict):
@@ -1783,6 +1793,7 @@ class InUseErrorData(_Strict):
 
 class RepoErrorData(_Strict):
     reason: RepoErrorReason
+    detail: str | None = None
 
 
 class KeysErrorData(_Strict):
@@ -2060,6 +2071,9 @@ METHODS: dict[str, Method] = {
     "project.list": Method(ProjectListParams, ProjectListResult, (), False),
     "project.add": Method(
         ProjectAddParams, ProjectAddResult, ("REPO", "INVALID_DOCUMENT"), True,
+    ),
+    "project.create": Method(
+        ProjectCreateParams, ProjectAddResult, ("REPO", "INVALID_DOCUMENT"), True,
     ),
     "project.update": Method(
         ProjectUpdateParams, ProjectUpdateResult,

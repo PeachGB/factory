@@ -570,8 +570,8 @@ def test_checks_are_never_replaced_without_the_user(flow: Flow) -> None:
     assert flow("project.list")["projects"][0]["doc"]["checks"] == ["sleep 30 # [faster]"]
 
 
-def test_a_plan_is_accepted_once_and_its_tickets_run_in_order(flow: Flow) -> None:
-    project = flow.project(mode="auto")
+def test_a_plan_is_accepted_once_and_its_tickets_run_in_order(flow: Flow, tmp_path: Path) -> None:
+    project = flow("project.create", location=str(tmp_path), folder="notas", name="Notas", mode="auto")
     plan = flow.ticket(project, "Notas", template="plan")
     asked = flow.reach(plan, "needs_you")
     assert asked["kind"] == "plan" and asked["question"]["kind"] == "approval"
@@ -588,3 +588,16 @@ def test_a_plan_is_accepted_once_and_its_tickets_run_in_order(flow: Flow) -> Non
     with sqlite3.connect(flow.state / "queue.db") as db:
         when = dict(db.execute("SELECT ticket_id || kind, MIN(seq) FROM events WHERE kind IN ('claimed', 'done') GROUP BY ticket_id, kind"))
     assert when[two + "claimed"] > when[one + "done"]
+
+
+def test_a_project_created_from_scratch_runs_a_ticket_and_merges_it(flow: Flow, tmp_path: Path) -> None:
+    project = flow("project.create", location=str(tmp_path), folder="nuevo", name="Nuevo", mode="auto")
+    pid, repo = project["doc"]["id"], tmp_path / "nuevo"
+    ticket = flow.ticket(project, "Primero")
+    done = flow.reach(ticket, "done")
+    flow.idle()
+    ready = flow("merge.prepare", project_id=pid)
+    assert ready["state"] == "ready" and ready["merge_sha"] == done["result"]["sha"]
+    applied = flow("merge.apply", ticket_id=ready["ticket_id"], merge_sha=ready["merge_sha"])
+    assert applied["state"] == "merged" and git(repo, "rev-parse", "main") == ready["merge_sha"]
+    assert list((repo / "demo").glob("*.md")) and git(repo, "status", "--porcelain") == ""

@@ -44,6 +44,7 @@
   "pipeline.set_default",
   "pipeline.validate",
   "project.add",
+  "project.create",
   "project.list",
   "project.pause",
   "project.probe",

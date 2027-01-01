@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import json
 import os
+import shutil
 import stat
 import subprocess
 import sys
@@ -13,6 +14,7 @@ import pytest
 
 from factory_graph import config as config_module
 from factory_graph import docstore
+from factory_graph import projects as projects_module
 from factory_graph.api.schema import ProjectDoc
 from factory_graph.docstore import Conflict, DocStore, Invalid, NotFound
 from factory_graph.projects import BadState, ProjectStore, RepoError
@@ -572,3 +574,212 @@ def test_a_pipe_as_the_attributes_of_a_repository_is_refused(env: Env) -> None:
         [sys.executable, "-c", script, str(env.repo)], capture_output=True, text=True, timeout=30,
     )
     assert done.returncode == 1 and "could not inspect repository attributes safely" in done.stderr
+
+
+# --- creating a project from scratch -------------------------------------------
+
+
+def _create(env: Env, **changes: Any):
+    params = {"location": str(env.base), "folder": "fresh", "name": "Fresh App", **changes}
+    return env.projects.create(**params)
+
+
+def _snapshot(root: Path) -> dict[str, Any]:
+    """Every entry under `root`, with its content, without following links."""
+    found: dict[str, Any] = {}
+    for path in [root, *sorted(root.rglob("*"))]:
+        key = str(path.relative_to(root))
+        if key.split("/")[0] == "config":      # the store's own lock files
+            continue
+        if path.is_symlink():
+            found[key] = ("link", os.readlink(path))
+        elif path.is_file():
+            found[key] = ("file", path.read_bytes())
+        else:
+            found[key] = ("dir", None)
+    return found
+
+
+def _empty_commit(env: Env, repo: Path, branch: str) -> None:
+    git = GitHelper(env.home).git
+    assert git(repo, "symbolic-ref", "--short", "HEAD").stdout.decode().strip() == branch
+    assert git(repo, "rev-list", "--count", "--all").stdout.strip() == b"1"
+    assert git(repo, "ls-tree", "HEAD").stdout == b""
+    assert git(repo, "rev-parse", "--is-bare-repository").stdout.strip() == b"false"
+    assert sorted(p.name for p in repo.iterdir()) == [".git"]
+
+
+def test_create_makes_a_repository_with_one_empty_commit(env: Env) -> None:
+    stored, _new = _create(env, mode="auto", target_branch="trunk", checks=["make test"])
+    repo = env.base / "fresh"
+    assert stored.doc.id == "fresh-app" and stored.doc.repo == str(repo.resolve())
+    assert (stored.doc.mode, stored.doc.target_branch, stored.doc.checks) == ("auto", "trunk", ["make test"])
+    assert env.projects.get("fresh-app").doc == stored.doc
+    _empty_commit(env, repo, "trunk")
+    # No identity is configured anywhere in this HOME.
+    author = GitHelper(env.home).git(repo, "log", "--format=%an <%ae>|%cn").stdout.decode().strip()
+    assert author == "factory-graph <factory-graph@localhost>|factory-graph"
+    assert env.projects.probe(repo).branches == ["trunk"]
+
+
+def test_create_defaults_and_the_users_git_identity(env: Env) -> None:
+    (env.home / ".gitconfig").write_text("[user]\n\tname = Ada\n\temail = ada@example.test\n", encoding="utf-8")
+    stored, _new = _create(env)
+    assert (stored.doc.mode, stored.doc.target_branch, stored.doc.checks) == ("manual", "main", [])
+    author = GitHelper(env.home).git(env.base / "fresh", "log", "--format=%an <%ae>").stdout.decode().strip()
+    assert author == "Ada <ada@example.test>"
+
+
+def test_create_ignores_hooks_templates_and_signing_of_the_user(env: Env) -> None:
+    ran = env.base / "ran"
+    hooks = env.home / "hooks"
+    template = env.home / "template"
+    hooks.mkdir()
+    (template / "hooks").mkdir(parents=True)
+    (template / "from-template").write_text("x\n", encoding="utf-8")
+    names = ("pre-commit", "commit-msg", "prepare-commit-msg", "post-commit", "reference-transaction")
+    for folder in (hooks, template / "hooks"):
+        for name in names:
+            script = folder / name
+            script.write_text(f"#!/bin/sh\necho {name} >> '{ran}'\n", encoding="utf-8")
+            script.chmod(0o755)
+    (env.home / ".gitconfig").write_text(
+        f"[core]\n\thooksPath = {hooks}\n[init]\n\ttemplateDir = {template}\n"
+        f"[commit]\n\tgpgSign = true\n[gpg]\n\tprogram = {hooks / 'pre-commit'}\n"
+        f"[hook \"spy\"]\n\tcommand = {hooks / 'post-commit'}\n\tevent = post-commit\n"
+        "\tevent = reference-transaction\n",
+        encoding="utf-8",
+    )
+    _create(env)
+    assert not ran.exists()
+    assert not (env.base / "fresh" / ".git" / "from-template").exists()
+
+
+def test_create_accepts_an_existing_empty_folder(env: Env) -> None:
+    (env.base / "fresh").mkdir()
+    _create(env)
+    _empty_commit(env, env.base / "fresh", "main")
+
+
+@pytest.mark.parametrize("kind", ["not_empty", "normal", "bare", "no_commits", "file", "link", "dangling"])
+def test_create_leaves_a_used_target_alone(env: Env, kind: str) -> None:
+    location = env.base / "place"
+    location.mkdir()
+    target = location / "fresh"
+    git = GitHelper(env.home).git
+    reason = "not_empty"
+    if kind == "not_empty":
+        target.mkdir()
+        (target / ".hidden").write_text("keep\n", encoding="utf-8")
+    elif kind == "file":
+        target.write_text("keep\n", encoding="utf-8")
+    elif kind == "link":
+        (location / "empty").mkdir()
+        target.symlink_to(location / "empty")
+    elif kind == "dangling":
+        target.symlink_to(location / "nowhere")
+    else:
+        reason = "is_repo"
+        target.mkdir()
+        git(target, "init", "-q", *(["--bare"] if kind == "bare" else []))
+        if kind == "normal":
+            git(target, "commit", "-qm", "mine", "--allow-empty")
+    before = _snapshot(location)
+    with pytest.raises(RepoError) as caught:
+        _create(env, location=str(location))
+    assert caught.value.reason == reason
+    assert _snapshot(location) == before and env.projects.list() == []
+
+
+@pytest.mark.parametrize(("changes", "reason"), [
+    ({"location": ""}, "location"),
+    ({"location": "relative/path"}, "location"),
+    ({"location": "~other/x"}, "location"),
+    ({"location": "/nonexistent/for/sure"}, "location"),
+    ({"location": "a\0b"}, "location"),
+    *[({"folder": bad}, "folder_name") for bad in ("", ".", "..", ".git", ".GIT", "a/b", "a\nb", "a\0b", "x" * 256)],
+    *[({"target_branch": bad}, "branch") for bad in (
+        "", "-x", "a..b", "a b", "HEAD", "@", "factory", "factory/integration/x",
+    )],
+])
+def test_create_rejects_bad_input_before_touching_the_disk(env: Env, changes: dict[str, Any], reason: str) -> None:
+    before = _snapshot(env.base)
+    with pytest.raises(RepoError) as caught:
+        _create(env, **changes)
+    assert caught.value.reason == reason
+    assert _snapshot(env.base) == before
+
+
+def test_create_rejects_invalid_options_and_a_registered_path(env: Env) -> None:
+    before = _snapshot(env.base)
+    for changes in (
+        {"name": " "}, {"checks": [""]}, {"mode": "other"}, {"target_branch": "factory/integration"},
+    ):
+        with pytest.raises(Invalid):
+            _create(env, **changes)
+        assert _snapshot(env.base) == before
+    _create(env)
+    # Registered, although its folder is gone.
+    shutil.rmtree(env.base / "fresh")
+    with pytest.raises(RepoError) as caught:
+        _create(env, name="Other")
+    assert caught.value.reason == "duplicate" and not (env.base / "fresh").exists()
+    with pytest.raises(RepoError) as missing:
+        _create(env, location=str(env.base / "missing"))
+    assert missing.value.reason == "location" and not (env.base / "missing").exists()
+
+
+def test_create_expands_the_home_of_the_location(env: Env) -> None:
+    stored, _new = _create(env, location="~")
+    assert stored.doc.repo == str((env.home / "fresh").resolve())
+
+
+@pytest.mark.parametrize("existing", [False, True])
+@pytest.mark.parametrize("failing", ["init", "commit", "save"])
+def test_create_failure_undoes_only_what_it_made(
+    env: Env, monkeypatch: pytest.MonkeyPatch, existing: bool, failing: str,
+) -> None:
+    target = env.base / "fresh"
+    if existing:
+        target.mkdir()
+    before = _snapshot(env.base)
+    real_git = projects_module._git
+    real_write = env.store.write_json_unlocked
+
+    def git(cwd: Path, args: Any, **kwargs: Any) -> Any:
+        if args[0] == failing:
+            return real_git(cwd, ["no-such-command"], **kwargs)
+        return real_git(cwd, args, **kwargs)
+
+    def write(*args: Any) -> None:
+        real_write(*args)           # fails after the document is on disk
+        raise OSError(28, "No space left on device")
+
+    with monkeypatch.context() as patch:
+        if failing == "save":
+            patch.setattr(env.store, "write_json_unlocked", write)
+        else:
+            patch.setattr(projects_module, "_git", git)
+        with pytest.raises(RepoError) as caught:
+            _create(env)
+    assert caught.value.reason == "create_failed" and caught.value.detail
+    assert _snapshot(env.base) == before and env.projects.list() == []
+    _create(env)
+    _empty_commit(env, target, "main")
+
+
+def test_create_rollback_keeps_files_of_others(env: Env, monkeypatch: pytest.MonkeyPatch) -> None:
+    target = env.base / "fresh"
+    real_git = projects_module._git
+
+    def git(cwd: Path, args: Any, **kwargs: Any) -> Any:
+        if args[0] == "commit":
+            (target / "theirs.txt").write_text("keep\n", encoding="utf-8")
+            return real_git(cwd, ["no-such-command"], **kwargs)
+        return real_git(cwd, args, **kwargs)
+
+    monkeypatch.setattr(projects_module, "_git", git)
+    with pytest.raises(RepoError) as caught:
+        _create(env)
+    assert caught.value.reason == "create_failed"
+    assert _snapshot(target) == {".": ("dir", None), "theirs.txt": ("file", b"keep\n")}

@@ -199,7 +199,7 @@ Checks of this repository inside the factory's sandbox:
   four there and never outside (36 runs each); the reason is not known. The checks of the project leave them out: run `make test` outside.
 
 Plans of an app:
-- The project has to exist, with one commit at least: the factory does not create the repository yet.
+- The chat cannot create a project; the window can.
 - A project cannot choose another pipeline for its plans; the agents of the built-in one can be edited.
 - The tickets run strictly one after another, also those that do not need each other.
 - An accepted list cannot be edited as a whole: its tickets are changed or cancelled one by one.

@@ -26,7 +26,7 @@ export function readPlan(context: unknown): Plan | null {
   };
 }
 
-export function PlanApproval({ ticket }: { ticket: Ticket }) {
+export function PlanApproval({ ticket, manual }: { ticket: Ticket; manual: boolean }) {
   const { t } = useText();
   const { interrupt_id, context } = ticket.question!;
   const plan = readPlan(context)!;
@@ -40,6 +40,7 @@ export function PlanApproval({ ticket }: { ticket: Ticket }) {
         <h2>{t("planTitle")}</h2>
         <ModelText>{plan.reason}</ModelText>
         <p>{t("planHelp")}</p>
+        {manual && <p>{t("planManual")}</p>}
         <ol className="stack" aria-label={t("planTickets")}>{plan.tickets.map((part, i) => (
           <li key={i}><details>
             <summary className="wrap-anywhere">{visible(part.title)}</summary>
@@ -54,7 +55,7 @@ export function PlanApproval({ ticket }: { ticket: Ticket }) {
             <div className="row"><Button kind="call" type="submit" busy={act.busy} disabled={!feedback.trim()}>{t("planSendBack")}</Button><Button kind="quiet" onClick={() => setFeedback(null)}>{t("back")}</Button></div>
           </form>
         ) : (
-          <div className="row">
+          <div className="row" style={{ flexWrap: "wrap" }}>
             <Button kind="call" icon="check" busy={act.busy} onClick={() => void act.run(() => call("ticket.approve", base))}>{t("planAccept", { n: plan.tickets.length })}</Button>
             <Button icon="edit" onClick={() => setFeedback("")}>{t("planChange")}</Button>
           </div>

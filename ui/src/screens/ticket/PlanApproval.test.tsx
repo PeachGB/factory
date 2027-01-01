@@ -8,7 +8,9 @@ const plan = { reason: "Una app de notas", checks: ["make test"], tickets: [{ ti
 describe("the list of a plan", () => {
   it("shows every ticket, the checks and one button for all", () => {
     const ticket = { id: "t-1", question: { interrupt_id: "i", kind: "approval", question: "", context: { tree: "a", plan } } } as unknown as Ticket;
-    const html = renderToStaticMarkup(<PlanApproval ticket={ticket} />);
+    const html = renderToStaticMarkup(<PlanApproval ticket={ticket} manual={false} />);
+    expect(html).not.toMatch(/manual/);
+    expect(renderToStaticMarkup(<PlanApproval ticket={ticket} manual />)).toMatch(/manual/);
     for (const text of ["Una app de notas", "Esqueleto", "Arranca", "Guardar", "make test"]) expect(html).toContain(text);
     expect(html).toMatch(/2 tickets/);
   });

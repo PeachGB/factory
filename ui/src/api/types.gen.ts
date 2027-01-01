@@ -983,6 +983,15 @@ export interface ProjectCounts {
   running: number;
 }
 
+export interface ProjectCreateParams {
+  checks?: string[];
+  folder: string;
+  location: string;
+  mode?: "manual" | "auto";
+  name: string;
+  target_branch?: string;
+}
+
 export interface ProjectDoc {
   check_timeout_s?: number | null;
   checks: string[];
@@ -1235,7 +1244,8 @@ export interface Repair {
 }
 
 export interface RepoErrorData {
-  reason: "not_git" | "no_commits" | "lfs" | "bare" | "duplicate" | "branch";
+  detail?: string | null;
+  reason: "not_git" | "no_commits" | "lfs" | "bare" | "duplicate" | "branch" | "not_empty" | "is_repo" | "location" | "folder_name" | "create_failed";
 }
 
 export interface ReportNode {
@@ -2045,6 +2055,7 @@ export interface Methods {
   "pipeline.set_default": { params: PipelineSetDefaultParams; result: PipelineSetDefaultResult };
   "pipeline.validate": { params: PipelineValidateParams; result: PipelineValidateResult };
   "project.add": { params: ProjectAddParams; result: ProjectAddResult };
+  "project.create": { params: ProjectCreateParams; result: ProjectAddResult };
   "project.list": { params: ProjectListParams; result: ProjectListResult };
   "project.pause": { params: ProjectPauseParams; result: ProjectPauseResult };
   "project.probe": { params: ProjectProbeParams; result: ProjectProbeResult };

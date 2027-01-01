@@ -23,6 +23,7 @@ from factory_graph.api.client import RpcClient
 from factory_graph.api.server import RpcError, RpcServer
 from factory_graph.core import Core
 from factory_graph.gitflow import GitWorkspace
+from factory_graph.integration import ProjectGit
 from factory_graph.keys import EnvFileStore, KeyRing, KeyStoreError
 from factory_graph.mergeflow import MergeDesk, MergeWorkspace
 from factory_graph.proc import ProcResult
@@ -1553,3 +1554,60 @@ def test_language_setting_round_trip_through_api(api: Api) -> None:
     assert api.call("language.get")["language"] == "en"
     assert api.call("language.set", language="es") == {"language": "es"}
     assert api.call("language.get")["language"] == "es"
+
+
+def test_project_create_through_api(api: Api) -> None:
+    created = api.call("project.create", location="~", folder="new-app", name="New App", checks=["true"])
+    doc = created["doc"]
+    repo = api.home / "new-app"
+    assert Path(doc["repo"]) == repo.resolve() and doc["id"] == "new-app" and doc["checks"] == ["true"]
+    assert (doc["mode"], doc["target_branch"]) == ("manual", "main")
+    assert [p["doc"]["id"] for p in api.call("project.list")["projects"]] == ["new-app"]
+    worktree = api.state / "integration" / "new-app"
+    assert (worktree / ".git").is_file() and api.kicks == 1
+    kind, data = api.error("project.create", location="~", folder="new-app", name="Again")
+    assert kind == "REPO" and data["reason"] == "duplicate"
+
+
+@pytest.mark.parametrize("existing", [False, True])
+def test_project_create_failing_after_the_document_leaves_nothing(api: Api, existing: bool) -> None:
+    repo = api.home / "new-app"
+    if existing:
+        repo.mkdir()
+    foreign = api.state / "integration" / "new-app"
+    foreign.mkdir(parents=True)
+    (foreign / "theirs.txt").write_text("keep\n", encoding="utf-8")
+    params = {"location": str(api.home), "folder": "new-app", "name": "New App"}
+
+    kind, data = api.error("project.create", **params)
+    assert kind == "REPO" and data["reason"] == "create_failed" and str(foreign) in data["detail"]
+    assert [p.name for p in foreign.iterdir()] == ["theirs.txt"]
+    assert (foreign / "theirs.txt").read_text(encoding="utf-8") == "keep\n"
+    assert api.call("project.list")["projects"] == []
+    assert not (api.config_dir / "removed" / "new-app").exists()
+    assert repo.exists() is existing and (not existing or list(repo.iterdir()) == [])
+
+    (foreign / "theirs.txt").unlink()
+    foreign.rmdir()
+    assert api.call("project.create", **params)["doc"]["id"] == "new-app"
+
+
+@pytest.mark.parametrize("failing", ["adopt", "checkout"])
+def test_project_create_failing_late_removes_its_worktree(
+    api: Api, monkeypatch: pytest.MonkeyPatch, failing: str,
+) -> None:
+    def broken(*_args: Any, **_kwargs: Any) -> None:
+        raise OSError(5, "Input/output error")
+
+    params = {"location": str(api.home), "folder": "new-app", "name": "New App"}
+    with monkeypatch.context() as patch:
+        if failing == "adopt":
+            patch.setattr(api.queue, "adopt", broken)
+        else:       # the worktree is registered and its checkout fails
+            patch.setattr(ProjectGit, "_reset_worktree_to_head", broken)
+        kind, data = api.error("project.create", **params)
+    assert kind == "REPO" and data["reason"] == "create_failed" and "Input/output" in data["detail"]
+    assert not (api.home / "new-app").exists()
+    assert not (api.state / "integration" / "new-app").exists()
+    assert api.call("project.list")["projects"] == []
+    assert api.call("project.create", **params)["doc"]["id"] == "new-app"

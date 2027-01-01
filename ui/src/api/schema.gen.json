@@ -5725,6 +5725,51 @@
       "title": "ProjectCounts",
       "type": "object"
     },
+    "ProjectCreateParams": {
+      "additionalProperties": false,
+      "properties": {
+        "checks": {
+          "items": {
+            "type": "string"
+          },
+          "title": "Checks",
+          "type": "array"
+        },
+        "folder": {
+          "title": "Folder",
+          "type": "string"
+        },
+        "location": {
+          "title": "Location",
+          "type": "string"
+        },
+        "mode": {
+          "default": "manual",
+          "enum": [
+            "manual",
+            "auto"
+          ],
+          "title": "Mode",
+          "type": "string"
+        },
+        "name": {
+          "title": "Name",
+          "type": "string"
+        },
+        "target_branch": {
+          "default": "main",
+          "title": "Target Branch",
+          "type": "string"
+        }
+      },
+      "required": [
+        "location",
+        "folder",
+        "name"
+      ],
+      "title": "ProjectCreateParams",
+      "type": "object"
+    },
     "ProjectDoc": {
       "additionalProperties": false,
       "properties": {
@@ -7212,6 +7257,18 @@
     "RepoErrorData": {
       "additionalProperties": false,
       "properties": {
+        "detail": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Detail"
+        },
         "reason": {
           "enum": [
             "not_git",
@@ -7219,7 +7276,12 @@
             "lfs",
             "bare",
             "duplicate",
-            "branch"
+            "branch",
+            "not_empty",
+            "is_repo",
+            "location",
+            "folder_name",
+            "create_failed"
           ],
           "title": "Reason",
           "type": "string"
@@ -13084,6 +13146,19 @@
       "mutates": true,
       "params": {
         "$ref": "#/$defs/ProjectAddParams"
+      },
+      "result": {
+        "$ref": "#/$defs/ProjectAddResult"
+      }
+    },
+    "project.create": {
+      "errors": [
+        "REPO",
+        "INVALID_DOCUMENT"
+      ],
+      "mutates": true,
+      "params": {
+        "$ref": "#/$defs/ProjectCreateParams"
       },
       "result": {
         "$ref": "#/$defs/ProjectAddResult"

@@ -186,6 +186,25 @@ class Integration:
         with self.locked(project.id):
             self.git(project).remove(self.path(project.id))
 
+    def discard_new(self, project_id: str, repo: Path, *, had_folder: bool, had_gitfile: bool) -> None:
+        """Undoes `refresh` for a project that was never added, whose repository is being deleted too.
+        Its commit is empty, so the worktree is only its .git file. Never raises."""
+        if had_gitfile:
+            return
+        path = self.path(project_id)
+        try:
+            with self.locked(project_id):
+                gitfile = path / ".git"
+                if gitfile.is_file() and not gitfile.is_symlink():
+                    text = gitfile.read_bytes()[:4096].decode("utf-8", "surrogateescape").strip()
+                    admin = (path / text.removeprefix("gitdir: ")).resolve()
+                    if admin.parent == (repo / ".git" / "worktrees").resolve():
+                        gitfile.unlink()
+                if not had_folder:
+                    os.rmdir(path)
+        except OSError:
+            pass
+
     def has_worktrees(self, project_id: str) -> bool:
         assert self.queue is not None
         return any(

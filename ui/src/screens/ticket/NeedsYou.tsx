@@ -16,7 +16,7 @@ import { Stop } from "./Stop";
 import { readStop } from "./stopInfo";
 
 export function NeedsYou({ ticket, project, runs, slot, onDiff }: { ticket: Ticket; project: Project; runs: Run[]; slot: Slot | undefined; onDiff: () => void }) {
-  if (readPlan(ticket.question!.context)) return <PlanApproval ticket={ticket} />;
+  if (readPlan(ticket.question!.context)) return <PlanApproval ticket={ticket} manual={project.doc.mode === "manual"} />;
   if (ticket.question!.kind === "approval") return <Approval ticket={ticket} project={project} runs={runs} onDiff={onDiff} />;
   return <Question ticket={ticket} slot={slot} />;
 }

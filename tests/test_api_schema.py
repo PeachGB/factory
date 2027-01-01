@@ -17,7 +17,7 @@ EXPECTED_METHODS = {
     "system.hello", "system.status", "system.doctor", "system.path",
     "settings.get", "settings.set",
     "language.get", "language.set",
-    "project.probe", "project.list", "project.add", "project.update",
+    "project.probe", "project.list", "project.add", "project.create", "project.update",
     "project.remove", "project.pause",
     "ticket.list", "ticket.get", "ticket.preflight", "ticket.create",
     "ticket.update", "ticket.start", "ticket.interrupt", "ticket.change",
