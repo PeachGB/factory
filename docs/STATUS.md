@@ -189,7 +189,7 @@ App and service:
 - If a change confirmed in the chat ends up in a new ticket, the chat still names the old one; the new one is in its ticket list.
 - The chat reads every change that a ticket has waiting, with no limit on how many.
 - Some texts from the service are still in English ("abandoned by user").
-- Every command of the installed package takes about 4.5 s to start.
+- Every command takes about 1 s to start (2.6 s before the AI libraries waited for their first use, 1 Jan 2027, measured here).
 - The test-suite speedup is parallel runs, not shorter waits: the 40 s waits in `tests/test_flow.py` are genuinely
   tight and stay unscaled. `FACTORY_TEST_WAIT_SCALE` is an opt-in (default 1.0) covering only five short waits and
   stays off for acceptance runs.

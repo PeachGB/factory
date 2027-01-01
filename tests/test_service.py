@@ -8,6 +8,7 @@ import signal
 import stat
 import subprocess
 import sys
+import threading
 import time
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
@@ -676,3 +677,34 @@ def test_core_reloads_config_and_counts_notify_clients(
             await service.shutdown()
 
     asyncio.run(scenario())
+
+
+def test_the_event_source_never_closes_its_connection_under_a_read(tmp_path: Path) -> None:
+    """A cancelled read goes on in its thread: sqlite ends the process when the connection goes away below it."""
+    reading, go_on, log = threading.Event(), threading.Event(), []
+
+    class Slow:
+        def execute(self, sql: str) -> Slow:
+            log.append("read")
+            reading.set()
+            go_on.wait(5)
+            log.append("end")
+            return self
+
+        def fetchone(self) -> tuple[int]:
+            return (1,)
+
+        def close(self) -> None:
+            log.append("close")
+
+    async def scenario() -> None:
+        source = QueueEventSource(TicketQueue(tmp_path / "queue.db"), poll_interval=0.01)
+        source._open_read = Slow       # type: ignore[assignment]
+        source.attach(asyncio.get_running_loop())
+        source._watcher = asyncio.create_task(source._watch())
+        await asyncio.to_thread(reading.wait, 5)
+        threading.Timer(0.1, go_on.set).start()
+        await source.close()
+
+    asyncio.run(scenario())
+    assert log == ["read", "end", "close"]
